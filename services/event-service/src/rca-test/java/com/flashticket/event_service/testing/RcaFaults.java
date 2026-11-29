@@ -17,6 +17,8 @@ import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.core.env.Environment;
 import org.springframework.core.env.Profiles;
 import org.springframework.http.HttpStatus;
+import org.springframework.jdbc.datasource.LazyConnectionDataSourceProxy;
+import org.springframework.jdbc.datasource.lookup.AbstractRoutingDataSource;
 import org.springframework.stereotype.Component;
 import org.springframework.web.server.ResponseStatusException;
 import tools.jackson.databind.json.JsonMapper;
@@ -57,7 +59,7 @@ public final class RcaFaults implements AutoCloseable {
       throw new IllegalStateException("Fault controls require profile rca-test");
     this.enabled = requested && profile;
     this.json = json;
-    this.datasource = enabled ? datasource.getIfAvailable() : null;
+    this.datasource = enabled ? writerPool(datasource.getIfAvailable()) : null;
     this.controlFile =
         Path.of(env.getProperty("FT_FAULT_CONTROL_FILE", "/run/fault-control/control.json"));
     this.auditFile =
@@ -201,6 +203,19 @@ public final class RcaFaults implements AutoCloseable {
       for (Connection connection : held) closeConnection(connection);
       held.clear();
     }
+  }
+
+  /**
+   * pool.hold must pin physical connections of the writer pool. The primary DataSource may be a
+   * LazyConnectionDataSourceProxy over a read/write router: its getConnection() opens nothing until a
+   * statement runs, so unwrap to the router's default target (the writer).
+   */
+  static DataSource writerPool(DataSource datasource) {
+    DataSource target = datasource;
+    if (target instanceof LazyConnectionDataSourceProxy lazy) target = lazy.getTargetDataSource();
+    if (target instanceof AbstractRoutingDataSource routing)
+      target = routing.getResolvedDefaultDataSource();
+    return target;
   }
 
   private static void closeConnection(Connection connection) {

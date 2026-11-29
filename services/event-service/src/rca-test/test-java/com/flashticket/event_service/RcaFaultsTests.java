@@ -15,6 +15,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.mockito.Mockito;
 import org.springframework.beans.factory.support.DefaultListableBeanFactory;
+import org.springframework.jdbc.datasource.LazyConnectionDataSourceProxy;
+import org.springframework.jdbc.datasource.lookup.AbstractRoutingDataSource;
 import org.springframework.mock.env.MockEnvironment;
 import org.springframework.web.server.ResponseStatusException;
 import tools.jackson.databind.json.JsonMapper;
@@ -172,6 +174,44 @@ class RcaFaultsTests {
       Mockito.verify(connection, Mockito.timeout(2000)).close();
     } finally {
       release.countDown();
+    }
+  }
+
+  @Test
+  void poolHoldPinsPhysicalWriterConnectionsBehindLazyRoutingProxy() throws Exception {
+    // Same shape as the service's primary DataSource: lazy proxy over a read/write router.
+    var writer = Mockito.mock(DataSource.class);
+    var reader = Mockito.mock(DataSource.class);
+    var connection = Mockito.mock(Connection.class);
+    Mockito.when(connection.getAutoCommit()).thenReturn(true);
+    Mockito.when(connection.getTransactionIsolation())
+        .thenReturn(Connection.TRANSACTION_READ_COMMITTED);
+    Mockito.when(writer.getConnection()).thenReturn(connection);
+    Mockito.when(reader.getConnection()).thenReturn(connection);
+    var routing =
+        new AbstractRoutingDataSource() {
+          @Override
+          protected Object determineCurrentLookupKey() {
+            return "write";
+          }
+        };
+    routing.setDefaultTargetDataSource(writer);
+    routing.setTargetDataSources(Map.of("write", writer, "read", reader));
+    routing.afterPropertiesSet();
+    var primary = new LazyConnectionDataSourceProxy(routing);
+    primary.checkDefaultConnectionProperties();
+    Mockito.clearInvocations(writer, reader, connection);
+    var factory = new DefaultListableBeanFactory();
+    factory.registerSingleton("dataSource", primary);
+    control("pool.hold", UUID.randomUUID(), "", 2, 30);
+    try (var faults =
+        new RcaFaults(environment(true), json, factory.getBeanProvider(DataSource.class))) {
+      faults.start();
+      Mockito.verify(writer, Mockito.timeout(2000).times(2)).getConnection();
+      Mockito.verify(reader, Mockito.never()).getConnection();
+      control("off", UUID.randomUUID(), "", 0, 30);
+      faults.poll();
+      Mockito.verify(connection, Mockito.timeout(2000).times(2)).close();
     }
   }
 }
