@@ -56,6 +56,13 @@ spring:
           json_format_mapper: jackson3
         jdbc:
           time_zone: UTC
+  data:
+    redis:
+      host: ${REDIS_HOST}
+      port: ${REDIS_PORT:6379}
+      password: ${REDIS_PASSWORD}
+      connect-timeout: 200ms
+      timeout: 200ms
   rabbitmq:
     host: ${TICKET_RABBITMQ_HOST:${RABBITMQ_HOST}}
     port: ${TICKET_RABBITMQ_PORT:${RABBITMQ_PORT:5672}}
@@ -96,6 +103,9 @@ spring:
             - ${TICKET_KEYCLOAK_AUDIENCE:${KEYCLOAK_AUDIENCE:flash-ticket-api}}
 
 ticket:
+  buyer-tickets-cache:
+    ttl: ${TICKET_BUYER_TICKETS_CACHE_TTL:PT10S}
+    key-prefix: ${TICKET_BUYER_TICKETS_CACHE_KEY_PREFIX:flash-ticket:dev:ticket:buyer-tickets:v1:}
   features:
     business-enabled: ${TICKET_BUSINESS_ENABLED:false}
     listeners-enabled: ${TICKET_LISTENERS_ENABLED:false}
@@ -125,6 +135,8 @@ ticket:
 
 management:
   health:
+    redis:
+      enabled: false
     mail:
       enabled: ${TICKET_MAIL_HEALTH_ENABLED:true}
   endpoints:

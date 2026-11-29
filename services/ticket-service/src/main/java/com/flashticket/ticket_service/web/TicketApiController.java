@@ -16,9 +16,14 @@ import tools.jackson.databind.JsonNode;
 @ConditionalOnProperty(prefix = "ticket.features", name = "business-enabled", havingValue = "true")
 public class TicketApiController {
   private final TicketOperations operations;
+  private final com.flashticket.ticket_service.application.TicketListCacheService
+      ticketListCacheService;
 
-  public TicketApiController(TicketOperations operations) {
+  public TicketApiController(
+      TicketOperations operations,
+      com.flashticket.ticket_service.application.TicketListCacheService ticketListCacheService) {
     this.operations = operations;
+    this.ticketListCacheService = ticketListCacheService;
   }
 
   @GetMapping(
@@ -30,7 +35,7 @@ public class TicketApiController {
       HttpServletRequest request,
       HttpServletResponse response) {
     TicketRequestContext.correlation(request, response);
-    return operations.listTickets(TicketRequestContext.uuid(orderId), actor(principal));
+    return ticketListCacheService.listTickets(TicketRequestContext.uuid(orderId), actor(principal));
   }
 
   @GetMapping(value = "/api/v1/tickets/{ticketId}/qr", produces = MediaType.APPLICATION_JSON_VALUE)

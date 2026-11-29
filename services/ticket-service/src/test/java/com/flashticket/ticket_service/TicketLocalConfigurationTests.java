@@ -31,7 +31,12 @@ class TicketLocalConfigurationTests {
           .withUserConfiguration(TicketDataSourceConfig.class)
           .withConfiguration(
               AutoConfigurations.of(
-                  DataSourceAutoConfiguration.class, RabbitAutoConfiguration.class))
+                  DataSourceAutoConfiguration.class,
+                  RabbitAutoConfiguration.class,
+                  org.springframework.boot.data.redis.autoconfigure.DataRedisAutoConfiguration
+                      .class,
+                  org.springframework.boot.data.redis.autoconfigure.health
+                      .DataRedisHealthContributorAutoConfiguration.class))
           .withPropertyValues(
               "spring.config.location=classpath:service-config/application.yaml",
               "CONFIG_SERVER_URL=http://127.0.0.1:1/unavailable",
@@ -40,6 +45,9 @@ class TicketLocalConfigurationTests {
               "PG_DB=ticket_test_c1",
               "PG_USER=fixture",
               "PG_PASSWORD=fixture-only",
+              "REDIS_HOST=127.0.0.1",
+              "REDIS_PORT=1",
+              "REDIS_PASSWORD=fixture-only",
               "TICKET_RABBITMQ_HOST=127.0.0.1",
               "TICKET_RABBITMQ_PORT=1",
               "TICKET_RABBITMQ_PASSWORD=fixture-only",
@@ -51,6 +59,58 @@ class TicketLocalConfigurationTests {
               "MAIL_USERNAME=fixture@example.test",
               "MAIL_PASSWORD=fixture-only",
               "EUREKA_CLIENT_ENABLED=false");
+
+  @Test
+  void redisAutoConfigurationUsesShortTimeoutsAndOptionalHealth() {
+    runner.run(
+        context -> {
+          assertThat(context)
+              .hasNotFailed()
+              .hasSingleBean(org.springframework.data.redis.core.StringRedisTemplate.class);
+          var properties =
+              context.getBean(
+                  org.springframework.boot.data.redis.autoconfigure.DataRedisProperties.class);
+          assertThat(properties.getConnectTimeout()).isEqualTo(java.time.Duration.ofMillis(200));
+          assertThat(properties.getTimeout()).isEqualTo(java.time.Duration.ofMillis(200));
+          assertThat(context).doesNotHaveBean("redisHealthContributor");
+          assertThat(context.getEnvironment().getProperty("management.health.redis.enabled"))
+              .isEqualTo("false");
+          assertThat(context.getBean("dbHealthContributor", DataSourceHealthIndicator.class))
+              .isNotNull();
+          assertThat(context.getBean("writeDs", HikariDataSource.class).isRunning()).isFalse();
+        });
+  }
+
+  @Test
+  void businessDisabledDoesNotCreateTicketListCache() {
+    var cacheRunner =
+        runner
+            .withUserConfiguration(
+                com.flashticket.ticket_service.redis.service.RedisService.class,
+                com.flashticket.ticket_service.application.TicketListCacheService.class)
+            .withBean(
+                com.flashticket.ticket_service.web.TicketOperations.class,
+                () ->
+                    org.mockito.Mockito.mock(
+                        com.flashticket.ticket_service.web.TicketOperations.class))
+            .withBean(
+                tools.jackson.databind.json.JsonMapper.class,
+                () -> new tools.jackson.databind.json.JsonMapper());
+    cacheRunner.run(
+        context ->
+            assertThat(context)
+                .hasNotFailed()
+                .doesNotHaveBean(
+                    com.flashticket.ticket_service.application.TicketListCacheService.class));
+    cacheRunner
+        .withPropertyValues("TICKET_BUSINESS_ENABLED=true")
+        .run(
+            context ->
+                assertThat(context)
+                    .hasNotFailed()
+                    .hasSingleBean(
+                        com.flashticket.ticket_service.application.TicketListCacheService.class));
+  }
 
   @Test
   void productionYamlBootstrapsWithoutConfigServerAndRetainsInfrastructurePolicies() {

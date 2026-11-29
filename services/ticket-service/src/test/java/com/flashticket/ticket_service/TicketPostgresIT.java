@@ -27,6 +27,7 @@ class TicketPostgresIT {
   static final JsonMapper JSON = JsonMapper.builder().build();
   @TempDir Path temp;
   TicketService service;
+  org.springframework.context.ApplicationEventPublisher applicationEventPublisher;
   QrTokens tokens;
   UUID event, order, charge;
   String buyer = "buyer-test", organizer = "organizer-test";
@@ -52,7 +53,9 @@ class TicketPostgresIT {
     // Both opt-in suites share this dedicated database in one Surefire JVM. The canonical
     // script creates domains as well as tables, so execute it once; each test truncates its data.
     if (schemaInitialized) return;
-    jdbc.execute("CREATE SCHEMA IF NOT EXISTS ticket_schema");
+    // DB test sống qua nhiều lượt Maven; reset cả domain/bảng một lần cho mỗi JVM mới.
+    jdbc.execute("DROP SCHEMA IF EXISTS ticket_schema CASCADE");
+    jdbc.execute("CREATE SCHEMA ticket_schema");
     String ddl = Files.readString(Path.of("../../docs/architecture/data/postgres/40-ticket.sql"));
     ddl =
         ddl.replaceAll("(?m)^\\\\.*$", "")
@@ -93,9 +96,16 @@ class TicketPostgresIT {
     Files.writeString(
         ring, "{\"keys\":{\"v1\":\"" + Base64.getEncoder().encodeToString(new byte[32]) + "\"}}");
     tokens = new QrTokens(new FileSystemResource(ring), "v1");
+    applicationEventPublisher =
+        org.mockito.Mockito.mock(org.springframework.context.ApplicationEventPublisher.class);
     service =
         new TicketService(
-            jdbc, JSON, new JdbcTransactionManager(jdbc.getDataSource()), tokens, saga());
+            jdbc,
+            JSON,
+            new JdbcTransactionManager(jdbc.getDataSource()),
+            tokens,
+            saga(),
+            applicationEventPublisher);
     event = UUID.randomUUID();
     order = UUID.randomUUID();
     charge = UUID.randomUUID();
@@ -186,6 +196,88 @@ class TicketPostgresIT {
         null,
         null,
         new EventCancellation(event, UUID.randomUUID(), "3", Instant.now(), organizer, sales, a));
+  }
+
+  @Test
+  void issuancePublishesBuyerInvalidationOnlyForChangedState() throws Exception {
+    var command = issue();
+    service.issue(command);
+    var changed =
+        org.mockito.ArgumentCaptor.forClass(
+            com.flashticket.ticket_service.application.event.BuyerTicketsChangedEvent.class);
+    org.mockito.Mockito.verify(applicationEventPublisher).publishEvent(changed.capture());
+    assertThat(changed.getValue().getBuyerSubject()).isEqualTo(buyer);
+    org.mockito.Mockito.clearInvocations(applicationEventPublisher);
+    service.issue(command);
+    assertThat(applicationEventPublisher).isNotNull();
+    org.mockito.Mockito.verifyNoInteractions(applicationEventPublisher);
+    order = UUID.randomUUID();
+    charge = UUID.randomUUID();
+    service.cancel(cancellation());
+    service.issue(issue());
+    org.mockito.Mockito.verify(applicationEventPublisher).publishEvent(changed.capture());
+    assertThat(changed.getValue().getBuyerSubject()).isEqualTo(buyer);
+    assertThat(service.listTickets(order, buyer).issuanceState()).isEqualTo("FAILED");
+  }
+
+  @Test
+  void successfulCheckInPublishesHolderInvalidation() throws Exception {
+    service.issue(issue());
+    UUID ticketId = service.listTickets(order, buyer).tickets().getFirst().ticketId();
+    String token = service.qr(ticketId, buyer);
+    org.mockito.Mockito.clearInvocations(applicationEventPublisher);
+    UUID key = UUID.randomUUID();
+    assertThat(service.checkIn(event, organizer, key, token, UUID.randomUUID()).succeeded())
+        .isTrue();
+    var changed =
+        org.mockito.ArgumentCaptor.forClass(
+            com.flashticket.ticket_service.application.event.BuyerTicketsChangedEvent.class);
+    org.mockito.Mockito.verify(applicationEventPublisher).publishEvent(changed.capture());
+    assertThat(changed.getValue().getBuyerSubject()).isEqualTo(buyer).isNotEqualTo(organizer);
+    org.mockito.Mockito.clearInvocations(applicationEventPublisher);
+    service.checkIn(event, organizer, key, token, UUID.randomUUID());
+    service.checkIn(event, organizer, UUID.randomUUID(), token, UUID.randomUUID());
+    org.mockito.Mockito.verifyNoInteractions(applicationEventPublisher);
+  }
+
+  @Test
+  void voidBatchReturnsChangedCountAndInvalidatesDistinctHolders() throws Exception {
+    service.issue(issue());
+    service.cancel(cancellation());
+    org.mockito.Mockito.clearInvocations(applicationEventPublisher);
+    assertThat(service.voidCancelled(1)).isEqualTo(1);
+    assertThat(
+            jdbc.queryForObject(
+                "SELECT count(*) FROM ticket_schema.tbl_tickets WHERE state='VOID' AND row_version=1",
+                Integer.class))
+        .isEqualTo(1);
+    var changed =
+        org.mockito.ArgumentCaptor.forClass(
+            com.flashticket.ticket_service.application.event.BuyerTicketsChangedEvent.class);
+    org.mockito.Mockito.verify(applicationEventPublisher).publishEvent(changed.capture());
+    assertThat(changed.getValue().getBuyerSubject()).isEqualTo(buyer);
+    org.mockito.Mockito.clearInvocations(applicationEventPublisher);
+    assertThat(service.voidCancelled(20)).isEqualTo(1);
+    org.mockito.Mockito.verify(applicationEventPublisher).publishEvent(changed.capture());
+    org.mockito.Mockito.clearInvocations(applicationEventPublisher);
+    assertThat(service.voidCancelled(20)).isZero();
+    org.mockito.Mockito.verifyNoInteractions(applicationEventPublisher);
+    assertThat(
+            jdbc.queryForObject(
+                "SELECT count(*) FROM ticket_schema.tbl_tickets WHERE state='VOID' AND row_version=1",
+                Integer.class))
+        .isEqualTo(2);
+    // Hai vé cùng buyer trong một batch vẫn trả count=2 nhưng chỉ phát một event.
+    event = UUID.randomUUID();
+    order = UUID.randomUUID();
+    charge = UUID.randomUUID();
+    service.access(access("PUBLISHED", "1"));
+    service.issue(issue());
+    service.cancel(cancellation());
+    org.mockito.Mockito.clearInvocations(applicationEventPublisher);
+    assertThat(service.voidCancelled(20)).isEqualTo(2);
+    org.mockito.Mockito.verify(applicationEventPublisher).publishEvent(changed.capture());
+    assertThat(changed.getValue().getBuyerSubject()).isEqualTo(buyer);
   }
 
   @Test
@@ -368,7 +460,12 @@ class TicketPostgresIT {
         .issue(org.mockito.ArgumentMatchers.any(UUID.class));
     var failing =
         new TicketService(
-            jdbc, JSON, new JdbcTransactionManager(jdbc.getDataSource()), tokens, saga());
+            jdbc,
+            JSON,
+            new JdbcTransactionManager(jdbc.getDataSource()),
+            tokens,
+            saga(),
+            applicationEventPublisher);
     assertThatThrownBy(() -> failing.issue(issue()))
         .isInstanceOf(com.flashticket.ticket_service.qr.QrUnavailableException.class);
     for (String table :

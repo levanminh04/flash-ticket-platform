@@ -31,14 +31,24 @@ class TicketApiTests {
   private static final UUID CORRELATION = UUID.fromString("00000000-0000-0000-0000-000000000005");
   private static final String ACTOR = "buyer-subject";
   private FakeOperations operations;
+  private com.flashticket.ticket_service.application.TicketListCacheService cache;
   private MockMvc mvc;
   private JwtAuthenticationToken principal;
 
   @BeforeEach
   void setup() {
     operations = new FakeOperations();
+    cache =
+        org.mockito.Mockito.spy(
+            new com.flashticket.ticket_service.application.TicketListCacheService(
+                operations,
+                org.mockito.Mockito.mock(
+                    com.flashticket.ticket_service.redis.service.RedisService.class),
+                new tools.jackson.databind.json.JsonMapper()));
+    org.springframework.test.util.ReflectionTestUtils.setField(
+        cache, "cacheTtl", java.time.Duration.ZERO);
     mvc =
-        MockMvcBuilders.standaloneSetup(new TicketApiController(operations))
+        MockMvcBuilders.standaloneSetup(new TicketApiController(operations, cache))
             .setControllerAdvice(new GlobalExceptionHandler(), new TicketApiExceptionHandler())
             .build();
     Jwt jwt = Jwt.withTokenValue("test-only").header("alg", "RS256").subject(ACTOR).build();
@@ -59,6 +69,36 @@ class TicketApiTests {
         .andExpect(jsonPath("$.tickets[0].qrToken").doesNotExist());
     assertThat(operations.orderId).isEqualTo(ORDER);
     assertThat(operations.actor).isEqualTo(ACTOR);
+  }
+
+  @Test
+  void buyerListUsesCacheWithVerifiedSubject() throws Exception {
+    mvc.perform(
+            get("/api/v1/orders/" + ORDER + "/tickets")
+                .principal(principal)
+                .header("X-Correlation-Id", CORRELATION))
+        .andExpect(status().isOk())
+        .andExpect(header().string("X-Correlation-Id", CORRELATION.toString()))
+        .andExpect(jsonPath("$.issuanceState").value("COMPLETED"));
+    org.mockito.Mockito.verify(cache).listTickets(ORDER, ACTOR);
+  }
+
+  @Test
+  void qrEndpointsNeverUseTicketListCache() throws Exception {
+    mvc.perform(
+            get("/api/v1/tickets/" + TICKET + "/qr")
+                .principal(principal)
+                .accept(MediaType.APPLICATION_JSON))
+        .andExpect(status().isOk())
+        .andExpect(header().string("Cache-Control", "no-store"));
+    mvc.perform(
+            get("/api/v1/tickets/" + TICKET + "/qr")
+                .principal(principal)
+                .accept(MediaType.IMAGE_PNG))
+        .andExpect(status().isOk())
+        .andExpect(header().string("Cache-Control", "no-store"));
+    org.mockito.Mockito.verifyNoInteractions(cache);
+    assertThat(operations.ticketId).isEqualTo(TICKET);
   }
 
   @Test

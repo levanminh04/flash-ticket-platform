@@ -58,6 +58,11 @@ import org.springframework.transaction.support.TransactionTemplate;
 @AutoConfigureMockMvc
 class TicketReadWriteRoutingIT {
   @Autowired DataSource dataSource;
+
+  @Autowired
+  com.flashticket.ticket_service.application.TicketListCacheService ticketListCacheService;
+
+  @MockitoBean com.flashticket.ticket_service.redis.service.RedisService redisService;
   @Autowired EntityManagerFactory emf;
   @Autowired MockMvc mvc;
   @Autowired ConfigurableApplicationContext context;
@@ -130,6 +135,10 @@ class TicketReadWriteRoutingIT {
       properties.put("app.db." + side + ".data-source-properties.sslmode", "disable");
     }
     properties.put("ticket.features.business-enabled", true);
+    properties.put("ticket.buyer-tickets-cache.ttl", "PT0S");
+    properties.put("REDIS_HOST", "127.0.0.1");
+    properties.put("REDIS_PORT", "1");
+    properties.put("REDIS_PASSWORD", "fixture-only");
     properties.put("ticket.features.listeners-enabled", false);
     properties.put("ticket.features.workers-enabled", false);
     properties.put(
@@ -163,6 +172,9 @@ class TicketReadWriteRoutingIT {
 
   @BeforeEach
   void seedAndObserveTransactions() throws Exception {
+    org.springframework.test.util.ReflectionTestUtils.setField(
+        ticketListCacheService, "cacheTtl", Duration.ZERO);
+    reset(redisService);
     fixture = new TicketPostgresIT();
     fixture.temp = temp;
     fixture.setup();
@@ -183,6 +195,9 @@ class TicketReadWriteRoutingIT {
       if (readerStopped) setReaderRunning(true);
       if (replayPaused) setReplayPaused(false);
     } finally {
+      org.springframework.test.util.ReflectionTestUtils.setField(
+          ticketListCacheService, "cacheTtl", Duration.ZERO);
+      reset(redisService);
       TransactionSynchronizationManager.clear();
     }
   }
@@ -432,6 +447,173 @@ class TicketReadWriteRoutingIT {
                 .queryForObject("SELECT pg_is_in_recovery()", Boolean.class))
         .isFalse();
     assertPhysicalRole(true, () -> issuanceRepository.count());
+  }
+
+  @Test
+  void buyerGenerationChangesOnlyAfterOuterCommit() throws Exception {
+    org.springframework.test.util.ReflectionTestUtils.setField(
+        ticketListCacheService, "cacheTtl", Duration.ofSeconds(10));
+    new TransactionTemplate(manager)
+        .execute(
+            status -> {
+              context.publishEvent(
+                  new com.flashticket.ticket_service.application.event.BuyerTicketsChangedEvent(
+                      fixture.buyer));
+              verifyNoInteractions(redisService);
+              return null;
+            });
+    verify(redisService).set(anyString(), anyString());
+    clearInvocations(redisService);
+    UUID ticketId =
+        service.listTickets(fixture.order, fixture.buyer).tickets().getFirst().ticketId();
+    String token = service.qr(ticketId, fixture.buyer);
+    new TransactionTemplate(manager)
+        .execute(
+            status -> {
+              assertThat(
+                      service
+                          .checkIn(
+                              fixture.event,
+                              fixture.organizer,
+                              UUID.randomUUID(),
+                              token,
+                              UUID.randomUUID())
+                          .succeeded())
+                  .isTrue();
+              verifyNoInteractions(redisService);
+              return null;
+            });
+    verify(redisService).set(anyString(), anyString());
+  }
+
+  @Test
+  void rollbackDoesNotInvalidateBuyerGeneration() throws Exception {
+    org.springframework.test.util.ReflectionTestUtils.setField(
+        ticketListCacheService, "cacheTtl", Duration.ofSeconds(10));
+    new TransactionTemplate(manager)
+        .execute(
+            status -> {
+              context.publishEvent(
+                  new com.flashticket.ticket_service.application.event.BuyerTicketsChangedEvent(
+                      fixture.buyer));
+              status.setRollbackOnly();
+              return null;
+            });
+    verifyNoInteractions(redisService);
+    fixture.order = UUID.randomUUID();
+    fixture.charge = UUID.randomUUID();
+    new TransactionTemplate(manager)
+        .execute(
+            status -> {
+              service.issue(fixture.issue());
+              verifyNoInteractions(redisService);
+              status.setRollbackOnly();
+              return null;
+            });
+    verifyNoInteractions(redisService);
+    assertThat(
+            TicketPostgresIT.jdbc.queryForObject(
+                "SELECT count(*) FROM ticket_schema.tbl_issuances WHERE order_id=?",
+                Integer.class,
+                fixture.order))
+        .isZero();
+  }
+
+  @Test
+  void cachedBuyerListDoesNotStartDatabaseTransaction() throws Exception {
+    var result = service.listTickets(fixture.order, fixture.buyer);
+    org.springframework.test.util.ReflectionTestUtils.setField(
+        ticketListCacheService, "cacheTtl", Duration.ofSeconds(10));
+    String buyerKey =
+        "flash-ticket:dev:ticket:buyer-tickets:v1:"
+            + java.util.Base64.getUrlEncoder()
+                .withoutPadding()
+                .encodeToString(fixture.buyer.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    when(redisService.get(buyerKey + ":generation")).thenReturn("g1");
+    when(redisService.get(buyerKey + ":data:g1:order:" + fixture.order))
+        .thenReturn(TicketPostgresIT.JSON.writeValueAsString(result));
+    clearInvocations(service);
+    observations.clear();
+    long connectionsBefore =
+        context
+            .getBean("readDs", HikariDataSource.class)
+            .getHikariPoolMXBean()
+            .getActiveConnections();
+    mvc.perform(
+            get("/api/v1/orders/" + fixture.order + "/tickets")
+                .with(
+                    jwt()
+                        .jwt(token -> token.subject(fixture.buyer))
+                        .authorities(new SimpleGrantedAuthority("ROLE_BUYER"))))
+        .andExpect(status().isOk())
+        .andExpect(jsonPath("$.tickets.length()").value(2));
+    verify(service, never()).listTickets(any(), any());
+    assertThat(observations).isEmpty();
+    assertThat(
+            context
+                .getBean("readDs", HikariDataSource.class)
+                .getHikariPoolMXBean()
+                .getActiveConnections())
+        .isEqualTo(connectionsBefore);
+  }
+
+  @Test
+  void redisInvalidationFailureDoesNotChangeCommittedCheckIn() throws Exception {
+    UUID ticketId =
+        service.listTickets(fixture.order, fixture.buyer).tickets().getFirst().ticketId();
+    String token = service.qr(ticketId, fixture.buyer);
+    org.springframework.test.util.ReflectionTestUtils.setField(
+        ticketListCacheService, "cacheTtl", Duration.ofSeconds(10));
+    doThrow(new org.springframework.data.redis.RedisConnectionFailureException("fixture"))
+        .when(redisService)
+        .set(anyString(), anyString());
+    assertThat(
+            service
+                .checkIn(
+                    fixture.event, fixture.organizer, UUID.randomUUID(), token, UUID.randomUUID())
+                .succeeded())
+        .isTrue();
+    assertThat(
+            TicketPostgresIT.jdbc.queryForObject(
+                "SELECT state FROM ticket_schema.tbl_tickets WHERE id=?", String.class, ticketId))
+        .isEqualTo("USED");
+    assertThat(
+            TicketPostgresIT.jdbc.queryForObject(
+                "SELECT count(*) FROM ticket_schema.tbl_checkin_attempts WHERE ticket_id=? AND succeeded",
+                Integer.class,
+                ticketId))
+        .isEqualTo(1);
+    verify(redisService).set(anyString(), anyString());
+  }
+
+  @Test
+  void cacheMissKeepsReplicaRoutingAndOwnerChecks() throws Exception {
+    org.springframework.test.util.ReflectionTestUtils.setField(
+        ticketListCacheService, "cacheTtl", Duration.ofSeconds(10));
+    when(redisService.get(anyString())).thenReturn("g1", null, "g1", null);
+    observations.clear();
+    mvc.perform(
+            get("/api/v1/orders/" + fixture.order + "/tickets")
+                .with(
+                    jwt()
+                        .jwt(token -> token.subject(fixture.buyer))
+                        .authorities(new SimpleGrantedAuthority("ROLE_BUYER"))))
+        .andExpect(status().isOk())
+        .andExpect(jsonPath("$.tickets.length()").value(2));
+    mvc.perform(
+            get("/api/v1/orders/" + fixture.order + "/tickets")
+                .with(
+                    jwt()
+                        .jwt(token -> token.subject("foreign-buyer"))
+                        .authorities(new SimpleGrantedAuthority("ROLE_BUYER"))))
+        .andExpect(status().isNotFound());
+    assertThat(observations)
+        .isNotEmpty()
+        .allSatisfy(
+            row ->
+                assertThat(row)
+                    .containsEntry("replica", true)
+                    .containsEntry("isolation", "repeatable read"));
   }
 
   @Test
