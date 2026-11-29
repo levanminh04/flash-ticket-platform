@@ -1275,7 +1275,8 @@ def ticket_fixture(root, bash, env, scripts):
     state = root / 'state/k8s/ticket-service'
     env_file = root / 'env/ticket-service.env'
     business = {'RABBITMQ_PASSWORD': 'fixture-ticket-broker', 'MAIL_USERNAME': 'fixture@example.test',
-                'MAIL_PASSWORD': 'fixture-ticket-mail', 'TICKET_MAIL_FROM': 'fixture@example.test'}
+                'MAIL_PASSWORD': 'fixture-ticket-mail', 'TICKET_MAIL_FROM': 'fixture@example.test',
+                'REDIS_PASSWORD': 'fixture-ticket-redis'}
     database = {'PG_RW_HOST': 'writer.fixture', 'PG_RO_HOST': 'reader.fixture', 'PG_DB': 'ticket_db',
                 'PG_USER': 'fixture_ticket', 'PG_PASSWORD': 'fixture-ticket-db',
                 'PG_WRITE_POOL_SIZE': '3', 'PG_READ_POOL_SIZE': '1'}
@@ -1284,7 +1285,7 @@ def ticket_fixture(root, bash, env, scripts):
     def run(values, mode='deploy'):
         env_file.write_text(''.join(f'{key}={value}\n' for key, value in {**business, **database, **values}.items()), encoding='utf-8')
         result = subprocess.run([*command, mode], env=env, capture_output=True, text=True, timeout=90)
-        assert not any(value in result.stdout + result.stderr for value in ('fixture-ticket-db', 'fixture-ticket-broker', 'fixture-ticket-mail', 'legacy-ticket-password'))
+        assert not any(value in result.stdout + result.stderr for value in ('fixture-ticket-db', 'fixture-ticket-broker', 'fixture-ticket-mail', 'legacy-ticket-password', 'fixture-ticket-redis'))
         return result
 
     def live(kind):
@@ -1309,6 +1310,12 @@ def ticket_fixture(root, bash, env, scripts):
             first = (state / 'current').read_text().strip()
             stored = {key: base64.b64decode(value).decode() for key, value in live('Secret-ticket-service-secret')['data'].items()}
             assert all(stored.get(key) == value for key, value in database.items()), 'TICKET_PG_KEYS_NOT_RENDERED'
+            assert stored.get('REDIS_PASSWORD') == business['REDIS_PASSWORD'], 'TICKET_REDIS_KEY_NOT_RENDERED'
+            redis_config = live('ConfigMap')['data']
+            assert redis_config['REDIS_HOST'] == '172.31.41.236' and redis_config['REDIS_PORT'] == '6379'
+            assert redis_config['TICKET_BUYER_TICKETS_CACHE_TTL'] == 'PT10S'
+            assert redis_config['TICKET_BUYER_TICKETS_CACHE_KEY_PREFIX'] == 'flash-ticket:prod:ticket:buyer-tickets:v1:'
+            reject({'REDIS_PASSWORD': ''}, 'MISSING_SECRET_KEYS REDIS_PASSWORD')
             assert not (state / first / 'writer-baseline').exists()
             assert live('HorizontalPodAutoscaler')['spec']['minReplicas'] == live('HorizontalPodAutoscaler')['spec']['maxReplicas'] == 1
             assert not (root / 'api/PodDisruptionBudget.json').exists()
