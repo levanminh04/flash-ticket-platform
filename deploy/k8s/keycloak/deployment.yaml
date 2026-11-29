@@ -17,7 +17,7 @@ spec:
     spec:
       automountServiceAccountToken: false
       nodeSelector:
-        kubernetes.io/hostname: ft84
+        flash-ticket.io/pool: application
       terminationGracePeriodSeconds: 30
       containers:
         - name: keycloak
@@ -26,8 +26,6 @@ spec:
           ports:
             - name: http
               containerPort: 8080
-              # Retain the ft84 endpoint used by internal clients during cutover.
-              hostPort: 8080
           envFrom:
             - secretRef:
                 name: keycloak-secret
@@ -54,6 +52,14 @@ spec:
               readOnly: true
       volumes:
         - name: theme
-          hostPath:
-            path: /opt/flash-ticket-infra/keycloak/keycloak/themes/flash-ticket
-            type: Directory
+          configMap:
+            name: keycloak-theme
+            items:
+              - key: theme-0
+                path: login/messages/messages_en.properties
+              - key: theme-1
+                path: login/messages/messages_vi.properties
+              - key: theme-2
+                path: login/resources/css/flash-ticket.css
+              - key: theme-3
+                path: login/theme.properties
