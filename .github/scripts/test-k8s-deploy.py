@@ -576,7 +576,8 @@ def payment_ha_fixture(root, bash, env, scripts, deployment, config):
     env_file = root / 'env/payment-service.env'
     state = root / 'state/k8s/payment-service'
     business = {'RABBITMQ_PASSWORD': 'fixture-payment-broker', 'PAYMENT_SERVICE_CLIENT_SECRET': 'fixture-payment-client',
-                'VNPAY_HASH_SECRET': 'fixture-payment-hash', 'VNPAY_TMN_CODE': 'fixture-payment-merchant'}
+                'VNPAY_HASH_SECRET': 'fixture-payment-hash', 'VNPAY_TMN_CODE': 'fixture-payment-merchant',
+                'REDIS_PASSWORD': 'fixture-payment-redis'}
     database = {'PG_RW_HOST': 'writer.fixture', 'PG_RO_HOST': 'reader.fixture', 'PG_DB': 'payment_db',
                 'PG_USER': 'fixture_payment', 'PG_PASSWORD': 'fixture-db-value',
                 'PG_WRITE_POOL_SIZE': '5', 'PG_READ_POOL_SIZE': '2'}
@@ -585,7 +586,7 @@ def payment_ha_fixture(root, bash, env, scripts, deployment, config):
     def run(values, mode='deploy'):
         env_file.write_text(''.join(f'{k}={v}\n' for k, v in {**business, **database, **values}.items()), encoding='utf-8')
         result = subprocess.run([*command, mode], env=env, capture_output=True, text=True, timeout=90)
-        assert not any(v in result.stdout + result.stderr for v in ('fixture-db-value', 'fixture-payment-broker', 'legacy-db-value'))
+        assert not any(v in result.stdout + result.stderr for v in ('fixture-db-value', 'fixture-payment-broker', 'legacy-db-value', 'fixture-payment-redis'))
         return result
 
     def live(kind):
@@ -610,6 +611,8 @@ def payment_ha_fixture(root, bash, env, scripts, deployment, config):
             first = (state / 'current').read_text().strip()
             secret = {k: base64.b64decode(v).decode() for k, v in live('Secret')['data'].items()}
             assert all(secret.get(k) == v for k, v in database.items()), 'PAYMENT_PG_KEYS_NOT_RENDERED'
+            assert secret.get('REDIS_PASSWORD') == business['REDIS_PASSWORD'], 'PAYMENT_REDIS_KEY_NOT_RENDERED'
+            reject({'REDIS_PASSWORD': ''}, 'MISSING_SECRET_KEYS REDIS_PASSWORD')
             assert not any(k.startswith('PAYMENT_REPORT_REPLICA_') or k.startswith('PAYMENT_DB_') for k in secret)
             assert live('Deployment')['spec']['replicas'] == 1
             assert live('HorizontalPodAutoscaler')['spec'] == hpa['spec']
@@ -1108,11 +1111,16 @@ def event_fixture(root, bash, env, scripts, deployment, config):
     immutable = {str(p.relative_to(state)): p.read_bytes() for name in (legacy, '1795860001-aaaaaaaaaaaa-1001')
                  for p in (state / name).iterdir() if p.name in ('image', 'deployment.json', 'configmap.json', 'hpa.json', 'service.json', 'secret-env.json', 'writer-baseline')}
 
+    # Giá trị giả lập theo Secret template hiện tại; snapshot lịch sử phía trên giữ nguyên schema cũ.
+    redis = {'EVENT_REDIS_HOST': 'redis.fixture', 'EVENT_REDIS_PORT': '6379',
+             'EVENT_REDIS_USERNAME': 'fixture-event-cache', 'EVENT_REDIS_PASSWORD': 'fixture-event-redis',
+             'EVENT_PUBLIC_CACHE_KEY_PREFIX': 'flash-ticket:fixture:event:public:v1:'}
+
     def run(values, mode='deploy'):
         env_file.write_text('RABBITMQ_PASSWORD=fixture-event-broker\nINTERNAL_SERVICE_CLIENT_SECRET=fixture-event-client\n'
-                            + ''.join(f'{k}={v}\n' for k, v in values.items()), encoding='utf-8')
+                            + ''.join(f'{k}={v}\n' for k, v in {**redis, **values}.items()), encoding='utf-8')
         result = subprocess.run([*command, mode], env=env, capture_output=True, text=True, timeout=90)
-        assert not any(v in result.stdout + result.stderr for v in ('fixture-event-password', 'fixture-legacy-password', 'fixture-legacy-reader-password'))
+        assert not any(v in result.stdout + result.stderr for v in ('fixture-event-password', 'fixture-legacy-password', 'fixture-legacy-reader-password', 'fixture-event-redis'))
         return result
 
     def live(kind):
@@ -1145,6 +1153,9 @@ def event_fixture(root, bash, env, scripts, deployment, config):
             assert (state / 'previous').read_text().strip() == legacy
             assert live('Deployment')['spec']['template']['spec']['containers'][0]['image'] == command[3]
             assert set(pg).issubset(live('Secret')['data']) and 'EVENT_DB_PASSWORD' not in live('Secret')['data']
+            assert all(base64.b64decode(live('Secret')['data'][key]).decode() == value for key, value in redis.items()), 'EVENT_REDIS_KEYS_NOT_RENDERED'
+            for key in redis:
+                reject(dict(pg, **{key: ''}), 'MISSING_SECRET_KEYS ' + key)
             assert not (state / modern / 'writer-baseline').exists()
             assert not (root / 'api/PodDisruptionBudget.json').exists()
             assert live('HorizontalPodAutoscaler')['spec']['maxReplicas'] == 1
