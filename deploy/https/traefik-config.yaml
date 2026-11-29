@@ -25,6 +25,16 @@ spec:
     # Hai process không được cùng ghi acme.json trên PVC.
     updateStrategy:
       type: Recreate
+    # Chỉ ingress được vượt cordon để dùng PVC local hiện có; app vẫn ở worker.
+    tolerations:
+      - key: CriticalAddonsOnly
+        operator: Exists
+      - key: node-role.kubernetes.io/control-plane
+        operator: Exists
+        effect: NoSchedule
+      - key: node.kubernetes.io/unschedulable
+        operator: Exists
+        effect: NoSchedule
     podSecurityContext:
       fsGroup: 65532
     persistence:
