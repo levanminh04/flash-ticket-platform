@@ -3,6 +3,7 @@ package com.flashticket.payment_service.controller;
 import com.flashticket.payment_service.dto.request.ManualSettlementRequest;
 import com.flashticket.payment_service.dto.response.*;
 import com.flashticket.payment_service.entity.enums.RefundState;
+import com.flashticket.payment_service.service.PaymentReadCacheService;
 import com.flashticket.payment_service.service.RefundService;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.Parameter;
@@ -27,6 +28,7 @@ import org.springframework.web.bind.annotation.*;
 @Tag(name = "Refund", description = "Theo dõi và xử lý yêu cầu hoàn")
 public class RefundController {
   RefundService refundService;
+  PaymentReadCacheService paymentReadCacheService;
 
   @Operation(
       summary = "Danh sách yêu cầu hoàn",
@@ -43,7 +45,8 @@ public class RefundController {
       @Parameter(description = "Số yêu cầu trên mỗi trang") @RequestParam(defaultValue = "20")
           int size) {
     return ApiResponse.success(
-        refundService.getRefunds(state, page, size), "Lấy danh sách yêu cầu hoàn thành công");
+        paymentReadCacheService.getRefunds(state, page, size),
+        "Lấy danh sách yêu cầu hoàn thành công");
   }
 
   @Operation(
@@ -83,6 +86,7 @@ public class RefundController {
   public ApiResponse<EventRefundProgressView> getEventRefundProgress(
       @Parameter(description = "Mã sự kiện bị hủy", required = true) @PathVariable UUID eventId) {
     return ApiResponse.success(
-        refundService.getEventRefundProgress(eventId), "Lấy tiến độ hoàn của sự kiện thành công");
+        paymentReadCacheService.getEventRefundProgress(eventId),
+        "Lấy tiến độ hoàn của sự kiện thành công");
   }
 }

@@ -43,6 +43,7 @@ public class RefundServiceImpl implements RefundService {
   private final ContractCodec codec;
   private final RefundMapper refundMapper;
   private final TransactionTemplate paymentTransactionTemplate;
+  private final org.springframework.context.ApplicationEventPublisher applicationEventPublisher;
 
   @Override
   @Transactional(propagation = Propagation.MANDATORY)
@@ -50,7 +51,16 @@ public class RefundServiceImpl implements RefundService {
     // Khóa order của caller và unique(charge_id) giữ một nghĩa vụ hoàn, không đổi reason đã lưu.
     return refundRepository
         .findByChargeId(charge.getId())
-        .orElseGet(() -> refundRepository.save(Refund.pending(charge, reason, createdAt)));
+        .orElseGet(
+            () -> {
+              var savedRefund = refundRepository.save(Refund.pending(charge, reason, createdAt));
+              // Charge không có eventId; snapshot đã được caller khóa/load trong TX này.
+              var snapshot = snapshots.findById(charge.getOrderId()).orElseThrow();
+              applicationEventPublisher.publishEvent(
+                  new com.flashticket.payment_service.event.RefundChangedEvent(
+                      charge.getOrderId(), snapshot.getEventId()));
+              return savedRefund;
+            });
   }
 
   @Override
@@ -59,6 +69,7 @@ public class RefundServiceImpl implements RefundService {
     var data = incomingEnvelope.data();
     // Khóa marker trước inbox để tuần tự hóa việc hủy cùng sự kiện.
     var marker = finance.findForUpdateByEventId(data.eventId()).orElse(null);
+    boolean changed = marker == null;
     if (marker == null) {
       // Chèn đồng thời vi phạm unique thì rollback; message được requeue.
       marker =
@@ -71,6 +82,7 @@ public class RefundServiceImpl implements RefundService {
     if (marker.getCancellationId() == null) {
       marker.setCancellationId(data.cancellationId());
       marker.setCancelledAt(data.cancelledAt());
+      changed = true;
     } else if (!marker.getCancellationId().equals(data.cancellationId())) {
       log.warn(
           "Event already cancelled: eventId={}, cancellationId={}",
@@ -81,7 +93,11 @@ public class RefundServiceImpl implements RefundService {
     if (eventRefundRunRepository.findBySourceCancellationId(marker.getCancellationId()).isEmpty()) {
       eventRefundRunRepository.save(
           EventRefundRun.started(data.eventId(), marker.getCancellationId(), Instant.now()));
+      changed = true;
     }
+    if (changed)
+      applicationEventPublisher.publishEvent(
+          new com.flashticket.payment_service.event.EventPaymentChangedEvent(data.eventId()));
   }
 
   @Override
@@ -138,6 +154,9 @@ public class RefundServiceImpl implements RefundService {
       completeRunIfFinished(runId, now);
     }
     eventRefundRunRepository.save(run);
+    // Batch cuối rỗng vẫn đổi selectionComplete/completedAt nên phải invalidate tiến độ.
+    applicationEventPublisher.publishEvent(
+        new com.flashticket.payment_service.event.EventPaymentChangedEvent(run.getEventId()));
   }
 
   @Override
@@ -216,6 +235,10 @@ public class RefundServiceImpl implements RefundService {
         item.get().setState(EventRefundItemState.REFUND_PENDING);
         item.get().setUpdatedAt(Instant.now());
       }
+      var snapshot = snapshots.findById(refund.getOrderId()).orElseThrow();
+      applicationEventPublisher.publishEvent(
+          new com.flashticket.payment_service.event.RefundChangedEvent(
+              refund.getOrderId(), snapshot.getEventId()));
     }
     return toAdminView(refund);
   }
@@ -306,6 +329,10 @@ public class RefundServiceImpl implements RefundService {
       item.get().setUpdatedAt(completedAt);
       completeRunIfFinished(item.get().getId().getRunId(), completedAt);
     }
+    var snapshot = snapshots.findById(refund.getOrderId()).orElseThrow();
+    applicationEventPublisher.publishEvent(
+        new com.flashticket.payment_service.event.RefundChangedEvent(
+            refund.getOrderId(), snapshot.getEventId()));
   }
 
   private void completeRunIfFinished(UUID runId, Instant now) {

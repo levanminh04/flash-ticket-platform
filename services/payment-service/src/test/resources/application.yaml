@@ -1,4 +1,13 @@
 spring:
+  data:
+    redis:
+      host: 127.0.0.1
+      port: 6379
+      username: ""
+      password: ""
+      database: 0
+      connect-timeout: PT0.2S
+      timeout: PT0.2S
   application:
     name: payment-service
   security:
@@ -29,6 +38,12 @@ eureka:
     enabled: false
 
 payment:
+  read-cache:
+    key-prefix: "flash-ticket:test:payment:client-read:v1:"
+    payment-status-ttl: PT0S
+    refund-list-ttl: PT0S
+    refund-progress-ttl: PT0S
+    reconciliation-ttl: PT0S
   worker:
     enabled: false
   booking:
@@ -51,6 +66,9 @@ vnpay:
   app-return-url: flash-ticket://payment-return
 
 management:
+  health:
+    redis:
+      enabled: false
   endpoint:
     health:
       probes:

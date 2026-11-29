@@ -50,7 +50,8 @@ class CinemaVNPayServiceTest {
           new org.springframework.transaction.support.TransactionTemplate(
               mock(org.springframework.transaction.PlatformTransactionManager.class)),
           mock(OrderPaymentSnapshotMapper.class),
-          mock(PaymentSagaService.class));
+          mock(PaymentSagaService.class),
+          mock(org.springframework.context.ApplicationEventPublisher.class));
   final OrderPaymentSnapshot snapshot = PaymentReadFixtures.snapshot(null, "buyer");
   final PaymentAttempt attempt =
       PaymentAttempt.pending(

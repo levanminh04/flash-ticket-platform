@@ -64,6 +64,7 @@ public class PaymentService {
   TransactionTemplate paymentTransactionTemplate;
   OrderPaymentSnapshotMapper snapshotMapper;
   PaymentSagaService paymentSagaService;
+  org.springframework.context.ApplicationEventPublisher applicationEventPublisher;
 
   @Transactional(propagation = Propagation.NEVER)
   public PaymentStart createPayment(
@@ -139,6 +140,10 @@ public class PaymentService {
             requestHash);
     payment.setPaymentUrl(buildVNPayUrl(snapshot, payment, clientIp));
     var saved = attempts.save(payment);
+    // Phát trong TX; listener chỉ đổi generation sau khi dữ liệu commit.
+    applicationEventPublisher.publishEvent(
+        new com.flashticket.payment_service.event.PaymentChangedEvent(
+            snapshot.getOrderId(), snapshot.getEventId()));
     log.info("Payment created: orderId={}, attemptId={}", snapshot.getOrderId(), saved.getId());
     return starts.toDto(saved, incomingPurchase.expiresAt());
   }
@@ -159,9 +164,10 @@ public class PaymentService {
     var observedOrderId = attempts.findOrderIdById(attemptId).orElse(null);
     if (observedOrderId == null) return "{\"RspCode\":\"01\",\"Message\":\"Order not found\"}";
     // Cùng thứ tự snapshot -> attempt -> Saga, tránh deadlock với start/decision.
-    snapshots
-        .findForUpdateByOrderId(observedOrderId)
-        .orElseThrow(() -> new PaymentException(PaymentErrorCode.PAYMENT_NOT_READY));
+    var lockedSnapshot =
+        snapshots
+            .findForUpdateByOrderId(observedOrderId)
+            .orElseThrow(() -> new PaymentException(PaymentErrorCode.PAYMENT_NOT_READY));
     var payment = attempts.findForUpdateById(attemptId).orElse(null);
     if (payment == null || !"VNPAY".equals(payment.getProvider()))
       return "{\"RspCode\":\"01\",\"Message\":\"Order not found\"}";
@@ -223,6 +229,9 @@ public class PaymentService {
             : failed ? PaymentAttemptState.FAILED : PaymentAttemptState.UNKNOWN);
     payment.setFinishedAt(payment.getState() == PaymentAttemptState.UNKNOWN ? null : Instant.now());
     attempts.save(payment);
+    applicationEventPublisher.publishEvent(
+        new com.flashticket.payment_service.event.PaymentChangedEvent(
+            payment.getOrderId(), lockedSnapshot.getEventId()));
     log.info("IPN processed: attemptId={}, state={}", payment.getId(), payment.getState());
     return "{\"RspCode\":\"00\",\"Message\":\"Confirm success\"}";
   }

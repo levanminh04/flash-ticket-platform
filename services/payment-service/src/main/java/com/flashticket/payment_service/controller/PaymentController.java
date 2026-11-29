@@ -2,6 +2,7 @@ package com.flashticket.payment_service.controller;
 
 import com.flashticket.payment_service.dto.request.CreatePaymentRequest;
 import com.flashticket.payment_service.dto.response.*;
+import com.flashticket.payment_service.service.PaymentReadCacheService;
 import com.flashticket.payment_service.service.PaymentService;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.Parameter;
@@ -29,6 +30,7 @@ import org.springframework.web.bind.annotation.*;
 @Tag(name = "Payment", description = "Thanh toán VNPay, IPN và tra cứu trạng thái")
 public class PaymentController {
   PaymentService paymentService;
+  PaymentReadCacheService paymentReadCacheService;
 
   @Operation(
       summary = "Tạo thanh toán VNPay",
@@ -72,7 +74,7 @@ public class PaymentController {
           @RequestParam(required = false)
           UUID requestId,
       @AuthenticationPrincipal Jwt jwt) {
-    var response = paymentService.getPayment(orderId, requestId, jwt.getSubject());
+    var response = paymentReadCacheService.getPayment(orderId, requestId, jwt.getSubject());
     log.info("[PaymentController] getPayment - Retrieved payment for order: {}", orderId);
     return ApiResponse.success(response, "Lấy thông tin thanh toán thành công");
   }

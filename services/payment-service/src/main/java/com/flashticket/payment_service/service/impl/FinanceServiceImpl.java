@@ -37,6 +37,7 @@ public class FinanceServiceImpl implements FinanceService {
   private final MessagingService messaging;
   private final ContractCodec codec;
   private final MoneyMapper money;
+  private final org.springframework.context.ApplicationEventPublisher applicationEventPublisher;
 
   @Override
   @Transactional
@@ -58,6 +59,8 @@ public class FinanceServiceImpl implements FinanceService {
               feeRate,
               version,
               Instant.now()));
+      applicationEventPublisher.publishEvent(
+          new com.flashticket.payment_service.event.EventPaymentChangedEvent(eventId));
       return;
     }
     if (stored.getFeeRate() != null) {
@@ -75,6 +78,8 @@ public class FinanceServiceImpl implements FinanceService {
     stored.setEventEndsAt(data.eventEndsAt());
     stored.setFeeRate(feeRate);
     stored.setSourceFeeVersion(version);
+    applicationEventPublisher.publishEvent(
+        new com.flashticket.payment_service.event.EventPaymentChangedEvent(eventId));
   }
 
   @Override
@@ -111,6 +116,17 @@ public class FinanceServiceImpl implements FinanceService {
 
   @Override
   @Transactional
+  public void checkReconciliationAccess(UUID eventId, String actorSubject, boolean admin) {
+    // Cache hit vẫn đọc primary vì finance-configured có thể đổi organizer.
+    var stored = finance.findById(eventId).orElse(null);
+    if (stored == null || stored.getFeeRate() == null)
+      throw new PaymentException(PaymentErrorCode.RESOURCE_NOT_FOUND);
+    if (!admin && !stored.getOrganizerSubject().equals(actorSubject))
+      throw new PaymentException(PaymentErrorCode.RESOURCE_NOT_FOUND);
+  }
+
+  @Override
+  @Transactional
   public EventReconciliationView confirmReconciliation(
       UUID eventId, ReconciliationRequest request, String adminSubject) {
     if (adminSubject == null || adminSubject.isBlank())
@@ -136,6 +152,8 @@ public class FinanceServiceImpl implements FinanceService {
     payout.setReconciledAt(Instant.now());
     payout.setReconciliationEvidence(request.evidence());
     var saved = payouts.save(payout);
+    applicationEventPublisher.publishEvent(
+        new com.flashticket.payment_service.event.EventPaymentChangedEvent(eventId));
     log.info("Event reconciled: eventId={}, adminSubject={}", eventId, adminSubject);
     return buildReconciliation(stored, saved);
   }
@@ -161,6 +179,8 @@ public class FinanceServiceImpl implements FinanceService {
       throw new PaymentException(PaymentErrorCode.RECONCILIATION_STALE);
     payout.setPaidBy(adminSubject);
     payout.setPaidAt(Instant.now());
+    applicationEventPublisher.publishEvent(
+        new com.flashticket.payment_service.event.EventPaymentChangedEvent(eventId));
     log.info("Event payout marked paid: eventId={}, adminSubject={}", eventId, adminSubject);
     return buildReconciliation(stored, payout);
   }
