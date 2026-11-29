@@ -41,8 +41,8 @@ class AvailabilityCacheServiceTests {
   JsonMapper jsonMapper;
   RedisService redisService;
   AvailabilityCacheService cacheService;
-  private static final String PREFIX = "test:booking:availability:v2:";
-  private static final Duration TTL = Duration.ofMinutes(15);
+  private static final String PREFIX = "test:booking:availability:v3:";
+  private static final Duration TTL = Duration.ofSeconds(2);
 
   @BeforeEach
   void setUp() {

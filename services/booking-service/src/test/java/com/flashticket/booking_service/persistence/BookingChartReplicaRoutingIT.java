@@ -5,13 +5,11 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
-import com.flashticket.booking_service.config.BookingChartReplicaHealth;
 import com.flashticket.booking_service.config.BookingDataSourceConfig;
 import com.flashticket.booking_service.config.BookingJsonConfig;
 import com.flashticket.booking_service.dto.response.SalesStatisticsChartView;
@@ -43,9 +41,6 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.TimeZone;
 import java.util.UUID;
-import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -55,7 +50,6 @@ import org.hibernate.cfg.JdbcSettings;
 import org.hibernate.engine.spi.SessionImplementor;
 import org.hibernate.resource.jdbc.spi.StatementInspector;
 import org.junit.jupiter.api.Test;
-import org.slf4j.LoggerFactory;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
 import org.springframework.boot.convert.ApplicationConversionService;
 import org.springframework.boot.hibernate.autoconfigure.HibernateJpaAutoConfiguration;
@@ -243,178 +237,6 @@ class BookingChartReplicaRoutingIT {
   }
 
   @Test
-  void routesOnlyEligibleAdminChartToStandby() throws Exception {
-    String replicationPassword = UUID.randomUUID().toString();
-    var originalTimeZone = TimeZone.getDefault();
-    // pgJDBC gửi múi giờ mặc định của JVM; dùng tên chuẩn mà image PG16 nhận được.
-    TimeZone.setDefault(TimeZone.getTimeZone("UTC"));
-    try (var network = Network.newNetwork();
-        var primary = primary(network, replicationPassword, true);
-        var standby = standby(network, replicationPassword, true)) {
-      startReplication(primary, standby);
-      initializeBookingSchema(primary, standby);
-      bookingContext(primary, standby)
-          .run(
-              context -> {
-                assertThat(context).hasNotFailed();
-                var chart = context.getBean(SalesStatisticsCacheService.class);
-                var health =
-                    context.getBean("bookingChartReplicaHealth", BookingChartReplicaHealth.class);
-                var date = LocalDate.of(2026, 1, 1);
-                var initialWriter = chartQueryCounts(primary);
-                var initialReader = chartQueryCounts(standby);
-
-                // Chưa chạy probe: cả hai aggregate phải vào writer.
-                assertThat(
-                        chart
-                            .getSalesStatisticsChart(null, date, date, SalesGrouping.DAY)
-                            .getItems())
-                    .hasSize(1);
-                var afterWriter = chartQueryCounts(primary);
-                assertThat(afterWriter)
-                    .containsExactly(initialWriter.get(0) + 1, initialWriter.get(1) + 1);
-                assertThat(chartQueryCounts(standby)).isEqualTo(initialReader);
-
-                // Đợi replay tới mốc WAL thật rồi dùng chính probe của Booking để mở gate.
-                String flushed = psql(primary, "select pg_current_wal_flush_lsn()");
-                Awaitility.await()
-                    .atMost(Duration.ofSeconds(15))
-                    .untilAsserted(
-                        () ->
-                            assertThat(
-                                    psql(
-                                        standby,
-                                        "select pg_last_wal_replay_lsn() >= '%s'::pg_lsn"
-                                            .formatted(flushed)))
-                                .isEqualTo("t"));
-                ReflectionTestUtils.invokeMethod(health, "refresh");
-                assertThat(
-                        chart
-                            .getSalesStatisticsChart(null, date, date, SalesGrouping.DAY)
-                            .getItems())
-                    .hasSize(1);
-                assertThat(chartQueryCounts(primary)).isEqualTo(afterWriter);
-                assertThat(chartQueryCounts(standby))
-                    .containsExactly(initialReader.get(0) + 1, initialReader.get(1) + 1);
-              });
-    } finally {
-      TimeZone.setDefault(originalTimeZone);
-    }
-  }
-
-  @Test
-  void routesAdminChartToWriterWhenReplicaFlagIsOff() throws Exception {
-    String replicationPassword = UUID.randomUUID().toString();
-    var originalTimeZone = TimeZone.getDefault();
-    TimeZone.setDefault(TimeZone.getTimeZone("UTC"));
-    try (var network = Network.newNetwork();
-        var primary = primary(network, replicationPassword, true);
-        var standby = standby(network, replicationPassword, true)) {
-      startReplication(primary, standby);
-      initializeBookingSchema(primary, standby);
-      bookingContext(primary, standby)
-          .withPropertyValues("booking.sales-chart-replica.enabled=false")
-          .run(
-              context -> {
-                assertThat(context)
-                    .hasNotFailed()
-                    .doesNotHaveBean("bookingChartReaderDataSource")
-                    .doesNotHaveBean("bookingChartReplicaHealth")
-                    .doesNotHaveBean("bookingAdminChartReadTransactionTemplate");
-                var initialWriter = chartQueryCounts(primary);
-                var initialReader = chartQueryCounts(standby);
-                var chart = context.getBean(SalesStatisticsCacheService.class);
-                var date = LocalDate.of(2026, 1, 1);
-                assertThat(
-                        chart
-                            .getSalesStatisticsChart(null, date, date, SalesGrouping.DAY)
-                            .getItems())
-                    .hasSize(1);
-                assertThat(chartQueryCounts(primary))
-                    .containsExactly(initialWriter.get(0) + 1, initialWriter.get(1) + 1);
-                assertThat(chartQueryCounts(standby)).isEqualTo(initialReader);
-              });
-    } finally {
-      TimeZone.setDefault(originalTimeZone);
-    }
-  }
-
-  @Test
-  void keepsOrganizerChartAndWriteOnWriterWithEligibleStandby() throws Exception {
-    String replicationPassword = UUID.randomUUID().toString();
-    var originalTimeZone = TimeZone.getDefault();
-    TimeZone.setDefault(TimeZone.getTimeZone("UTC"));
-    try (var network = Network.newNetwork();
-        var primary = primary(network, replicationPassword, true);
-        var standby = standby(network, replicationPassword, true)) {
-      startReplication(primary, standby);
-      initializeBookingSchema(primary, standby);
-      psql(primary, "create table booking_schema.b4_writer_marker (id uuid primary key)");
-      psql(primary, "grant insert on booking_schema.b4_writer_marker to booking_owner");
-      bookingContext(primary, standby)
-          .run(
-              context -> {
-                assertThat(context).hasNotFailed();
-                var chart = context.getBean(SalesStatisticsCacheService.class);
-                var health =
-                    context.getBean("bookingChartReplicaHealth", BookingChartReplicaHealth.class);
-                String flushed = psql(primary, "select pg_current_wal_flush_lsn()");
-                Awaitility.await()
-                    .atMost(Duration.ofSeconds(15))
-                    .untilAsserted(
-                        () ->
-                            assertThat(
-                                    psql(
-                                        standby,
-                                        "select pg_last_wal_replay_lsn() >= '%s'::pg_lsn"
-                                            .formatted(flushed)))
-                                .isEqualTo("t"));
-                var initialWriter = chartQueryCounts(primary);
-                var initialReader = chartQueryCounts(standby);
-                ReflectionTestUtils.invokeMethod(health, "refresh");
-                assertThat(health.tryBeginRead())
-                    .as("Standby đủ điều kiện trước ca đối chứng")
-                    .isTrue();
-                health.finishRead();
-
-                var date = LocalDate.of(2026, 1, 1);
-                assertThat(
-                        chart
-                            .getSalesStatisticsChart("b4-organizer", date, date, SalesGrouping.DAY)
-                            .getItems())
-                    .hasSize(1);
-                assertThat(chartQueryCounts(primary))
-                    .containsExactly(initialWriter.get(0) + 1, initialWriter.get(1) + 1);
-                assertThat(chartQueryCounts(standby)).isEqualTo(initialReader);
-
-                // Transaction thường ghi qua datasource của Booking, không dùng kết nối psql.
-                var jdbc = new JdbcTemplate(context.getBean(DataSource.class));
-                var transaction =
-                    new TransactionTemplate(context.getBean(PlatformTransactionManager.class));
-                var marker = UUID.randomUUID();
-                assertThat(health.tryBeginRead())
-                    .as("Standby vẫn đủ điều kiện trước khi ghi")
-                    .isTrue();
-                health.finishRead();
-                transaction.executeWithoutResult(
-                    status -> {
-                      assertThat(jdbc.queryForObject("select pg_is_in_recovery()", Boolean.class))
-                          .isFalse();
-                      assertThat(
-                              jdbc.update(
-                                  "insert into booking_schema.b4_writer_marker (id) values (?)",
-                                  marker))
-                          .isEqualTo(1);
-                    });
-                assertThat(psql(primary, "select id from booking_schema.b4_writer_marker"))
-                    .isEqualTo(marker.toString());
-              });
-    } finally {
-      TimeZone.setDefault(originalTimeZone);
-    }
-  }
-
-  @Test
   void returnsCachedAdminChartWithoutBorrowingDatabaseConnections() throws Exception {
     String replicationPassword = UUID.randomUUID().toString();
     var originalTimeZone = TimeZone.getDefault();
@@ -431,13 +253,15 @@ class BookingChartReplicaRoutingIT {
           .run(
               context -> {
                 assertThat(context).hasNotFailed();
-                var writerPool = context.getBean("bookingWriterDataSource", HikariDataSource.class);
-                var readerPool =
-                    context.getBean("bookingChartReaderDataSource", HikariDataSource.class);
+                var writerPool = context.getBean("writeDs", HikariDataSource.class);
+                var readerPool = context.getBean("readDs", HikariDataSource.class);
                 var meters = context.getBean(SimpleMeterRegistry.class);
                 var tracker = new MicrometerMetricsTrackerFactory(meters);
                 writerPool.setMetricsTrackerFactory(tracker);
                 readerPool.setMetricsTrackerFactory(tracker);
+                // Warmup phục vụ counter; không dùng raw pool làm bằng chứng routing nghiệp vụ.
+                try (var ignored = writerPool.getConnection();
+                    var ignoredReader = readerPool.getConnection()) {}
 
                 String flushed = psql(primary, "select pg_current_wal_flush_lsn()");
                 Awaitility.await()
@@ -450,14 +274,7 @@ class BookingChartReplicaRoutingIT {
                                         "select pg_last_wal_replay_lsn() >= '%s'::pg_lsn"
                                             .formatted(flushed)))
                                 .isEqualTo("t"));
-                var health =
-                    context.getBean("bookingChartReplicaHealth", BookingChartReplicaHealth.class);
-                ReflectionTestUtils.invokeMethod(health, "refresh");
-                assertThat(health.tryBeginRead())
-                    .as("Standby đủ điều kiện trước cache hit")
-                    .isTrue();
-                health.finishRead();
-                // Probe vừa mượn kết nối thật ở cả hai pool, nên có thể dùng counter làm đối chứng.
+                // Warmup vừa mượn kết nối ở cả hai pool; đo delta riêng cho cache hit.
                 var writerAcquires =
                     meters
                         .get("hikaricp.connections.acquire")
@@ -564,8 +381,6 @@ class BookingChartReplicaRoutingIT {
               context -> {
                 assertThat(context).hasNotFailed();
                 var chart = context.getBean(SalesStatisticsCacheService.class);
-                var health =
-                    context.getBean("bookingChartReplicaHealth", BookingChartReplicaHealth.class);
                 String flushed = psql(primary, "select pg_current_wal_flush_lsn()");
                 Awaitility.await()
                     .atMost(Duration.ofSeconds(15))
@@ -580,7 +395,6 @@ class BookingChartReplicaRoutingIT {
                 var initialWriter = chartQueryCounts(primary);
                 var initialReader = chartQueryCounts(standby);
                 entityManagerFactory.set(context.getBean(EntityManagerFactory.class));
-                ReflectionTestUtils.invokeMethod(health, "refresh");
                 var date = LocalDate.of(2026, 1, 1);
                 assertThat(
                         chart
@@ -664,17 +478,17 @@ class BookingChartReplicaRoutingIT {
           .run(
               context -> {
                 assertThat(context).hasNotFailed();
-                var writerPool = context.getBean("bookingWriterDataSource", HikariDataSource.class);
-                var readerPool =
-                    context.getBean("bookingChartReaderDataSource", HikariDataSource.class);
+                var writerPool = context.getBean("writeDs", HikariDataSource.class);
+                var readerPool = context.getBean("readDs", HikariDataSource.class);
                 var meters = context.getBean(SimpleMeterRegistry.class);
                 var tracker = new MicrometerMetricsTrackerFactory(meters);
                 writerPool.setMetricsTrackerFactory(tracker);
                 readerPool.setMetricsTrackerFactory(tracker);
+                // Warmup phục vụ counter; không dùng raw pool làm bằng chứng routing nghiệp vụ.
+                try (var ignored = writerPool.getConnection();
+                    var ignoredReader = readerPool.getConnection()) {}
                 var chart = context.getBean(SalesStatisticsCacheService.class);
                 var redis = context.getBean(RedisService.class);
-                var health =
-                    context.getBean("bookingChartReplicaHealth", BookingChartReplicaHealth.class);
                 var date = LocalDate.of(2026, 1, 1);
                 String key = "b4-failure-test:chart:v2:system:2026-01-01:2026-01-01:DAY";
                 String flushed = psql(primary, "select pg_current_wal_flush_lsn()");
@@ -690,9 +504,6 @@ class BookingChartReplicaRoutingIT {
                                 .isEqualTo("t"));
                 var initialWriter = chartQueryCounts(primary);
                 entityManagerFactory.set(context.getBean(EntityManagerFactory.class));
-                ReflectionTestUtils.invokeMethod(health, "refresh");
-                assertThat(health.tryBeginRead()).isTrue();
-                health.finishRead();
                 var writerAcquires =
                     meters
                         .get("hikaricp.connections.acquire")
@@ -722,261 +533,17 @@ class BookingChartReplicaRoutingIT {
                 verify(redis).get(key);
                 verifyNoMoreInteractions(redis);
 
-                // Không gọi probe lại: request mới phải chọn writer, không tái sử dụng mẫu cũ.
+                // Request sau lỗi vẫn đọc replica; không có health fallback writer.
                 assertThat(
                         chart
                             .getSalesStatisticsChart(null, date, date, SalesGrouping.DAY)
                             .getItems())
                     .hasSize(1);
-                assertThat(readerAcquires.count()).isEqualTo(readerBefore + 1);
-                assertThat(chartQueryCounts(primary))
-                    .containsExactly(initialWriter.get(0) + 1, initialWriter.get(1) + 1);
+                assertThat(readerAcquires.count()).isEqualTo(readerBefore + 2);
+                assertThat(chartQueryCounts(primary)).isEqualTo(initialWriter);
                 verify(redis, org.mockito.Mockito.times(2)).get(key);
                 verify(redis).set(eq(key), anyString(), eq(Duration.ofSeconds(30)));
                 verifyNoMoreInteractions(redis);
-              });
-    } finally {
-      TimeZone.setDefault(originalTimeZone);
-    }
-  }
-
-  @Test
-  void routesToWriterWhileReplayIsPausedAndBackToStandbyAfterCatchUp() throws Exception {
-    String replicationPassword = UUID.randomUUID().toString();
-    var originalTimeZone = TimeZone.getDefault();
-    TimeZone.setDefault(TimeZone.getTimeZone("UTC"));
-    try (var network = Network.newNetwork();
-        var primary = primary(network, replicationPassword, true);
-        var standby = standby(network, replicationPassword, true)) {
-      startReplication(primary, standby);
-      initializeBookingSchema(primary, standby);
-      psql(primary, "create table public.booking_b47_marker (id uuid primary key)");
-      bookingContext(primary, standby)
-          .run(
-              context -> {
-                assertThat(context).hasNotFailed();
-                var chart = context.getBean(SalesStatisticsCacheService.class);
-                var health =
-                    context.getBean("bookingChartReplicaHealth", BookingChartReplicaHealth.class);
-                String beforePauseLsn = psql(primary, "select pg_current_wal_flush_lsn()");
-                Awaitility.await()
-                    .atMost(Duration.ofSeconds(15))
-                    .untilAsserted(
-                        () ->
-                            assertThat(
-                                    psql(
-                                        standby,
-                                        "select pg_last_wal_replay_lsn() >= '%s'::pg_lsn"
-                                            .formatted(beforePauseLsn)))
-                                .isEqualTo("t"));
-                ReflectionTestUtils.invokeMethod(health, "refresh");
-                assertThat(health.tryBeginRead()).as("Standby đủ điều kiện trước pause").isTrue();
-                health.finishRead();
-
-                String marker = UUID.randomUUID().toString();
-                String readMarker = "select id from public.booking_b47_marker";
-                String pauseState = "select pg_get_wal_replay_pause_state()";
-                var date = LocalDate.of(2026, 1, 1);
-                var initialWriter = chartQueryCounts(primary);
-                var initialReader = chartQueryCounts(standby);
-                String markerFlushLsn;
-                try {
-                  psql(standby, "select pg_wal_replay_pause()");
-                  Awaitility.await()
-                      .atMost(Duration.ofSeconds(15))
-                      .untilAsserted(
-                          () -> assertThat(psql(standby, pauseState)).isEqualTo("paused"));
-                  psql(
-                      primary,
-                      "insert into public.booking_b47_marker values ('%s')".formatted(marker));
-                  markerFlushLsn = psql(primary, "select pg_current_wal_flush_lsn()");
-                  assertThat(psql(primary, readMarker)).isEqualTo(marker);
-                  assertThat(psql(standby, readMarker)).isEmpty();
-
-                  // Probe phải đóng gate dù mẫu trước pause từng hợp lệ.
-                  ReflectionTestUtils.invokeMethod(health, "refresh");
-                  assertThat(
-                          chart
-                              .getSalesStatisticsChart(null, date, date, SalesGrouping.DAY)
-                              .getItems())
-                      .hasSize(1);
-                  assertThat(chartQueryCounts(primary))
-                      .containsExactly(initialWriter.get(0) + 1, initialWriter.get(1) + 1);
-                  assertThat(chartQueryCounts(standby)).isEqualTo(initialReader);
-                } finally {
-                  psql(standby, "select pg_wal_replay_resume()");
-                }
-                Awaitility.await()
-                    .atMost(Duration.ofSeconds(15))
-                    .untilAsserted(
-                        () -> {
-                          assertThat(psql(standby, pauseState)).isEqualTo("not paused");
-                          assertThat(psql(standby, readMarker)).isEqualTo(marker);
-                          assertThat(
-                                  psql(
-                                      standby,
-                                      "select pg_last_wal_replay_lsn() >= '%s'::pg_lsn"
-                                          .formatted(markerFlushLsn)))
-                              .isEqualTo("t");
-                        });
-                ReflectionTestUtils.invokeMethod(health, "refresh");
-                assertThat(
-                        chart
-                            .getSalesStatisticsChart(null, date, date, SalesGrouping.DAY)
-                            .getItems())
-                    .hasSize(1);
-                assertThat(chartQueryCounts(primary))
-                    .containsExactly(initialWriter.get(0) + 1, initialWriter.get(1) + 1);
-                assertThat(chartQueryCounts(standby))
-                    .containsExactly(initialReader.get(0) + 1, initialReader.get(1) + 1);
-              });
-    } finally {
-      TimeZone.setDefault(originalTimeZone);
-    }
-  }
-
-  @Test
-  void routesToWriterWhenReplicaSampleExpires() throws Exception {
-    String replicationPassword = UUID.randomUUID().toString();
-    var originalTimeZone = TimeZone.getDefault();
-    TimeZone.setDefault(TimeZone.getTimeZone("UTC"));
-    try (var network = Network.newNetwork();
-        var primary = primary(network, replicationPassword, true);
-        var standby = standby(network, replicationPassword, true)) {
-      startReplication(primary, standby);
-      initializeBookingSchema(primary, standby);
-      bookingContext(primary, standby)
-          .withPropertyValues("booking.sales-chart-replica.max-sample-age=PT3S")
-          .run(
-              context -> {
-                assertThat(context).hasNotFailed();
-                var chart = context.getBean(SalesStatisticsCacheService.class);
-                var health =
-                    context.getBean("bookingChartReplicaHealth", BookingChartReplicaHealth.class);
-                String flushed = psql(primary, "select pg_current_wal_flush_lsn()");
-                Awaitility.await()
-                    .atMost(Duration.ofSeconds(15))
-                    .untilAsserted(
-                        () ->
-                            assertThat(
-                                    psql(
-                                        standby,
-                                        "select pg_last_wal_replay_lsn() >= '%s'::pg_lsn"
-                                            .formatted(flushed)))
-                                .isEqualTo("t"));
-                ReflectionTestUtils.invokeMethod(health, "refresh");
-                assertThat(health.tryBeginRead()).as("Mẫu mới phải cấp được permit").isTrue();
-                health.finishRead();
-
-                // Không refresh: đợi mẫu hết tuổi, luôn nhả permit nếu lần kiểm còn hợp lệ.
-                Awaitility.await()
-                    .atMost(Duration.ofSeconds(10))
-                    .until(
-                        () -> {
-                          if (!health.tryBeginRead()) return true;
-                          health.finishRead();
-                          return false;
-                        });
-                String currentFlush = psql(primary, "select pg_current_wal_flush_lsn()");
-                Awaitility.await()
-                    .atMost(Duration.ofSeconds(15))
-                    .untilAsserted(
-                        () ->
-                            assertThat(
-                                    psql(
-                                        standby,
-                                        """
-                        select pg_is_in_recovery()
-                           and pg_get_wal_replay_pause_state() = 'not paused'
-                           and pg_last_wal_replay_lsn() >= '%s'::pg_lsn
-                           and exists (select 1 from pg_stat_wal_receiver where status = 'streaming')
-                        """
-                                            .formatted(currentFlush)))
-                                .isEqualTo("t"));
-
-                var initialWriter = chartQueryCounts(primary);
-                var initialReader = chartQueryCounts(standby);
-                var date = LocalDate.of(2026, 1, 1);
-                assertThat(
-                        chart
-                            .getSalesStatisticsChart(null, date, date, SalesGrouping.DAY)
-                            .getItems())
-                    .hasSize(1);
-                assertThat(chartQueryCounts(primary))
-                    .containsExactly(initialWriter.get(0) + 1, initialWriter.get(1) + 1);
-                assertThat(chartQueryCounts(standby)).isEqualTo(initialReader);
-              });
-    } finally {
-      TimeZone.setDefault(originalTimeZone);
-    }
-  }
-
-  @Test
-  void routesToWriterWhenReaderEndpointIsDown() throws Exception {
-    String replicationPassword = UUID.randomUUID().toString();
-    var originalTimeZone = TimeZone.getDefault();
-    TimeZone.setDefault(TimeZone.getTimeZone("UTC"));
-    try (var network = Network.newNetwork();
-        var primary = primary(network, replicationPassword, true);
-        var standby = standby(network, replicationPassword, true)) {
-      startReplication(primary, standby);
-      initializeBookingSchema(primary, standby);
-      bookingContext(primary, standby)
-          .withPropertyValues(
-              "booking.sales-chart-replica.max-sample-age=PT1M",
-              "booking.sales-chart-replica.datasource.connection-timeout=2000",
-              "booking.sales-chart-replica.datasource.validation-timeout=1000",
-              "booking.sales-chart-replica.datasource.jdbc-url=jdbc:postgresql://127.0.0.1:%d/booking_db?connectTimeout=2&socketTimeout=2"
-                  .formatted(standby.getMappedPort(5432)))
-          .run(
-              context -> {
-                assertThat(context).hasNotFailed();
-                var chart = context.getBean(SalesStatisticsCacheService.class);
-                var health =
-                    context.getBean("bookingChartReplicaHealth", BookingChartReplicaHealth.class);
-                var failedProbes =
-                    context
-                        .getBean(SimpleMeterRegistry.class)
-                        .get("booking.sales.chart.replica.probe")
-                        .tag("outcome", "error")
-                        .counter();
-                String flushed = psql(primary, "select pg_current_wal_flush_lsn()");
-                Awaitility.await()
-                    .atMost(Duration.ofSeconds(15))
-                    .untilAsserted(
-                        () ->
-                            assertThat(
-                                    psql(
-                                        standby,
-                                        "select pg_last_wal_replay_lsn() >= '%s'::pg_lsn"
-                                            .formatted(flushed)))
-                                .isEqualTo("t"));
-                ReflectionTestUtils.invokeMethod(health, "refresh");
-                assertThat(health.tryBeginRead())
-                    .as("Standby đủ điều kiện trước khi dừng")
-                    .isTrue();
-                health.finishRead();
-                double failuresBefore = failedProbes.count();
-
-                // Chỉ dừng standby do test tạo; primary async vẫn phục vụ.
-                standby.stop();
-                assertThat(standby.isRunning()).isFalse();
-                assertThat(psql(primary, "select pg_is_in_recovery()")).isEqualTo("f");
-                ReflectionTestUtils.invokeMethod(health, "refresh");
-                assertThat(failedProbes.count()).isEqualTo(failuresBefore + 1);
-                boolean readerAllowed = health.tryBeginRead();
-                if (readerAllowed) health.finishRead();
-                assertThat(readerAllowed).as("Probe lỗi phải đóng đường đọc standby").isFalse();
-
-                var initialWriter = chartQueryCounts(primary);
-                var date = LocalDate.of(2026, 1, 1);
-                assertThat(
-                        chart
-                            .getSalesStatisticsChart(null, date, date, SalesGrouping.DAY)
-                            .getItems())
-                    .hasSize(1);
-                assertThat(chartQueryCounts(primary))
-                    .containsExactly(initialWriter.get(0) + 1, initialWriter.get(1) + 1);
               });
     } finally {
       TimeZone.setDefault(originalTimeZone);
@@ -1041,9 +608,7 @@ class BookingChartReplicaRoutingIT {
       bookingContext(primary, standby)
           .withPropertyValues(
               "booking.sales-statistics-cache.ttl=PT30S",
-              "booking.sales-statistics-cache.key-prefix=b4-conflict-test:",
-              "booking.sales-chart-replica.max-sample-age=PT1M",
-              "booking.sales-chart-replica.reader-transaction-timeout=30")
+              "booking.sales-statistics-cache.key-prefix=b4-conflict-test:")
           .withBean(
               HibernatePropertiesCustomizer.class,
               () ->
@@ -1052,17 +617,17 @@ class BookingChartReplicaRoutingIT {
           .run(
               context -> {
                 assertThat(context).hasNotFailed();
-                var writerPool = context.getBean("bookingWriterDataSource", HikariDataSource.class);
-                var readerPool =
-                    context.getBean("bookingChartReaderDataSource", HikariDataSource.class);
+                var writerPool = context.getBean("writeDs", HikariDataSource.class);
+                var readerPool = context.getBean("readDs", HikariDataSource.class);
                 var meters = context.getBean(SimpleMeterRegistry.class);
                 var tracker = new MicrometerMetricsTrackerFactory(meters);
                 writerPool.setMetricsTrackerFactory(tracker);
                 readerPool.setMetricsTrackerFactory(tracker);
+                // Warmup phục vụ counter; không dùng raw pool làm bằng chứng routing nghiệp vụ.
+                try (var ignored = writerPool.getConnection();
+                    var ignoredReader = readerPool.getConnection()) {}
                 var chart = context.getBean(SalesStatisticsCacheService.class);
                 var redis = context.getBean(RedisService.class);
-                var health =
-                    context.getBean("bookingChartReplicaHealth", BookingChartReplicaHealth.class);
                 var date = LocalDate.of(2026, 1, 1);
                 String key = "b4-conflict-test:chart:v2:system:2026-01-01:2026-01-01:DAY";
                 String conflictCount =
@@ -1081,9 +646,6 @@ class BookingChartReplicaRoutingIT {
                                 .isEqualTo("t"));
                 var initialWriter = chartQueryCounts(primary);
                 entityManagerFactory.set(context.getBean(EntityManagerFactory.class));
-                ReflectionTestUtils.invokeMethod(health, "refresh");
-                assertThat(health.tryBeginRead()).isTrue();
-                health.finishRead();
                 var writerAcquires =
                     meters
                         .get("hikaricp.connections.acquire")
@@ -1165,540 +727,17 @@ class BookingChartReplicaRoutingIT {
                             assertThat(Long.parseLong(psql(standby, conflictCount)))
                                 .isEqualTo(conflictsBefore + 1));
 
-                // Không refresh: request kế tiếp chỉ mở transaction writer.
+                // Request kế tiếp vẫn dùng replica sau recovery conflict.
                 assertThat(
                         chart
                             .getSalesStatisticsChart(null, date, date, SalesGrouping.DAY)
                             .getItems())
                     .hasSize(1);
-                assertThat(readerAcquires.count()).isEqualTo(readerBefore + 1);
-                assertThat(chartQueryCounts(primary))
-                    .containsExactly(initialWriter.get(0) + 1, initialWriter.get(1) + 1);
+                assertThat(readerAcquires.count()).isEqualTo(readerBefore + 2);
+                assertThat(chartQueryCounts(primary)).isEqualTo(initialWriter);
                 verify(redis, org.mockito.Mockito.times(2)).get(key);
                 verify(redis).set(eq(key), anyString(), eq(Duration.ofSeconds(30)));
                 verifyNoMoreInteractions(redis);
-              });
-    } finally {
-      TimeZone.setDefault(originalTimeZone);
-    }
-  }
-
-  @Test
-  void servesConcurrentColdAdminChartsOnWriterWhenReplicaIsIneligible() throws Exception {
-    String replicationPassword = UUID.randomUUID().toString();
-    var originalTimeZone = TimeZone.getDefault();
-    TimeZone.setDefault(TimeZone.getTimeZone("UTC"));
-    try (var network = Network.newNetwork();
-        var primary = primary(network, replicationPassword, true);
-        var standby = standby(network, replicationPassword, true)) {
-      startReplication(primary, standby);
-      initializeBookingSchema(primary, standby);
-      var ttl = Duration.ofSeconds(30);
-      String prefix = "b4-writer-load:";
-      var runner =
-          bookingContext(primary, standby)
-              .withPropertyValues(
-                  "booking.sales-statistics-cache.ttl=PT30S",
-                  "booking.sales-statistics-cache.key-prefix=" + prefix,
-                  "spring.datasource.hikari.maximum-pool-size=5",
-                  "spring.datasource.hikari.connection-timeout=10000",
-                  "spring.datasource.hikari.data-source-properties.connectTimeout=3",
-                  "spring.datasource.hikari.data-source-properties.socketTimeout=10");
-      runner.run(
-          first ->
-              runner.run(
-                  second ->
-                      runner.run(
-                          third -> {
-                            var contexts = List.of(first, second, third);
-                            var writerTimers = new ArrayList<io.micrometer.core.instrument.Timer>();
-                            var readerTimers = new ArrayList<io.micrometer.core.instrument.Timer>();
-                            var writerTimeouts =
-                                new ArrayList<io.micrometer.core.instrument.Counter>();
-                            var warmupDay = LocalDate.of(2026, 1, 1);
-                            for (var context : contexts) {
-                              assertThat(context).hasNotFailed();
-                              var writer =
-                                  context.getBean(
-                                      "bookingWriterDataSource", HikariDataSource.class);
-                              var reader =
-                                  context.getBean(
-                                      "bookingChartReaderDataSource", HikariDataSource.class);
-                              assertThat(writer.getMaximumPoolSize()).isEqualTo(5);
-                              assertThat(reader.getMaximumPoolSize()).isEqualTo(2);
-                              var registry = context.getBean(SimpleMeterRegistry.class);
-                              var tracker = new MicrometerMetricsTrackerFactory(registry);
-                              writer.setMetricsTrackerFactory(tracker);
-                              reader.setMetricsTrackerFactory(tracker);
-                              var health =
-                                  context.getBean(
-                                      "bookingChartReplicaHealth", BookingChartReplicaHealth.class);
-                              assertThat(health.tryBeginRead()).isFalse();
-                              // Khởi tạo meter reader ngoài đợt tải mà không tạo mẫu probe hợp lệ.
-                              try (var connection = reader.getConnection()) {
-                                assertThat(connection.isValid(2)).isTrue();
-                              }
-                              context
-                                  .getBean(SalesStatisticsCacheService.class)
-                                  .getSalesStatisticsChart(
-                                      null, warmupDay, warmupDay, SalesGrouping.DAY);
-                              clearInvocations(context.getBean(RedisService.class));
-                              writerTimers.add(
-                                  registry
-                                      .get("hikaricp.connections.acquire")
-                                      .tag("pool", writer.getPoolName())
-                                      .timer());
-                              readerTimers.add(
-                                  registry
-                                      .get("hikaricp.connections.acquire")
-                                      .tag("pool", reader.getPoolName())
-                                      .timer());
-                              writerTimeouts.add(
-                                  registry
-                                      .get("hikaricp.connections.timeout")
-                                      .tag("pool", writer.getPoolName())
-                                      .counter());
-                            }
-                            var writerBefore =
-                                writerTimers.stream().map(timer -> timer.count()).toList();
-                            var readerBefore =
-                                readerTimers.stream().map(timer -> timer.count()).toList();
-                            var timeoutBefore =
-                                writerTimeouts.stream().map(counter -> counter.count()).toList();
-                            var msBefore =
-                                writerTimers.stream()
-                                    .map(timer -> timer.totalTime(TimeUnit.MILLISECONDS))
-                                    .toList();
-                            assertThat(writerBefore)
-                                .allSatisfy(count -> assertThat(count).isPositive());
-                            assertThat(readerBefore).containsExactly(1L, 1L, 1L);
-                            String queryTimes =
-                                """
-            select coalesce(sum(total_exec_time) filter (where query ilike '%sum(%.total)%' and query ilike '% from booking_schema.tbl_orders %'), 0)
-                   || ',' ||
-                   coalesce(sum(total_exec_time) filter (where query ilike '%sum(%.quantity)%' and query ilike '% from booking_schema.tbl_order_items %'), 0)
-            from public.pg_stat_statements
-            where dbid = (select oid from pg_database where datname = current_database())
-              and toplevel and lower(query) like 'select %'
-              and query ilike '%group by%' and query ilike '%tbl_event_sales_snapshots%'
-              and query not ilike '%pg_stat_statements%'
-            """;
-                            var writerQueries = chartQueryCounts(primary);
-                            var standbyQueries = chartQueryCounts(standby);
-                            var sqlMsBefore = psql(primary, queryTimes).split(",");
-                            var ready = new CountDownLatch(18);
-                            var start = new CountDownLatch(1);
-                            var requests = new ArrayList<Future<Long>>();
-                            var samples = new ArrayList<Long>();
-                            try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
-                              try {
-                                for (int pod = 0; pod < contexts.size(); pod++) {
-                                  var chart =
-                                      contexts.get(pod).getBean(SalesStatisticsCacheService.class);
-                                  for (int request = 0; request < 6; request++) {
-                                    var day = warmupDay.plusDays(1L + pod * 6L + request);
-                                    requests.add(
-                                        executor.submit(
-                                            () -> {
-                                              ready.countDown();
-                                              assertThat(start.await(10, TimeUnit.SECONDS))
-                                                  .as("Mở cổng tải fixture")
-                                                  .isTrue();
-                                              long startedAt = System.nanoTime();
-                                              var result =
-                                                  chart.getSalesStatisticsChart(
-                                                      null, day, day, SalesGrouping.DAY);
-                                              long elapsed = System.nanoTime() - startedAt;
-                                              assertThat(result.getFrom()).isEqualTo(day);
-                                              assertThat(result.getTo()).isEqualTo(day);
-                                              assertThat(result.getItems())
-                                                  .singleElement()
-                                                  .satisfies(
-                                                      item -> {
-                                                        assertThat(item.getPeriodStart())
-                                                            .isEqualTo(day);
-                                                        assertThat(item.getPeriodEnd())
-                                                            .isEqualTo(day);
-                                                        assertThat(item.getSoldOrderCount())
-                                                            .isZero();
-                                                        assertThat(item.getSoldTicketCount())
-                                                            .isZero();
-                                                      });
-                                              return elapsed;
-                                            }));
-                                  }
-                                }
-                                assertThat(ready.await(10, TimeUnit.SECONDS))
-                                    .as("18 lượt gọi sẵn sàng")
-                                    .isTrue();
-                                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
-                                start.countDown();
-                                for (var request : requests) {
-                                  samples.add(
-                                      request.get(
-                                          Math.max(0, deadline - System.nanoTime()),
-                                          TimeUnit.NANOSECONDS));
-                                }
-                              } finally {
-                                requests.forEach(request -> request.cancel(true));
-                                start.countDown();
-                              }
-                            }
-                            assertThat(samples).hasSize(18);
-                            assertThat(chartQueryCounts(primary))
-                                .containsExactly(
-                                    writerQueries.get(0) + 18, writerQueries.get(1) + 18);
-                            assertThat(chartQueryCounts(standby)).isEqualTo(standbyQueries);
-                            var averageBorrowMs = new ArrayList<Double>();
-                            for (int pod = 0; pod < contexts.size(); pod++) {
-                              var writerTimer = writerTimers.get(pod);
-                              assertThat(writerTimer.count()).isEqualTo(writerBefore.get(pod) + 6);
-                              assertThat(writerTimeouts.get(pod).count())
-                                  .isEqualTo(timeoutBefore.get(pod));
-                              assertThat(readerTimers.get(pod).count())
-                                  .isEqualTo(readerBefore.get(pod));
-                              averageBorrowMs.add(
-                                  (writerTimer.totalTime(TimeUnit.MILLISECONDS) - msBefore.get(pod))
-                                      / 6);
-                              var redis = contexts.get(pod).getBean(RedisService.class);
-                              for (int request = 0; request < 6; request++) {
-                                var day = warmupDay.plusDays(1L + pod * 6L + request);
-                                String key = prefix + "chart:v2:system:" + day + ":" + day + ":DAY";
-                                verify(redis).get(key);
-                                verify(redis).set(eq(key), anyString(), eq(ttl));
-                              }
-                              verifyNoMoreInteractions(redis);
-                            }
-                            var sqlMsAfter = psql(primary, queryTimes).split(",");
-                            double orderSqlMs =
-                                Double.parseDouble(sqlMsAfter[0])
-                                    - Double.parseDouble(sqlMsBefore[0]);
-                            double ticketSqlMs =
-                                Double.parseDouble(sqlMsAfter[1])
-                                    - Double.parseDouble(sqlMsBefore[1]);
-                            samples.sort(Long::compareTo);
-                            // p95 nearest-rank trên 18 mẫu chỉ mô tả fixture, không phải SLA.
-                            double serviceP95Ms =
-                                samples.get((int) Math.ceil(0.95 * samples.size()) - 1)
-                                    / 1_000_000.0;
-                            LoggerFactory.getLogger(BookingChartReplicaRoutingIT.class)
-                                .info(
-                                    "B4.12 local: samples={} serviceP95Ms={} writerMeanAcquireMsByPool={} orderSqlTotalMs={} ticketSqlTotalMs={} callsPerAggregate=18",
-                                    samples.size(),
-                                    serviceP95Ms,
-                                    averageBorrowMs,
-                                    orderSqlMs,
-                                    ticketSqlMs);
-                          })));
-    } finally {
-      TimeZone.setDefault(originalTimeZone);
-    }
-  }
-
-  @Test
-  void reportTransactionsRouteOnlyWhitelistedPayloads() throws Exception {
-    String replicationPassword = UUID.randomUUID().toString();
-    var originalTimeZone = TimeZone.getDefault();
-    TimeZone.setDefault(TimeZone.getTimeZone("UTC"));
-    try (var network = Network.newNetwork();
-        var primary = primary(network, replicationPassword, true);
-        var standby = standby(network, replicationPassword, true)) {
-      startReplication(primary, standby);
-      initializeBookingSchema(primary, standby);
-      String sales =
-          com.flashticket.booking_service.support.BookingFixtures.jsonMapper()
-              .writeValueAsString(com.flashticket.booking_service.support.BookingFixtures.sales());
-      psql(
-          primary,
-          """
-          insert into booking_schema.tbl_event_sales_snapshots
-          (event_id, organizer_subject, sales_mode, event_status, sale_starts_at, sale_ends_at,
-           purchase_limit, configuration_snapshot, source_config_version, received_at)
-          values ('00000000-0000-0000-0000-000000000001','organizer','QUANTITY','PUBLISHED',
-                  '2001-01-01',now()+interval '1 day',5,'%s'::jsonb,1,now()),
-                 ('00000000-0000-0000-0000-000000000007','organizer','QUANTITY','PUBLISHED',
-                  '2001-01-01',now()+interval '1 day',5,
-                  jsonb_set('%s'::jsonb,'{eventId}','"00000000-0000-0000-0000-000000000007"'),1,now())
-          """
-              .formatted(sales.replace("'", "''"), sales.replace("'", "''")));
-      var factory = new AtomicReference<EntityManagerFactory>();
-      var observations = new ArrayList<List<String>>();
-      StatementInspector inspect =
-          sql -> {
-            if (factory.get() == null || !sql.toLowerCase().startsWith("select")) return sql;
-            var holder =
-                (EntityManagerHolder) TransactionSynchronizationManager.getResource(factory.get());
-            if (holder == null) return sql;
-            var connection =
-                holder
-                    .getEntityManager()
-                    .unwrap(SessionImplementor.class)
-                    .getJdbcCoordinator()
-                    .getLogicalConnection()
-                    .getPhysicalConnection();
-            try (var statement = connection.createStatement();
-                var row =
-                    statement.executeQuery(
-                        """
-                select pg_is_in_recovery()::text, pg_backend_pid()::text,
-                       current_setting('transaction_isolation'),
-                       current_setting('transaction_read_only'), pg_current_snapshot()::text
-                """)) {
-              assertThat(row.next()).isTrue();
-              observations.add(
-                  List.of(
-                      row.getString(1),
-                      row.getString(2),
-                      row.getString(3),
-                      row.getString(4),
-                      row.getString(5)));
-            } catch (SQLException error) {
-              throw new AssertionError("Không quan sát được connection report", error);
-            }
-            return sql;
-          };
-      bookingContext(primary, standby)
-          .withUserConfiguration(
-              com.flashticket.booking_service.order.service.SalesSummaryCacheService.class)
-          .withPropertyValues(
-              "booking.sales-organizer-report-replica.enabled=true",
-              "booking.sales-event-report-replica.enabled=true",
-              "booking.sales-summary-cache.ttl=PT0S")
-          .withBean(
-              HibernatePropertiesCustomizer.class,
-              () -> properties -> properties.put(JdbcSettings.STATEMENT_INSPECTOR, inspect))
-          .run(
-              context -> {
-                assertThat(context)
-                    .hasNotFailed()
-                    .hasBean("bookingSalesReportReadTransactionTemplate");
-                var reports = context.getBean(SalesStatisticsCacheService.class);
-                var legacy =
-                    context.getBean(
-                        com.flashticket.booking_service.order.service.SalesSummaryCacheService
-                            .class);
-                var health =
-                    context.getBean("bookingChartReplicaHealth", BookingChartReplicaHealth.class);
-                String flushed = psql(primary, "select pg_current_wal_flush_lsn()");
-                Awaitility.await()
-                    .atMost(Duration.ofSeconds(15))
-                    .untilAsserted(
-                        () ->
-                            assertThat(
-                                    psql(
-                                        standby,
-                                        "select pg_last_wal_replay_lsn() >= '%s'::pg_lsn"
-                                            .formatted(flushed)))
-                                .isEqualTo("t"));
-                factory.set(context.getBean(EntityManagerFactory.class));
-                var date = LocalDate.of(2026, 1, 1);
-                var event = UUID.fromString("00000000-0000-0000-0000-000000000001");
-                for (String report : List.of("summary", "chart", "ranking", "event", "legacy")) {
-                  ReflectionTestUtils.invokeMethod(health, "refresh");
-                  observations.clear();
-                  Object result =
-                      switch (report) {
-                        case "summary" ->
-                            reports.getSalesStatisticsSummary("organizer", date, date);
-                        case "chart" ->
-                            reports.getSalesStatisticsChart(
-                                "organizer", date, date, SalesGrouping.DAY);
-                        case "ranking" ->
-                            reports.getEventSalesStatistics(
-                                "organizer",
-                                date,
-                                date,
-                                0,
-                                1,
-                                "soldRevenue",
-                                org.springframework.data.domain.Sort.Direction.DESC);
-                        case "event" ->
-                            reports.getEventSalesStatistics("organizer", event, date, date);
-                        default -> legacy.getSalesSummary("organizer", event, date, date);
-                      };
-                  assertThat(result).isNotNull();
-                  assertThat(observations).isNotEmpty();
-                  var first = observations.getFirst();
-                  assertThat(first.get(0)).as(report + " đọc standby").isEqualTo("true");
-                  assertThat(first.get(2)).isEqualTo("repeatable read");
-                  assertThat(first.get(3)).isEqualTo("on");
-                  for (var observed : observations) assertThat(observed).isEqualTo(first);
-                }
-                observations.clear();
-                var orders =
-                    context.getBean(
-                        com.flashticket.booking_service.order.service.OrderService.class);
-                assertThat(orders.getSalesEventOrganizerSubject(event, "organizer", false))
-                    .isEqualTo("organizer");
-                reports.getSalesStatisticsSummary(null, date, date);
-                reports.getEventSalesStatistics(
-                    null,
-                    date,
-                    date,
-                    0,
-                    1,
-                    "soldRevenue",
-                    org.springframework.data.domain.Sort.Direction.DESC);
-                assertThat(observations).isNotEmpty();
-                for (var observed : observations) assertThat(observed.get(0)).isEqualTo("false");
-              });
-      new ApplicationContextRunner()
-          .withConfiguration(
-              AutoConfigurations.of(
-                  DataSourceAutoConfiguration.class, TransactionAutoConfiguration.class))
-          .withUserConfiguration(BookingDataSourceConfig.class)
-          .withPropertyValues(
-              "spring.datasource.url=jdbc:postgresql://127.0.0.1:%d/booking_db"
-                  .formatted(primary.getMappedPort(5432)),
-              "spring.datasource.username=postgres",
-              "spring.datasource.password=" + primary.getEnvMap().get("POSTGRES_PASSWORD"),
-              "booking.sales-chart-replica.enabled=false")
-          .run(
-              context -> {
-                assertThat(context)
-                    .hasNotFailed()
-                    .doesNotHaveBean("bookingSalesReportReadTransactionTemplate")
-                    .doesNotHaveBean("bookingChartReaderDataSource")
-                    .doesNotHaveBean("bookingChartReplicaHealth");
-                assertThat(
-                        new JdbcTemplate(context.getBean(DataSource.class))
-                            .queryForObject("select pg_is_in_recovery()", Boolean.class))
-                    .isFalse();
-              });
-      bookingContext(primary, standby)
-          .withPropertyValues("booking.sales-chart-replica.reader-transaction-timeout=0")
-          .run(context -> assertThat(context).hasFailed());
-    } finally {
-      TimeZone.setDefault(originalTimeZone);
-    }
-  }
-
-  @Test
-  void reportFailuresReleaseSharedPermitWithoutWriterRetry() throws Exception {
-    String replicationPassword = UUID.randomUUID().toString();
-    var originalTimeZone = TimeZone.getDefault();
-    TimeZone.setDefault(TimeZone.getTimeZone("UTC"));
-    try (var network = Network.newNetwork();
-        var primary = primary(network, replicationPassword, true);
-        var standby = standby(network, replicationPassword, true)) {
-      startReplication(primary, standby);
-      initializeBookingSchema(primary, standby);
-      psql(
-          primary,
-          "create role booking_report_denied nologin; grant usage on schema booking_schema to booking_report_denied");
-      var factory = new AtomicReference<EntityManagerFactory>();
-      var entered = new CountDownLatch(1);
-      var release = new CountDownLatch(1);
-      var injectFailure = new java.util.concurrent.atomic.AtomicBoolean(true);
-      var readerAttempts = new java.util.concurrent.atomic.AtomicInteger();
-      var writerAttempts = new java.util.concurrent.atomic.AtomicInteger();
-      StatementInspector inspect =
-          sql -> {
-            // Query vé cũng JOIN orders: chỉ đếm aggregate gốc để phát hiện retry writer.
-            if (factory.get() == null
-                || !sql.contains("booking_schema.tbl_orders")
-                || sql.contains("booking_schema.tbl_order_items")) return sql;
-            var holder =
-                (EntityManagerHolder) TransactionSynchronizationManager.getResource(factory.get());
-            var connection =
-                holder
-                    .getEntityManager()
-                    .unwrap(SessionImplementor.class)
-                    .getJdbcCoordinator()
-                    .getLogicalConnection()
-                    .getPhysicalConnection();
-            try (var statement = connection.createStatement();
-                var row = statement.executeQuery("select pg_is_in_recovery()")) {
-              assertThat(row.next()).isTrue();
-              if (row.getBoolean(1)) {
-                readerAttempts.incrementAndGet();
-                if (injectFailure.compareAndSet(true, false)) {
-                  entered.countDown();
-                  assertThat(release.await(15, TimeUnit.SECONDS)).isTrue();
-                  statement.execute("set local role booking_report_denied");
-                }
-              } else writerAttempts.incrementAndGet();
-            } catch (SQLException | InterruptedException error) {
-              if (error instanceof InterruptedException) Thread.currentThread().interrupt();
-              throw new AssertionError("Không inject được lỗi report fixture", error);
-            }
-            return sql;
-          };
-      bookingContext(primary, standby)
-          .withPropertyValues(
-              "booking.sales-organizer-report-replica.enabled=true",
-              "booking.sales-statistics-cache.ttl=PT30S",
-              "booking.sales-statistics-cache.key-prefix=ha-report:")
-          .withBean(
-              HibernatePropertiesCustomizer.class,
-              () -> properties -> properties.put(JdbcSettings.STATEMENT_INSPECTOR, inspect))
-          .run(
-              context -> {
-                assertThat(context)
-                    .hasNotFailed()
-                    .hasBean("bookingSalesReportReadTransactionTemplate");
-                String flushed = psql(primary, "select pg_current_wal_flush_lsn()");
-                Awaitility.await()
-                    .atMost(Duration.ofSeconds(15))
-                    .untilAsserted(
-                        () ->
-                            assertThat(
-                                    psql(
-                                        standby,
-                                        "select pg_last_wal_replay_lsn() >= '%s'::pg_lsn"
-                                            .formatted(flushed)))
-                                .isEqualTo("t"));
-                var reports = context.getBean(SalesStatisticsCacheService.class);
-                var health =
-                    context.getBean("bookingChartReplicaHealth", BookingChartReplicaHealth.class);
-                factory.set(context.getBean(EntityManagerFactory.class));
-                ReflectionTestUtils.invokeMethod(health, "refresh");
-                var day = LocalDate.of(2026, 1, 1);
-                var request =
-                    new FutureTask<Throwable>(
-                        () ->
-                            catchThrowable(
-                                () -> reports.getSalesStatisticsSummary("organizer", day, day)));
-                var thread = Thread.ofVirtual().start(request);
-                try {
-                  assertThat(entered.await(15, TimeUnit.SECONDS))
-                      .as("report giữ permit reader thật")
-                      .isTrue();
-                  reports.getSalesStatisticsChart(null, day, day, SalesGrouping.DAY);
-                  assertThat(writerAttempts.get()).isEqualTo(1);
-                  release.countDown();
-                  assertThat(request.get(20, TimeUnit.SECONDS))
-                      .hasRootCauseInstanceOf(SQLException.class);
-                  assertThat(readerAttempts.get()).isEqualTo(1);
-                  assertThat(writerAttempts.get())
-                      .as("Không retry report lỗi trên writer")
-                      .isEqualTo(1);
-                  var redis = context.getBean(RedisService.class);
-                  String scope =
-                      java.util.Base64.getUrlEncoder()
-                          .withoutPadding()
-                          .encodeToString(
-                              "organizer".getBytes(java.nio.charset.StandardCharsets.UTF_8));
-                  verify(redis, org.mockito.Mockito.never())
-                      .set(
-                          eq("ha-report:summary:organizer:" + scope + ":" + day + ":" + day),
-                          anyString(),
-                          org.mockito.ArgumentMatchers.any(Duration.class));
-                  assertThat(health.tryBeginRead()).as("Lỗi đã invalidate mẫu").isFalse();
-                  ReflectionTestUtils.invokeMethod(health, "refresh");
-                  assertThat(health.tryBeginRead()).as("Permit đã được nhả").isTrue();
-                  health.finishRead();
-                  assertThat(
-                          reports
-                              .getSalesStatisticsSummary("organizer", day, day)
-                              .getSoldOrderCount())
-                      .isZero();
-                  assertThat(readerAttempts.get()).isGreaterThan(1);
-                } finally {
-                  release.countDown();
-                  request.cancel(true);
-                  assertThat(thread.join(Duration.ofSeconds(25))).isTrue();
-                }
               });
     } finally {
       TimeZone.setDefault(originalTimeZone);
@@ -1731,14 +770,10 @@ class BookingChartReplicaRoutingIT {
       bookingContext(primary, standby)
           .withUserConfiguration(
               com.flashticket.booking_service.order.service.SalesSummaryCacheService.class)
-          .withPropertyValues(
-              "booking.sales-event-report-replica.enabled=true",
-              "booking.sales-summary-cache.ttl=PT0S")
+          .withPropertyValues("booking.sales-summary-cache.ttl=PT0S")
           .run(
               context -> {
-                assertThat(context)
-                    .hasNotFailed()
-                    .hasBean("bookingSalesReportReadTransactionTemplate");
+                assertThat(context).hasNotFailed();
                 String flushed = psql(primary, "select pg_current_wal_flush_lsn()");
                 Awaitility.await()
                     .atMost(Duration.ofSeconds(15))
@@ -1750,38 +785,1069 @@ class BookingChartReplicaRoutingIT {
                                         "select pg_last_wal_replay_lsn() >= '%s'::pg_lsn"
                                             .formatted(flushed)))
                                 .isEqualTo("t"));
-                var health =
-                    context.getBean("bookingChartReplicaHealth", BookingChartReplicaHealth.class);
                 var reports = context.getBean(SalesStatisticsCacheService.class);
                 var legacy =
                     context.getBean(
                         com.flashticket.booking_service.order.service.SalesSummaryCacheService
                             .class);
                 var event = UUID.fromString("00000000-0000-0000-0000-000000000001");
-                ReflectionTestUtils.invokeMethod(health, "refresh");
                 var modern = reports.getEventSalesStatistics("organizer", event, null, null);
                 assertThat(modern.getFrom()).isEqualTo(modern.getTo().withDayOfMonth(1));
-                ReflectionTestUtils.invokeMethod(health, "refresh");
                 assertThat(legacy.getSalesSummary("organizer", event, null, null).getFrom())
                     .isEqualTo(LocalDate.of(2001, 1, 1));
-                ReflectionTestUtils.invokeMethod(health, "refresh");
                 assertThatThrownBy(() -> legacy.getSalesSummary("other", event, null, null))
                     .isInstanceOf(
                         com.flashticket.booking_service.exception.BusinessException.class);
-                assertThat(health.tryBeginRead())
-                    .as("Lỗi ownership không cache, mẫu bị invalidate")
-                    .isFalse();
-                ReflectionTestUtils.invokeMethod(health, "refresh");
                 assertThatThrownBy(
                         () ->
                             reports.getEventSalesStatistics(
                                 "organizer", UUID.randomUUID(), null, null))
                     .isInstanceOf(
                         com.flashticket.booking_service.exception.BusinessException.class);
-                assertThat(health.tryBeginRead()).isFalse();
               });
     } finally {
       TimeZone.setDefault(originalTimeZone);
+    }
+  }
+
+  @Test
+  void keepsNestedRequiredReadsInsideTheOuterWriteTransaction() throws Exception {
+    String replicationPassword = UUID.randomUUID().toString();
+    var previousZone = TimeZone.getDefault();
+    TimeZone.setDefault(TimeZone.getTimeZone("UTC"));
+    try (var network = Network.newNetwork();
+        var primary = primary(network, replicationPassword, true);
+        var standby = standby(network, replicationPassword, true)) {
+      startReplication(primary, standby);
+      initializeBookingSchema(primary, standby);
+      var factory = new AtomicReference<EntityManagerFactory>();
+      var observations = new ArrayList<List<String>>();
+      bookingContext(primary, standby)
+          .withBean(
+              HibernatePropertiesCustomizer.class,
+              () ->
+                  properties ->
+                      properties.put(
+                          JdbcSettings.STATEMENT_INSPECTOR, routingWitness(factory, observations)))
+          .run(
+              context -> {
+                assertThat(context).hasNotFailed();
+                assertThat(context.getBeansOfType(EntityManagerFactory.class)).hasSize(1);
+                assertThat(context.getBeansOfType(PlatformTransactionManager.class)).hasSize(1);
+                var orders =
+                    context.getBean(
+                        com.flashticket.booking_service.order.service.OrderService.class);
+                factory.set(context.getBean(EntityManagerFactory.class));
+                new TransactionTemplate(context.getBean(PlatformTransactionManager.class))
+                    .executeWithoutResult(
+                        status -> {
+                          orders.getSalesStatisticsSummary(
+                              null, LocalDate.of(2026, 1, 1), LocalDate.of(2026, 1, 1));
+                          orders.getSalesStatisticsChart(
+                              null,
+                              LocalDate.of(2026, 1, 1),
+                              LocalDate.of(2026, 1, 1),
+                              SalesGrouping.DAY);
+                        });
+                assertThat(observations).isNotEmpty();
+                String backend = observations.getFirst().get(1);
+                for (var observed : observations) {
+                  assertThat(observed.getFirst()).isEqualTo("false");
+                  assertThat(observed.get(1)).isEqualTo(backend);
+                  assertThat(observed.get(3)).isEqualTo("off");
+                }
+                factory.set(null);
+                assertThat(
+                        new JdbcTemplate(context.getBean(DataSource.class))
+                            .queryForObject("select pg_is_in_recovery()", Boolean.class))
+                    .isFalse();
+              });
+    } finally {
+      TimeZone.setDefault(previousZone);
+    }
+  }
+
+  @Test
+  void routesApprovedReadScopesToPhysicalStandby() throws Exception {
+    String replicationPassword = UUID.randomUUID().toString();
+    var previousZone = TimeZone.getDefault();
+    TimeZone.setDefault(TimeZone.getTimeZone("UTC"));
+    try (var network = Network.newNetwork();
+        var primary = primary(network, replicationPassword, true);
+        var standby = standby(network, replicationPassword, true)) {
+      startReplication(primary, standby);
+      initializeBookingSchema(primary, standby);
+      var factory = new AtomicReference<EntityManagerFactory>();
+      var observations = new ArrayList<List<String>>();
+      bookingContext(primary, standby)
+          .withBean(
+              HibernatePropertiesCustomizer.class,
+              () ->
+                  properties ->
+                      properties.put(
+                          JdbcSettings.STATEMENT_INSPECTOR, routingWitness(factory, observations)))
+          .run(
+              context -> {
+                assertThat(context).hasNotFailed();
+                var sales =
+                    context.getBean(
+                        com.flashticket.booking_service.availability.service.AvailabilityService
+                            .class);
+                var orders =
+                    context.getBean(
+                        com.flashticket.booking_service.order.service.OrderService.class);
+                var now = Instant.now();
+                var configuration = com.flashticket.booking_service.support.BookingFixtures.sales();
+                configuration =
+                    com.flashticket.booking_service.support.BookingFixtures.with(
+                        configuration, "saleStartsAt", now.minusSeconds(3600));
+                configuration =
+                    com.flashticket.booking_service.support.BookingFixtures.with(
+                        configuration, "saleEndsAt", now.plusSeconds(3600));
+                configuration =
+                    com.flashticket.booking_service.support.BookingFixtures.with(
+                        configuration, "eventStartsAt", now.plusSeconds(7200));
+                configuration =
+                    com.flashticket.booking_service.support.BookingFixtures.with(
+                        configuration, "eventEndsAt", now.plusSeconds(10800));
+                var event = configuration.eventId();
+                sales.synchronizeSalesConfiguration(
+                    new com.flashticket.booking_service.dto.message.Envelope<>(
+                        UUID.randomUUID(),
+                        "event.sales-configured.v1",
+                        1,
+                        event,
+                        "1",
+                        now,
+                        UUID.randomUUID(),
+                        null,
+                        null,
+                        configuration));
+                var order =
+                    orders.createOrder(
+                        "reader-buyer",
+                        UUID.randomUUID(),
+                        new com.flashticket.booking_service.dto.request.CreateOrderRequest(
+                            event,
+                            "buyer@example.test",
+                            new com.flashticket.booking_service.dto.request.OrderSelection
+                                .QuantitySelection(
+                                List.of(
+                                    new com.flashticket.booking_service.dto.request.OrderSelection
+                                        .QuantityItem(
+                                        com.flashticket.booking_service.support.BookingFixtures
+                                            .TICKET,
+                                        1)))));
+                String flushed = psql(primary, "select pg_current_wal_flush_lsn()");
+                Awaitility.await()
+                    .atMost(Duration.ofSeconds(15))
+                    .untilAsserted(
+                        () ->
+                            assertThat(
+                                    psql(
+                                        standby,
+                                        "select pg_last_wal_replay_lsn() >= '"
+                                            + flushed
+                                            + "'::pg_lsn"))
+                                .isEqualTo("t"));
+                var reports = context.getBean(SalesStatisticsCacheService.class);
+                var legacy =
+                    context.getBean(
+                        com.flashticket.booking_service.order.service.SalesSummaryCacheService
+                            .class);
+                var buyer =
+                    context.getBean(
+                        com.flashticket.booking_service.order.service.BuyerOrdersCacheService
+                            .class);
+                var availability =
+                    context.getBean(
+                        com.flashticket.booking_service.availability.service
+                            .AvailabilityCacheService.class);
+                var day = LocalDate.now(java.time.ZoneId.of("Asia/Ho_Chi_Minh"));
+                factory.set(context.getBean(EntityManagerFactory.class));
+                for (int scope = 1; scope <= 12; scope++) {
+                  observations.clear();
+                  Object response =
+                      switch (scope) {
+                        case 1 -> reports.getSalesStatisticsSummary(null, day, day);
+                        case 2 ->
+                            reports.getSalesStatisticsChart(null, day, day, SalesGrouping.DAY);
+                        case 3 ->
+                            reports.getEventSalesStatistics(
+                                null,
+                                day,
+                                day,
+                                0,
+                                10,
+                                "soldRevenue",
+                                org.springframework.data.domain.Sort.Direction.DESC);
+                        case 4 -> reports.getSalesStatisticsSummary("organizer", day, day);
+                        case 5 ->
+                            reports.getSalesStatisticsChart(
+                                "organizer", day, day, SalesGrouping.DAY);
+                        case 6 ->
+                            reports.getEventSalesStatistics(
+                                "organizer",
+                                day,
+                                day,
+                                0,
+                                10,
+                                "soldRevenue",
+                                org.springframework.data.domain.Sort.Direction.DESC);
+                        case 7 -> reports.getEventSalesStatistics("organizer", event, day, day);
+                        case 8 -> legacy.getSalesSummary("organizer", event, day, day);
+                        case 9 -> orders.getSalesEventOrganizerSubject(event, "organizer", false);
+                        case 10 -> orders.getOrder("reader-buyer", order.getOrderId());
+                        case 11 -> buyer.getOrders("reader-buyer", null, 0, 10);
+                        default -> availability.getAvailability(event);
+                      };
+                  assertThat(response).as("A" + scope).isNotNull();
+                  assertThat(observations).as("A" + scope + " physical SQL witness").isNotEmpty();
+                  for (var observed : observations)
+                    assertThat(observed.getFirst()).as("A" + scope).isEqualTo("true");
+                }
+                factory.set(null);
+              });
+    } finally {
+      TimeZone.setDefault(previousZone);
+    }
+  }
+
+  @Test
+  void readsStandbyWhileReplayIsPausedAndMayRefillStaleCache() throws Exception {
+    String replicationPassword = UUID.randomUUID().toString();
+    var previousZone = TimeZone.getDefault();
+    TimeZone.setDefault(TimeZone.getTimeZone("UTC"));
+    try (var network = Network.newNetwork();
+        var primary = primary(network, replicationPassword, true);
+        var standby = standby(network, replicationPassword, true)) {
+      startReplication(primary, standby);
+      initializeBookingSchema(primary, standby);
+      var factory = new AtomicReference<EntityManagerFactory>();
+      var observations = new ArrayList<List<String>>();
+      bookingContext(primary, standby)
+          .withPropertyValues(
+              "booking.buyer-orders-cache.ttl=PT10S",
+              "booking.buyer-orders-cache.key-prefix=lag:buyer:")
+          .withBean(
+              HibernatePropertiesCustomizer.class,
+              () ->
+                  properties ->
+                      properties.put(
+                          JdbcSettings.STATEMENT_INSPECTOR, routingWitness(factory, observations)))
+          .run(
+              context -> {
+                assertThat(context).hasNotFailed();
+                var sales =
+                    context.getBean(
+                        com.flashticket.booking_service.availability.service.AvailabilityService
+                            .class);
+                var orders =
+                    context.getBean(
+                        com.flashticket.booking_service.order.service.OrderService.class);
+                var now = Instant.now();
+                var configuration = com.flashticket.booking_service.support.BookingFixtures.sales();
+                configuration =
+                    com.flashticket.booking_service.support.BookingFixtures.with(
+                        configuration, "saleStartsAt", now.minusSeconds(3600));
+                configuration =
+                    com.flashticket.booking_service.support.BookingFixtures.with(
+                        configuration, "saleEndsAt", now.plusSeconds(3600));
+                configuration =
+                    com.flashticket.booking_service.support.BookingFixtures.with(
+                        configuration, "eventStartsAt", now.plusSeconds(7200));
+                configuration =
+                    com.flashticket.booking_service.support.BookingFixtures.with(
+                        configuration, "eventEndsAt", now.plusSeconds(10800));
+                var event = configuration.eventId();
+                sales.synchronizeSalesConfiguration(
+                    new com.flashticket.booking_service.dto.message.Envelope<>(
+                        UUID.randomUUID(),
+                        "event.sales-configured.v1",
+                        1,
+                        event,
+                        "1",
+                        now,
+                        UUID.randomUUID(),
+                        null,
+                        null,
+                        configuration));
+                String flushed = psql(primary, "select pg_current_wal_flush_lsn()");
+                Awaitility.await()
+                    .atMost(Duration.ofSeconds(15))
+                    .untilAsserted(
+                        () ->
+                            assertThat(
+                                    psql(
+                                        standby,
+                                        "select pg_last_wal_replay_lsn() >= '"
+                                            + flushed
+                                            + "'::pg_lsn"))
+                                .isEqualTo("t"));
+                var cache =
+                    context.getBean(
+                        com.flashticket.booking_service.order.service.BuyerOrdersCacheService
+                            .class);
+                var redis = context.getBean(RedisService.class);
+                String generationKey = "lag:buyer:YnV5ZXI:generation";
+                when(redis.get(generationKey)).thenReturn("G2");
+                psql(standby, "select pg_wal_replay_pause()");
+                try {
+                  var created =
+                      orders.createOrder(
+                          "buyer",
+                          UUID.randomUUID(),
+                          new com.flashticket.booking_service.dto.request.CreateOrderRequest(
+                              event,
+                              "buyer@example.test",
+                              new com.flashticket.booking_service.dto.request.OrderSelection
+                                  .QuantitySelection(
+                                  List.of(
+                                      new com.flashticket.booking_service.dto.request.OrderSelection
+                                          .QuantityItem(
+                                          com.flashticket.booking_service.support.BookingFixtures
+                                              .TICKET,
+                                          1)))));
+                  factory.set(context.getBean(EntityManagerFactory.class));
+                  assertThatThrownBy(() -> orders.getOrder("buyer", created.getOrderId()))
+                      .isInstanceOf(
+                          com.flashticket.booking_service.exception.BusinessException.class);
+                  var stale = cache.getOrders("buyer", null, 0, 10);
+                  assertThat(stale.getItems()).isEmpty();
+                  String payloadKey = "lag:buyer:YnV5ZXI:data:G2:state:ALL:page:0:size:10";
+                  verify(redis).set(eq(payloadKey), anyString(), eq(Duration.ofSeconds(10)));
+                  assertThat(observations).isNotEmpty();
+                  for (var observed : observations)
+                    assertThat(observed.getFirst()).isEqualTo("true");
+                  factory.set(null);
+                  psql(standby, "select pg_wal_replay_resume()");
+                  String committed = psql(primary, "select pg_current_wal_flush_lsn()");
+                  Awaitility.await()
+                      .atMost(Duration.ofSeconds(15))
+                      .untilAsserted(
+                          () ->
+                              assertThat(
+                                      psql(
+                                          standby,
+                                          "select pg_last_wal_replay_lsn() >= '"
+                                              + committed
+                                              + "'::pg_lsn"))
+                                  .isEqualTo("t"));
+                  // Boundary mock trả cache miss; expiry thật đã có BookingCacheExpiryIT.
+                  assertThat(cache.getOrders("buyer", null, 0, 10).getItems())
+                      .extracting(
+                          com.flashticket.booking_service.dto.response.OrderView::getOrderId)
+                      .containsExactly(created.getOrderId());
+                } finally {
+                  factory.set(null);
+                  psql(standby, "select pg_wal_replay_resume()");
+                }
+              });
+    } finally {
+      TimeZone.setDefault(previousZone);
+    }
+  }
+
+  @Test
+  void keepsOrderMutationsAndTheirResponsesOnPrimary() throws Exception {
+    String replicationPassword = UUID.randomUUID().toString();
+    var previousZone = TimeZone.getDefault();
+    TimeZone.setDefault(TimeZone.getTimeZone("UTC"));
+    try (var network = Network.newNetwork();
+        var primary = primary(network, replicationPassword, true);
+        var standby = standby(network, replicationPassword, true)) {
+      startReplication(primary, standby);
+      initializeBookingSchema(primary, standby);
+      var factory = new AtomicReference<EntityManagerFactory>();
+      var observations = new ArrayList<List<String>>();
+      bookingContext(primary, standby)
+          .withBean(
+              HibernatePropertiesCustomizer.class,
+              () ->
+                  properties ->
+                      properties.put(
+                          JdbcSettings.STATEMENT_INSPECTOR, routingWitness(factory, observations)))
+          .run(
+              context -> {
+                assertThat(context).hasNotFailed();
+                var sales =
+                    context.getBean(
+                        com.flashticket.booking_service.availability.service.AvailabilityService
+                            .class);
+                var orders =
+                    context.getBean(
+                        com.flashticket.booking_service.order.service.OrderService.class);
+                var promotions =
+                    context.getBean(
+                        com.flashticket.booking_service.promotion.service.PromotionService.class);
+                var now = Instant.now();
+                for (String mode : List.of("QUANTITY", "STANDING", "SEATED")) {
+                  UUID event = UUID.randomUUID();
+                  UUID ticket = UUID.randomUUID();
+                  UUID sector = UUID.randomUUID();
+                  UUID seat = UUID.randomUUID();
+                  var configuration =
+                      com.flashticket.booking_service.support.BookingFixtures.sales();
+                  configuration =
+                      com.flashticket.booking_service.support.BookingFixtures.with(
+                          configuration, "eventId", event);
+                  configuration =
+                      com.flashticket.booking_service.support.BookingFixtures.with(
+                          configuration, "saleStartsAt", now.minusSeconds(3600));
+                  configuration =
+                      com.flashticket.booking_service.support.BookingFixtures.with(
+                          configuration, "saleEndsAt", now.plusSeconds(3600));
+                  configuration =
+                      com.flashticket.booking_service.support.BookingFixtures.with(
+                          configuration, "eventStartsAt", now.plusSeconds(7200));
+                  configuration =
+                      com.flashticket.booking_service.support.BookingFixtures.with(
+                          configuration, "eventEndsAt", now.plusSeconds(10800));
+                  configuration =
+                      com.flashticket.booking_service.support.BookingFixtures.with(
+                          configuration,
+                          "mode",
+                          mode.equals("QUANTITY")
+                              ? com.flashticket.booking_service.enums.SalesMode.QUANTITY
+                              : com.flashticket.booking_service.enums.SalesMode.SEAT_MAP);
+                  configuration =
+                      com.flashticket.booking_service.support.BookingFixtures.with(
+                          configuration,
+                          "ticketTypes",
+                          List.of(
+                              new com.flashticket.booking_service.dto.snapshot.SalesConfiguration
+                                  .TicketTypeConfig(
+                                  ticket,
+                                  "Standard",
+                                  "100",
+                                  Currency.VND,
+                                  mode.equals("QUANTITY") ? null : sector,
+                                  mode.equals("SEATED") ? null : "20",
+                                  null)));
+                  if (!mode.equals("QUANTITY")) {
+                    configuration =
+                        com.flashticket.booking_service.support.BookingFixtures.with(
+                            configuration,
+                            "sectors",
+                            List.of(
+                                new com.flashticket.booking_service.dto.snapshot.SalesConfiguration
+                                    .SectorConfig(
+                                    sector,
+                                    mode.equals("STANDING")
+                                        ? com.flashticket.booking_service.enums.SectorType.STANDING
+                                        : com.flashticket.booking_service.enums.SectorType.SEATED,
+                                    mode.equals("STANDING") ? "20" : "1")));
+                  }
+                  if (mode.equals("SEATED")) {
+                    configuration =
+                        com.flashticket.booking_service.support.BookingFixtures.with(
+                            configuration,
+                            "seats",
+                            List.of(
+                                new com.flashticket.booking_service.dto.snapshot.SalesConfiguration
+                                    .SeatConfig(seat, sector, ticket, "A1", "A", "1", false)));
+                  }
+                  configuration =
+                      com.flashticket.booking_service.support.BookingFixtures.with(
+                          configuration,
+                          "promotions",
+                          List.of(
+                              new com.flashticket.booking_service.dto.snapshot.PromotionConfig(
+                                  UUID.randomUUID(),
+                                  "SAVE",
+                                  now.minusSeconds(60),
+                                  now.plusSeconds(3600),
+                                  "10",
+                                  1,
+                                  new com.flashticket.booking_service.dto.snapshot.PromotionConfig
+                                      .PercentDiscount("PERCENT", 10))));
+                  sales.synchronizeSalesConfiguration(
+                      new com.flashticket.booking_service.dto.message.Envelope<>(
+                          UUID.randomUUID(),
+                          "event.sales-configured.v1",
+                          1,
+                          event,
+                          "1",
+                          now,
+                          UUID.randomUUID(),
+                          null,
+                          null,
+                          configuration));
+                  com.flashticket.booking_service.dto.request.OrderSelection selection =
+                      switch (mode) {
+                        case "QUANTITY" ->
+                            new com.flashticket.booking_service.dto.request.OrderSelection
+                                .QuantitySelection(
+                                List.of(
+                                    new com.flashticket.booking_service.dto.request.OrderSelection
+                                        .QuantityItem(ticket, 1)));
+                        case "STANDING" ->
+                            new com.flashticket.booking_service.dto.request.OrderSelection
+                                .StandingSelection(
+                                sector,
+                                List.of(
+                                    new com.flashticket.booking_service.dto.request.OrderSelection
+                                        .QuantityItem(ticket, 1)));
+                        default ->
+                            new com.flashticket.booking_service.dto.request.OrderSelection
+                                .SeatedSelection(sector, List.of(seat));
+                      };
+                  var request =
+                      new com.flashticket.booking_service.dto.request.CreateOrderRequest(
+                          event, "buyer@example.test", selection);
+                  String buyer = "writer-" + mode;
+                  UUID key = UUID.randomUUID();
+                  observations.clear();
+                  factory.set(context.getBean(EntityManagerFactory.class));
+                  var created = orders.createOrder(buyer, key, request);
+                  var replayed = orders.createOrder(buyer, key, request);
+                  assertThat(replayed.getOrderId()).isEqualTo(created.getOrderId());
+                  var cancelled = orders.cancelOrder(buyer, created.getOrderId());
+                  assertThat(cancelled.getState())
+                      .isEqualTo(com.flashticket.booking_service.enums.OrderState.CANCELLED);
+                  var second = orders.createOrder(buyer, UUID.randomUUID(), request);
+                  var discounted =
+                      promotions.applyPromotionToOrder(
+                          buyer,
+                          second.getOrderId(),
+                          new com.flashticket.booking_service.dto.request.ApplyPromotionRequest(
+                              "SAVE"));
+                  assertThat(discounted.getTotal()).isEqualTo("90");
+                  var frozen = orders.preparePurchaseSnapshot(buyer, second.getOrderId());
+                  assertThat(frozen.total()).isEqualTo("90");
+                  assertThat(observations).as(mode + " mutations/response SQL").isNotEmpty();
+                  for (var observed : observations)
+                    assertThat(observed.getFirst()).as(mode).isEqualTo("false");
+                  factory.set(null);
+                }
+              });
+    } finally {
+      TimeZone.setDefault(previousZone);
+    }
+  }
+
+  @Test
+  void keepsConsumerAndPerOrderMutationsOnPrimary() throws Exception {
+    String replicationPassword = UUID.randomUUID().toString();
+    var previousZone = TimeZone.getDefault();
+    TimeZone.setDefault(TimeZone.getTimeZone("UTC"));
+    try (var network = Network.newNetwork();
+        var primary = primary(network, replicationPassword, true);
+        var standby = standby(network, replicationPassword, true)) {
+      startReplication(primary, standby);
+      initializeBookingSchema(primary, standby);
+      var factory = new AtomicReference<EntityManagerFactory>();
+      var observations = new ArrayList<List<String>>();
+      bookingContext(primary, standby)
+          .withBean(
+              HibernatePropertiesCustomizer.class,
+              () ->
+                  properties ->
+                      properties.put(
+                          JdbcSettings.STATEMENT_INSPECTOR, routingWitness(factory, observations)))
+          .run(
+              context -> {
+                assertThat(context).hasNotFailed();
+                var sales =
+                    context.getBean(
+                        com.flashticket.booking_service.availability.service.AvailabilityService
+                            .class);
+                var orders =
+                    context.getBean(
+                        com.flashticket.booking_service.order.service.OrderService.class);
+                var now = Instant.now();
+                var configuration = com.flashticket.booking_service.support.BookingFixtures.sales();
+                configuration =
+                    com.flashticket.booking_service.support.BookingFixtures.with(
+                        configuration, "saleStartsAt", now.minusSeconds(3600));
+                configuration =
+                    com.flashticket.booking_service.support.BookingFixtures.with(
+                        configuration, "saleEndsAt", now.plusSeconds(3600));
+                configuration =
+                    com.flashticket.booking_service.support.BookingFixtures.with(
+                        configuration, "eventStartsAt", now.plusSeconds(7200));
+                configuration =
+                    com.flashticket.booking_service.support.BookingFixtures.with(
+                        configuration, "eventEndsAt", now.plusSeconds(10800));
+                var event = configuration.eventId();
+                factory.set(context.getBean(EntityManagerFactory.class));
+                sales.synchronizeSalesConfiguration(
+                    new com.flashticket.booking_service.dto.message.Envelope<>(
+                        UUID.randomUUID(),
+                        "event.sales-configured.v1",
+                        1,
+                        event,
+                        "1",
+                        now,
+                        UUID.randomUUID(),
+                        null,
+                        null,
+                        configuration));
+                assertThat(observations).isNotEmpty();
+                for (var observed : observations)
+                  assertThat(observed.getFirst()).isEqualTo("false");
+                for (String outcome : List.of("completed", "failed", "expiry", "event-cancel")) {
+                  observations.clear();
+                  ReflectionTestUtils.setField(
+                      (Object)
+                          org.springframework.test.util.AopTestUtils.getUltimateTargetObject(
+                              orders),
+                      "reservationHoldDuration",
+                      outcome.equals("expiry") ? Duration.ofSeconds(1) : Duration.ofMinutes(15));
+                  var created =
+                      orders.createOrder(
+                          outcome,
+                          UUID.randomUUID(),
+                          new com.flashticket.booking_service.dto.request.CreateOrderRequest(
+                              event,
+                              "buyer@example.test",
+                              new com.flashticket.booking_service.dto.request.OrderSelection
+                                  .QuantitySelection(
+                                  List.of(
+                                      new com.flashticket.booking_service.dto.request.OrderSelection
+                                          .QuantityItem(
+                                          com.flashticket.booking_service.support.BookingFixtures
+                                              .TICKET,
+                                          1)))));
+                  if (outcome.equals("expiry")) {
+                    Awaitility.await()
+                        .atMost(Duration.ofSeconds(5))
+                        .untilAsserted(
+                            () -> assertThat(Instant.now()).isAfter(created.getExpiresAt()));
+                    orders.expireOrder(created.getOrderId());
+                  } else if (outcome.equals("event-cancel")) {
+                    var cancellation =
+                        new com.flashticket.booking_service.dto.message.EventCancellation(
+                            event,
+                            UUID.randomUUID(),
+                            "1",
+                            now,
+                            "admin",
+                            com.flashticket.booking_service.support.BookingFixtures.with(
+                                configuration,
+                                "eventStatus",
+                                com.flashticket.booking_service.dto.snapshot.SalesConfiguration
+                                    .EventStatus.CANCELLED),
+                            new com.flashticket.booking_service.dto.message.EventCancellation
+                                .AccessConfiguration(
+                                event,
+                                "organizer",
+                                com.flashticket.booking_service.dto.snapshot.SalesConfiguration
+                                    .EventStatus.CANCELLED,
+                                configuration.eventStartsAt(),
+                                configuration.eventEndsAt(),
+                                "1"));
+                    sales.processEventCancellation(
+                        new com.flashticket.booking_service.dto.message.Envelope<>(
+                            UUID.randomUUID(),
+                            "event.cancelled.v1",
+                            1,
+                            event,
+                            "1",
+                            now,
+                            UUID.randomUUID(),
+                            null,
+                            null,
+                            cancellation));
+                    orders.cancelOrderForEventCancellation(created.getOrderId());
+                  } else {
+                    var frozen = orders.preparePurchaseSnapshot(outcome, created.getOrderId());
+                    UUID charge = UUID.randomUUID();
+                    var accept =
+                        new com.flashticket.booking_service.dto.message.Envelope<>(
+                            UUID.randomUUID(),
+                            "booking.accept-payment.v1",
+                            1,
+                            created.getOrderId(),
+                            frozen.sourceOrderVersion(),
+                            now,
+                            UUID.randomUUID(),
+                            null,
+                            null,
+                            new com.flashticket.booking_service.dto.message.AcceptPayment(
+                                created.getOrderId(),
+                                charge,
+                                UUID.randomUUID(),
+                                frozen.total(),
+                                frozen.currency(),
+                                frozen.sourceOrderVersion()));
+                    assertThat(orders.acceptPayment(accept).outcome())
+                        .isEqualTo(
+                            com.flashticket.booking_service.dto.message.PaymentDecision.Outcome
+                                .ACCEPTED);
+                    orders.acceptPayment(accept);
+                    boolean completed = outcome.equals("completed");
+                    var result =
+                        new com.flashticket.booking_service.dto.message.Envelope<>(
+                            UUID.randomUUID(),
+                            completed ? "ticket.issued.v1" : "booking.issuance-failed.v1",
+                            1,
+                            created.getOrderId(),
+                            frozen.sourceOrderVersion(),
+                            now,
+                            UUID.randomUUID(),
+                            null,
+                            null,
+                            new com.flashticket.booking_service.dto.message.BookingIssuanceResult(
+                                created.getOrderId(),
+                                charge,
+                                UUID.randomUUID(),
+                                completed
+                                    ? com.flashticket.booking_service.dto.message
+                                        .BookingIssuanceResult.State.COMPLETED
+                                    : com.flashticket.booking_service.dto.message
+                                        .BookingIssuanceResult.State.FAILED,
+                                completed ? 1 : 0,
+                                completed ? null : "ERROR"));
+                    orders.processBookingIssuanceResult(result);
+                    orders.processBookingIssuanceResult(result);
+                  }
+                  assertThat(observations).as(outcome).isNotEmpty();
+                  for (var observed : observations)
+                    assertThat(observed.getFirst()).as(outcome).isEqualTo("false");
+                }
+                factory.set(null);
+              });
+    } finally {
+      TimeZone.setDefault(previousZone);
+    }
+  }
+
+  @Test
+  void keepsOutboxPublicationOnPrimary() throws Exception {
+    String replicationPassword = UUID.randomUUID().toString();
+    var previousZone = TimeZone.getDefault();
+    TimeZone.setDefault(TimeZone.getTimeZone("UTC"));
+    try (var network = Network.newNetwork();
+        var primary = primary(network, replicationPassword, true);
+        var standby = standby(network, replicationPassword, true)) {
+      startReplication(primary, standby);
+      initializeBookingSchema(primary, standby);
+      var factory = new AtomicReference<EntityManagerFactory>();
+      var observations = new ArrayList<List<String>>();
+      bookingContext(primary, standby)
+          .withBean(
+              HibernatePropertiesCustomizer.class,
+              () ->
+                  properties ->
+                      properties.put(
+                          JdbcSettings.STATEMENT_INSPECTOR, routingWitness(factory, observations)))
+          .run(
+              context -> {
+                assertThat(context).hasNotFailed();
+                var rabbit =
+                    context.getBean(org.springframework.amqp.rabbit.core.RabbitTemplate.class);
+                when(rabbit.getMessageConverter())
+                    .thenReturn(
+                        new org.springframework.amqp.support.converter.JacksonJsonMessageConverter(
+                            context.getBean(JsonMapper.class)));
+                org.mockito.Mockito.doAnswer(
+                        invocation -> {
+                          org.springframework.amqp.rabbit.connection.CorrelationData correlation =
+                              invocation.getArgument(3);
+                          correlation
+                              .getFuture()
+                              .complete(
+                                  new org.springframework.amqp.rabbit.connection.CorrelationData
+                                      .Confirm(true, null));
+                          return null;
+                        })
+                    .when(rabbit)
+                    .send(
+                        anyString(),
+                        anyString(),
+                        org.mockito.ArgumentMatchers.any(
+                            org.springframework.amqp.core.Message.class),
+                        org.mockito.ArgumentMatchers.any(
+                            org.springframework.amqp.rabbit.connection.CorrelationData.class));
+                var mapper =
+                    context.getBean(
+                        com.flashticket.booking_service.mapper.OutboxMessageMapper.class);
+                var repository =
+                    context.getBean(
+                        com.flashticket.booking_service.messaging.repository.OutboxMessageRepository
+                            .class);
+                UUID id = UUID.randomUUID();
+                var row =
+                    mapper.toEntity(
+                        new com.flashticket.booking_service.dto.message.Envelope<>(
+                            id,
+                            "booking.order-completed.v1",
+                            1,
+                            com.flashticket.booking_service.support.BookingFixtures.ORDER,
+                            "1",
+                            Instant.now().minusSeconds(60),
+                            UUID.randomUUID(),
+                            null,
+                            null,
+                            new com.flashticket.booking_service.dto.message.OrderCompleted(
+                                com.flashticket.booking_service.support.BookingFixtures.ORDER,
+                                UUID.randomUUID(),
+                                UUID.randomUUID(),
+                                1)));
+                new TransactionTemplate(context.getBean(PlatformTransactionManager.class))
+                    .executeWithoutResult(status -> repository.save(row));
+                factory.set(context.getBean(EntityManagerFactory.class));
+                var publisher =
+                    context.getBean(
+                        com.flashticket.booking_service.messaging.service.MessagingService.class);
+                publisher.publishBookingMessage(id);
+                publisher.publishBookingMessage(id);
+                assertThat(observations).isNotEmpty();
+                for (var observed : observations)
+                  assertThat(observed.getFirst()).isEqualTo("false");
+                factory.set(null);
+                assertThat(repository.findById(id).orElseThrow().getPublishedAt()).isNotNull();
+                verify(rabbit)
+                    .send(
+                        eq("business.ex"),
+                        eq("booking.order-completed.v1"),
+                        org.mockito.ArgumentMatchers.any(
+                            org.springframework.amqp.core.Message.class),
+                        org.mockito.ArgumentMatchers.any(
+                            org.springframework.amqp.rabbit.connection.CorrelationData.class));
+              });
+    } finally {
+      TimeZone.setDefault(previousZone);
+    }
+  }
+
+  private static StatementInspector routingWitness(
+      AtomicReference<EntityManagerFactory> factory, List<List<String>> observations) {
+    return sql -> {
+      if (factory.get() == null) return sql;
+      assertThat(TransactionSynchronizationManager.isActualTransactionActive())
+          .as("Business SQL phải thuộc transaction được quan sát")
+          .isTrue();
+      var holder =
+          (EntityManagerHolder) TransactionSynchronizationManager.getResource(factory.get());
+      assertThat(holder).as("EntityManager gắn với transaction nghiệp vụ").isNotNull();
+      var connection =
+          holder
+              .getEntityManager()
+              .unwrap(SessionImplementor.class)
+              .getJdbcCoordinator()
+              .getLogicalConnection()
+              .getPhysicalConnection();
+      // Cùng connection của Hibernate, không hỏi raw pool khác để suy luận nguồn query.
+      try (var statement = connection.createStatement();
+          var row =
+              statement.executeQuery(
+                  "select pg_is_in_recovery()::text, pg_backend_pid()::text, "
+                      + "current_setting('transaction_isolation'), current_setting('transaction_read_only'), "
+                      + "pg_current_snapshot()::text")) {
+        assertThat(row.next()).isTrue();
+        observations.add(
+            List.of(
+                row.getString(1),
+                row.getString(2),
+                row.getString(3),
+                row.getString(4),
+                row.getString(5),
+                sql));
+      } catch (SQLException failure) {
+        throw new AssertionError("Không quan sát được physical connection nghiệp vụ", failure);
+      }
+      return sql;
+    };
+  }
+
+  @Test
+  void scansFreshWorkerCandidatesOnPrimaryWhileReplayIsPaused() throws Exception {
+    var attributes =
+        new org.springframework.transaction.annotation.AnnotationTransactionAttributeSource();
+    for (var repository :
+        List.of(
+            com.flashticket.booking_service.order.repository.OrderRepository.class,
+            com.flashticket.booking_service.messaging.repository.OutboxMessageRepository.class)) {
+      for (var method : repository.getDeclaredMethods()) {
+        if (!List.of(
+                "findExpiredOrderCandidates",
+                "findExpiredOrderCandidatesAfter",
+                "findEventCancellationCandidates",
+                "findEventCancellationCandidatesAfter",
+                "findDueBookingMessageIds")
+            .contains(method.getName())) continue;
+        var attribute = attributes.getTransactionAttribute(method, repository);
+        assertThat(attribute).as(method.getName() + " phải tự mở TX primary").isNotNull();
+        assertThat(attribute.isReadOnly()).isFalse();
+        assertThat(attribute.getPropagationBehavior())
+            .isEqualTo(org.springframework.transaction.TransactionDefinition.PROPAGATION_REQUIRED);
+      }
+    }
+    String replicationPassword = UUID.randomUUID().toString();
+    var previousZone = TimeZone.getDefault();
+    TimeZone.setDefault(TimeZone.getTimeZone("UTC"));
+    try (var network = Network.newNetwork();
+        var primary = primary(network, replicationPassword, true);
+        var standby = standby(network, replicationPassword, true)) {
+      startReplication(primary, standby);
+      initializeBookingSchema(primary, standby);
+      var factory = new AtomicReference<EntityManagerFactory>();
+      var observations = new ArrayList<List<String>>();
+      bookingContext(primary, standby)
+          .withBean(
+              HibernatePropertiesCustomizer.class,
+              () ->
+                  properties ->
+                      properties.put(
+                          JdbcSettings.STATEMENT_INSPECTOR, routingWitness(factory, observations)))
+          .run(
+              context -> {
+                assertThat(context).hasNotFailed();
+                var sales =
+                    context.getBean(
+                        com.flashticket.booking_service.availability.service.AvailabilityService
+                            .class);
+                var orders =
+                    context.getBean(
+                        com.flashticket.booking_service.order.service.OrderService.class);
+                var repository =
+                    context.getBean(
+                        com.flashticket.booking_service.order.repository.OrderRepository.class);
+                var outbox =
+                    context.getBean(
+                        com.flashticket.booking_service.messaging.repository.OutboxMessageRepository
+                            .class);
+                var now = Instant.now();
+                var configuration = com.flashticket.booking_service.support.BookingFixtures.sales();
+                configuration =
+                    com.flashticket.booking_service.support.BookingFixtures.with(
+                        configuration, "saleStartsAt", now.minusSeconds(3600));
+                configuration =
+                    com.flashticket.booking_service.support.BookingFixtures.with(
+                        configuration, "saleEndsAt", now.plusSeconds(3600));
+                configuration =
+                    com.flashticket.booking_service.support.BookingFixtures.with(
+                        configuration, "eventStartsAt", now.plusSeconds(7200));
+                configuration =
+                    com.flashticket.booking_service.support.BookingFixtures.with(
+                        configuration, "eventEndsAt", now.plusSeconds(10800));
+                var event = configuration.eventId();
+                sales.synchronizeSalesConfiguration(
+                    new com.flashticket.booking_service.dto.message.Envelope<>(
+                        UUID.randomUUID(),
+                        "event.sales-configured.v1",
+                        1,
+                        event,
+                        "1",
+                        now,
+                        UUID.randomUUID(),
+                        null,
+                        null,
+                        configuration));
+                String baseline = psql(primary, "select pg_current_wal_flush_lsn()");
+                Awaitility.await()
+                    .atMost(Duration.ofSeconds(15))
+                    .untilAsserted(
+                        () ->
+                            assertThat(
+                                    psql(
+                                        standby,
+                                        "select pg_last_wal_replay_lsn() >= '"
+                                            + baseline
+                                            + "'::pg_lsn"))
+                                .isEqualTo("t"));
+                psql(standby, "select pg_wal_replay_pause()");
+                try {
+                  ReflectionTestUtils.setField(
+                      (Object)
+                          org.springframework.test.util.AopTestUtils.getUltimateTargetObject(
+                              orders),
+                      "reservationHoldDuration",
+                      Duration.ofSeconds(1));
+                  var order =
+                      orders.createOrder(
+                          "scan-buyer",
+                          UUID.randomUUID(),
+                          new com.flashticket.booking_service.dto.request.CreateOrderRequest(
+                              event,
+                              "buyer@example.test",
+                              new com.flashticket.booking_service.dto.request.OrderSelection
+                                  .QuantitySelection(
+                                  List.of(
+                                      new com.flashticket.booking_service.dto.request.OrderSelection
+                                          .QuantityItem(
+                                          com.flashticket.booking_service.support.BookingFixtures
+                                              .TICKET,
+                                          1)))));
+                  Awaitility.await()
+                      .atMost(Duration.ofSeconds(5))
+                      .untilAsserted(() -> assertThat(Instant.now()).isAfter(order.getExpiresAt()));
+                  psql(
+                      primary,
+                      "update booking_schema.tbl_event_sales_snapshots set event_status='CANCELLED' where event_id='"
+                          + event
+                          + "'");
+                  UUID messageId = UUID.randomUUID();
+                  var mapper =
+                      context.getBean(
+                          com.flashticket.booking_service.mapper.OutboxMessageMapper.class);
+                  var message =
+                      mapper.toEntity(
+                          new com.flashticket.booking_service.dto.message.Envelope<>(
+                              messageId,
+                              "booking.payment-decision.v1",
+                              1,
+                              order.getOrderId(),
+                              "1",
+                              now.minusSeconds(60),
+                              UUID.randomUUID(),
+                              null,
+                              null,
+                              new com.flashticket.booking_service.dto.message.PaymentDecision(
+                                  order.getOrderId(),
+                                  UUID.randomUUID(),
+                                  now,
+                                  com.flashticket.booking_service.dto.message.PaymentDecision
+                                      .Outcome.LATE,
+                                  null)));
+                  new TransactionTemplate(context.getBean(PlatformTransactionManager.class))
+                      .executeWithoutResult(status -> outbox.save(message));
+                  factory.set(context.getBean(EntityManagerFactory.class));
+                  var page = org.springframework.data.domain.PageRequest.of(0, 10);
+                  assertThat(
+                          repository.findExpiredOrderCandidates(
+                              com.flashticket.booking_service.enums.OrderState.PENDING_PAYMENT,
+                              Instant.now(),
+                              page))
+                      .extracting(
+                          com.flashticket.booking_service.dto.projection.ExpiredOrderCandidate
+                              ::getOrderId)
+                      .contains(order.getOrderId());
+                  assertThat(
+                          repository.findExpiredOrderCandidatesAfter(
+                              com.flashticket.booking_service.enums.OrderState.PENDING_PAYMENT,
+                              Instant.now(),
+                              now.minusSeconds(3600),
+                              new UUID(0, 0),
+                              page))
+                      .isNotEmpty();
+                  assertThat(repository.findEventCancellationCandidates(page)).isNotEmpty();
+                  assertThat(
+                          repository.findEventCancellationCandidatesAfter(
+                              new UUID(0, 0), new UUID(0, 0), page))
+                      .isNotEmpty();
+                  assertThat(
+                          outbox.findDueBookingMessageIds(
+                              List.of("booking.payment-decision.v1"), Instant.now(), page))
+                      .contains(messageId);
+                  assertThat(observations).hasSizeGreaterThanOrEqualTo(5);
+                  for (var observed : observations)
+                    assertThat(observed.getFirst()).isEqualTo("false");
+                  factory.set(null);
+                  assertThat(repository.currentDatabaseTime()).isNotNull();
+                  assertThat(
+                          new JdbcTemplate(context.getBean(DataSource.class))
+                              .queryForObject("select pg_is_in_recovery()", Boolean.class))
+                      .isFalse();
+                } finally {
+                  factory.set(null);
+                  psql(standby, "select pg_wal_replay_resume()");
+                }
+              });
+    } finally {
+      TimeZone.setDefault(previousZone);
     }
   }
 
@@ -1863,34 +1929,44 @@ class BookingChartReplicaRoutingIT {
             OrderMapperImpl.class,
             OutboxMessageMapperImpl.class,
             MappingValueConverter.class,
-            SalesStatisticsCacheService.class)
+            SalesStatisticsCacheService.class,
+            com.flashticket.booking_service.order.service.SalesSummaryCacheService.class,
+            com.flashticket.booking_service.order.service.BuyerOrdersCacheService.class,
+            com.flashticket.booking_service.availability.service.impl.AvailabilityServiceImpl.class,
+            com.flashticket.booking_service.availability.service.AvailabilityCacheService.class,
+            com.flashticket.booking_service.promotion.service.impl.PromotionServiceImpl.class,
+            com.flashticket.booking_service.messaging.service.impl.MessagingServiceImpl.class)
         .withBean(SimpleMeterRegistry.class)
+        .withBean(
+            org.springframework.amqp.rabbit.core.RabbitTemplate.class,
+            () -> mock(org.springframework.amqp.rabbit.core.RabbitTemplate.class))
         .withBean(RedisService.class, () -> mock(RedisService.class))
         .withPropertyValues(
-            "spring.datasource.url=jdbc:postgresql://127.0.0.1:%d/booking_db"
+            "app.db.write.jdbc-url=jdbc:postgresql://127.0.0.1:%d/booking_db?sslmode=disable&targetServerType=primary"
                 .formatted(primary.getMappedPort(5432)),
-            "spring.datasource.username=postgres",
-            "spring.datasource.password=" + password,
-            "spring.datasource.hikari.connection-init-sql=SET ROLE booking_owner",
-            "spring.datasource.hikari.minimum-idle=0",
+            "app.db.write.username=postgres",
+            "app.db.write.password=" + password,
+            "app.db.write.connection-init-sql=SET ROLE booking_owner",
+            "app.db.write.maximum-pool-size=5",
+            "app.db.write.minimum-idle=0",
+            "app.db.read.jdbc-url=jdbc:postgresql://127.0.0.1:%d/booking_db?sslmode=disable&targetServerType=secondary"
+                .formatted(standby.getMappedPort(5432)),
+            "app.db.read.username=postgres",
+            "app.db.read.password=" + password,
+            "app.db.read.connection-init-sql=SET ROLE booking_owner",
+            "app.db.read.read-only=true",
+            "app.db.read.minimum-idle=0",
+            "app.db.read.maximum-pool-size=2",
+            "app.db.read.connection-timeout=5000",
             "spring.jpa.hibernate.ddl-auto=none",
             "spring.jpa.properties.hibernate.default_schema=booking_schema",
             "spring.jpa.properties.hibernate.type.json_format_mapper=jackson3",
             "booking.reservation.hold-duration=PT15M",
             "booking.reservation.lock-timeout=5s",
             "booking.sales-statistics-cache.ttl=PT0S",
-            "booking.sales-chart-replica.enabled=true",
-            "booking.sales-chart-replica.probe-interval=PT1H",
-            "booking.sales-chart-replica.probe-query-timeout=2",
-            "booking.sales-chart-replica.max-sample-age=PT10S",
-            "booking.sales-chart-replica.reader-transaction-timeout=5",
-            "booking.sales-chart-replica.datasource.jdbc-url=jdbc:postgresql://127.0.0.1:%d/booking_db"
-                .formatted(standby.getMappedPort(5432)),
-            "booking.sales-chart-replica.datasource.username=postgres",
-            "booking.sales-chart-replica.datasource.password=" + password,
-            "booking.sales-chart-replica.datasource.read-only=true",
-            "booking.sales-chart-replica.datasource.minimum-idle=0",
-            "booking.sales-chart-replica.datasource.maximum-pool-size=2");
+            "booking.sales-summary-cache.ttl=PT0S",
+            "booking.availability-cache.ttl=PT0S",
+            "booking.buyer-orders-cache.ttl=PT0S");
   }
 
   private static List<Long> chartQueryCounts(GenericContainer<?> postgres)

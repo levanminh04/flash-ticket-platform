@@ -5,7 +5,6 @@ import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
 import com.flashticket.booking_service.dto.message.*;
-import com.flashticket.booking_service.entity.OutboxMessage;
 import com.flashticket.booking_service.exception.*;
 import com.flashticket.booking_service.messaging.repository.OutboxMessageRepository;
 import com.flashticket.booking_service.messaging.service.MessagingService;
@@ -67,35 +66,29 @@ class AcceptPaymentListenerTests {
   void publishesOnlyDuePaymentDecisionOutboxIds() {
     var worker = new BookingOutboxWorker(outboxMessageRepository, messagingService);
     ReflectionTestUtils.setField(worker, "batchSize", 20);
-    var row = new OutboxMessage();
-    row.setMessageId(UUID.randomUUID());
-    when(outboxMessageRepository
-            .findByMessageTypeInAndPublishedAtIsNullAndNextAttemptAtLessThanEqualOrderByOccurredAtAscMessageIdAsc(
-                eq(List.of("booking.payment-decision.v1", "booking.order-completed.v1")),
-                any(),
-                eq(org.springframework.data.domain.PageRequest.of(0, 20))))
-        .thenReturn(List.of(row));
+    var messageId = UUID.randomUUID();
+    when(outboxMessageRepository.findDueBookingMessageIds(
+            eq(List.of("booking.payment-decision.v1", "booking.order-completed.v1")),
+            any(),
+            eq(org.springframework.data.domain.PageRequest.of(0, 20))))
+        .thenReturn(List.of(messageId));
     worker.publishDueBookingMessages();
-    verify(messagingService).publishBookingMessage(row.getMessageId());
+    verify(messagingService).publishBookingMessage(messageId);
   }
 
   @Test
   void continuesOutboxBatchAfterOneRowFails() {
     var worker = new BookingOutboxWorker(outboxMessageRepository, messagingService);
     ReflectionTestUtils.setField(worker, "batchSize", 20);
-    var first = new OutboxMessage();
-    first.setMessageId(UUID.randomUUID());
-    var second = new OutboxMessage();
-    second.setMessageId(UUID.randomUUID());
-    when(outboxMessageRepository
-            .findByMessageTypeInAndPublishedAtIsNullAndNextAttemptAtLessThanEqualOrderByOccurredAtAscMessageIdAsc(
-                anyCollection(), any(), any()))
+    var first = UUID.randomUUID();
+    var second = UUID.randomUUID();
+    when(outboxMessageRepository.findDueBookingMessageIds(anyList(), any(), any()))
         .thenReturn(List.of(first, second));
     doThrow(new DataAccessResourceFailureException("test failure"))
         .when(messagingService)
-        .publishBookingMessage(first.getMessageId());
+        .publishBookingMessage(first);
     worker.publishDueBookingMessages();
-    verify(messagingService).publishBookingMessage(second.getMessageId());
+    verify(messagingService).publishBookingMessage(second);
     reset(messagingService);
     doAnswer(
             call -> {
@@ -103,10 +96,10 @@ class AcceptPaymentListenerTests {
               return null;
             })
         .when(messagingService)
-        .publishBookingMessage(first.getMessageId());
+        .publishBookingMessage(first);
     try {
       worker.publishDueBookingMessages();
-      verify(messagingService, never()).publishBookingMessage(second.getMessageId());
+      verify(messagingService, never()).publishBookingMessage(second);
     } finally {
       Thread.interrupted();
     }

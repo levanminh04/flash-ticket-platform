@@ -45,9 +45,16 @@ import org.springframework.test.context.bean.override.mockito.MockitoBean;
       OrderRepository.class,
       PromotionInventoryRepository.class,
       PromotionUsageRepository.class,
-      ReservationRepository.class,
-      HikariDataSource.class
+      ReservationRepository.class
     })
+@MockitoBean(
+    name = "writeDs",
+    types = HikariDataSource.class,
+    answers = org.mockito.Answers.RETURNS_DEEP_STUBS)
+@MockitoBean(
+    name = "readDs",
+    types = HikariDataSource.class,
+    answers = org.mockito.Answers.RETURNS_DEEP_STUBS)
 class BookingServiceApplicationTests {
   @org.springframework.beans.factory.annotation.Autowired
   org.springframework.amqp.rabbit.core.RabbitTemplate rabbitTemplate;

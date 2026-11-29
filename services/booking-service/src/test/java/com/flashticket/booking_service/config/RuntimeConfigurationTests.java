@@ -6,6 +6,7 @@ import static org.assertj.core.api.Assertions.*;
 import com.flashticket.booking_service.BookingServiceApplication;
 import com.flashticket.booking_service.dto.snapshot.PurchaseSnapshot;
 import com.flashticket.booking_service.messaging.BookingRabbitErrorHandler;
+import com.zaxxer.hikari.HikariDataSource;
 import java.nio.file.Path;
 import java.time.Duration;
 import org.junit.jupiter.api.Test;
@@ -175,6 +176,154 @@ class RuntimeConfigurationTests {
               assertThat(environment.getProperty(config + "readTimeout", Integer.class))
                   .isEqualTo(5000);
               assertThat(environment.getProperty(config + "loggerLevel")).isEqualTo("none");
+            });
+  }
+
+  @Test
+  void bindsBookingDatabasePoolsFromTheCentralYaml() {
+    configuredRunner()
+        .withConfiguration(
+            AutoConfigurations.of(
+                org.springframework.boot.autoconfigure.context
+                    .ConfigurationPropertiesAutoConfiguration.class))
+        .withUserConfiguration(BookingDataSourceConfig.class)
+        .withInitializer(
+            context ->
+                context.addBeanFactoryPostProcessor(
+                    factory -> factory.getBeanDefinition("dataSource").setLazyInit(true)))
+        .withPropertyValues(
+            "PG_RW_HOST=writer.example.test",
+            "PG_RO_HOST=reader.example.test",
+            "PG_DB=booking_test",
+            "PG_USER=test-login",
+            "PG_PASSWORD=test-only")
+        .run(
+            context -> {
+              assertThat(context).hasNotFailed().hasBean("writeDs").hasBean("readDs");
+              var writer = context.getBean("writeDs", HikariDataSource.class);
+              var reader = context.getBean("readDs", HikariDataSource.class);
+              assertThat(writer.getJdbcUrl())
+                  .isEqualTo(
+                      "jdbc:postgresql://writer.example.test:5432/booking_test?sslmode=require&targetServerType=primary");
+              assertThat(reader.getJdbcUrl())
+                  .isEqualTo(
+                      "jdbc:postgresql://reader.example.test:5432/booking_test?sslmode=require&targetServerType=secondary");
+              assertThat(writer.getUsername()).isEqualTo("test-login");
+              assertThat(reader.getUsername()).isEqualTo("test-login");
+              assertThat(writer.getMaximumPoolSize()).isEqualTo(5);
+              assertThat(reader.getMaximumPoolSize()).isEqualTo(2);
+              assertThat(writer.getMinimumIdle()).isEqualTo(1);
+              assertThat(reader.getMinimumIdle()).isZero();
+              assertThat(writer.getConnectionInitSql()).isEqualTo("SET ROLE booking_owner");
+              assertThat(reader.getConnectionInitSql()).isEqualTo("SET ROLE booking_owner");
+              assertThat(reader.isReadOnly()).isTrue();
+              assertThat(reader.getConnectionTimeout()).isEqualTo(5000);
+              assertThat(writer.getHikariPoolMXBean()).isNull();
+              assertThat(reader.getHikariPoolMXBean()).isNull();
+            });
+  }
+
+  @Test
+  void hasNoLegacyReaderInfrastructure() {
+    configuredRunner()
+        .withConfiguration(
+            AutoConfigurations.of(
+                org.springframework.boot.autoconfigure.context
+                    .ConfigurationPropertiesAutoConfiguration.class))
+        .withUserConfiguration(BookingDataSourceConfig.class)
+        .withInitializer(
+            context ->
+                context.addBeanFactoryPostProcessor(
+                    factory -> factory.getBeanDefinition("dataSource").setLazyInit(true)))
+        .withPropertyValues(
+            "PG_RW_HOST=writer.example.test",
+            "PG_RO_HOST=reader.example.test",
+            "PG_DB=booking_test",
+            "PG_USER=test-login",
+            "PG_PASSWORD=test-only")
+        .run(
+            context -> {
+              assertThat(context)
+                  .hasNotFailed()
+                  .hasBean("writeDs")
+                  .hasBean("readDs")
+                  .doesNotHaveBean("bookingChartReplicaHealth")
+                  .doesNotHaveBean("bookingChartReplicaScheduler")
+                  .doesNotHaveBean("bookingAdminChartReadTransactionTemplate")
+                  .doesNotHaveBean("bookingSalesReportReadTransactionTemplate");
+              var factory = context.getSourceApplicationContext().getBeanFactory();
+              assertThat(
+                      ((org.springframework.beans.factory.support.AbstractBeanDefinition)
+                              factory.getBeanDefinition("writeDs"))
+                          .isDefaultCandidate())
+                  .isFalse();
+              assertThat(
+                      ((org.springframework.beans.factory.support.AbstractBeanDefinition)
+                              factory.getBeanDefinition("readDs"))
+                          .isDefaultCandidate())
+                  .isFalse();
+              assertThat(factory.getBeanDefinition("dataSource").isPrimary()).isTrue();
+            });
+  }
+
+  @Test
+  void writerHealthIgnoresReaderAvailability() throws Exception {
+    var writer = org.mockito.Mockito.mock(HikariDataSource.class);
+    var reader = org.mockito.Mockito.mock(HikariDataSource.class);
+    var connection = org.mockito.Mockito.mock(java.sql.Connection.class);
+    var metadata = org.mockito.Mockito.mock(java.sql.DatabaseMetaData.class);
+    org.mockito.Mockito.when(writer.getConnection()).thenReturn(connection);
+    org.mockito.Mockito.when(connection.getMetaData()).thenReturn(metadata);
+    org.mockito.Mockito.when(metadata.getDatabaseProductName()).thenReturn("PostgreSQL");
+    org.mockito.Mockito.when(connection.isValid(org.mockito.ArgumentMatchers.anyInt()))
+        .thenReturn(true);
+    org.mockito.Mockito.when(reader.getConnection())
+        .thenThrow(new java.sql.SQLException("test-only reader failure"));
+    new ApplicationContextRunner()
+        .withUserConfiguration(BookingDataSourceConfig.class)
+        .withInitializer(
+            context ->
+                context.addBeanFactoryPostProcessor(
+                    factory -> {
+                      var beans =
+                          (org.springframework.beans.factory.support.DefaultListableBeanFactory)
+                              factory;
+                      beans.removeBeanDefinition("writeDs");
+                      beans.removeBeanDefinition("readDs");
+                      beans.registerSingleton("writeDs", writer);
+                      beans.registerSingleton("readDs", reader);
+                    }))
+        .run(
+            context -> {
+              assertThat(context).hasNotFailed();
+              var health =
+                  context.getBean(
+                      org.springframework.boot.jdbc.health.DataSourceHealthIndicator.class);
+              assertThat(health.health().getStatus())
+                  .isEqualTo(org.springframework.boot.health.contributor.Status.UP);
+              org.mockito.Mockito.verifyNoInteractions(reader);
+            });
+  }
+
+  @Test
+  void bindsApprovedBookingCachePolicyFromTheCentralYaml() {
+    configuredRunner()
+        .run(
+            context -> {
+              var environment = context.getEnvironment();
+              assertThat(Duration.parse(environment.getProperty("booking.availability-cache.ttl")))
+                  .isEqualTo(Duration.ofSeconds(2));
+              assertThat(Duration.parse(environment.getProperty("booking.buyer-orders-cache.ttl")))
+                  .isEqualTo(Duration.ofSeconds(10));
+              assertThat(Duration.parse(environment.getProperty("booking.sales-summary-cache.ttl")))
+                  .isEqualTo(Duration.ofSeconds(30));
+              assertThat(
+                      Duration.parse(environment.getProperty("booking.sales-statistics-cache.ttl")))
+                  .isEqualTo(Duration.ofSeconds(30));
+              assertThat(environment.getProperty("booking.availability-cache.key-prefix"))
+                  .isEqualTo("flash-ticket:dev:booking:availability:v3:");
+              assertThat(environment.getProperty("booking.buyer-orders-cache.key-prefix"))
+                  .isEqualTo("flash-ticket:dev:booking:buyer-orders:v3:");
             });
   }
 

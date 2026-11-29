@@ -130,7 +130,7 @@ def fake_kubectl():
     elif arguments[:3] == ['get', 'statefulset', 'discovery-server'] and root.name == 'assistant-fixture':
         print(json.dumps({'spec': {'replicas': 1}}))
     elif arguments[:2] == ['get', 'pods']:
-        if root.name in ('event-fixture', 'ticket-fixture', 'payment-ha-fixture') and not (api / 'Deployment.json').exists():
+        if root.name in ('booking-fixture', 'event-fixture', 'ticket-fixture', 'payment-ha-fixture') and not (api / 'Deployment.json').exists():
             print(json.dumps({'items': []}))
             return
         if 'app.kubernetes.io/name=discovery-server,flash-ticket/discovery-generation=peers' in arguments:
@@ -235,6 +235,9 @@ def run_fixtures():
             return
         if '--payment-only' in sys.argv:
             payment_ha_fixture(root / 'payment-ha-fixture', bash, env, scripts, deployment, config)
+            return
+        if '--booking-only' in sys.argv:
+            booking_fixture(root / 'booking-fixture', bash, env, scripts, deployment, config)
             return
         server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Registry)
         server.fixture_root = root
@@ -747,7 +750,6 @@ def payment_ha_fixture(root, bash, env, scripts, deployment, config):
 
 
 def booking_fixture(root, bash, env, scripts, deployment, config):
-    # A missing deploy guard must fail before changing the fake API or its revision pointers.
     env = dict(env, APP_ROOT=root.as_posix())
     for name in ('state/k8s', 'api', 'env'):
         (root / name).mkdir(parents=True)
@@ -756,59 +758,80 @@ def booking_fixture(root, bash, env, scripts, deployment, config):
     app = deploy / 'k8s/booking-service'
     app.mkdir(parents=True)
     shutil.copytree(scripts, deploy / 'scripts')
+    memory = root / 'meminfo'
+    memory.write_text('MemAvailable: 4096000 kB\n')
+    migration = deploy / 'scripts/migrate-k8s-discovery.py'
+    migration.write_text(migration.read_text(encoding='utf-8')
+                         .replace("Path('/proc/meminfo')", f'Path({memory.as_posix()!r})')
+                         .replace("['kubectl', '-n', NAMESPACE, *args]", f"[{sys.executable!r}, {Path(__file__).resolve().as_posix()!r}, '--kubectl', '-n', NAMESPACE, *args]"), encoding='utf-8')
     examples = deploy / 'k8s/examples'
     examples.mkdir()
-    template_name = 'booking-service.secret.env.example'
-    shutil.copyfile(SCRIPT.parents[1] / 'k8s/examples' / template_name, examples / template_name)
+    shutil.copyfile(SCRIPT.parents[1] / 'k8s/examples/booking-service.secret.env.example', examples / 'booking-service.secret.env.example')
     manifest = json.loads(json.dumps(deployment).replace('payment-service', 'booking-service'))
+    manifest['metadata'].update(name='booking-service', namespace='flash-ticket')
+    manifest['spec'].pop('replicas', None)
+    manifest['spec'].update(strategy={'type': 'RollingUpdate', 'rollingUpdate': {'maxUnavailable': 0, 'maxSurge': 1}}, minReadySeconds=75)
     spec = manifest['spec']['template']['spec']
     spec['containers'][0].update(name='booking-service', ports=[{'containerPort': 8082}], envFrom=[
-        {'configMapRef': {'name': 'booking-service-config'}}, {'secretRef': {'name': 'booking-service-secret'}},
-    ])
+        {'configMapRef': {'name': 'booking-service-config'}}, {'secretRef': {'name': 'booking-service-secret'}}])
     selector = {'matchLabels': {'app.kubernetes.io/name': 'booking-service'}}
-    spec['affinity'] = {'podAntiAffinity': {'requiredDuringSchedulingIgnoredDuringExecution': [{
-        'labelSelector': selector, 'namespaces': ['flash-ticket'], 'topologyKey': 'kubernetes.io/hostname',
-    }]}}
+    spec.update(terminationGracePeriodSeconds=180, affinity={'podAntiAffinity': {'requiredDuringSchedulingIgnoredDuringExecution': [
+        {'labelSelector': selector, 'namespaces': ['flash-ticket'], 'topologyKey': 'kubernetes.io/hostname'}]}})
     (root / 'desired').write_text('2')
     hpa = {'apiVersion': 'autoscaling/v2', 'kind': 'HorizontalPodAutoscaler',
            'metadata': {'name': 'booking-service', 'namespace': 'flash-ticket'},
-           'spec': {'scaleTargetRef': {'apiVersion': 'apps/v1', 'kind': 'Deployment', 'name': 'booking-service'},
-                    'minReplicas': 2, 'maxReplicas': 2}}
-    pdb = {'apiVersion': 'policy/v1', 'kind': 'PodDisruptionBudget',
-           'metadata': {'name': 'booking-service', 'namespace': 'flash-ticket'},
+           'spec': {'scaleTargetRef': {'apiVersion': 'apps/v1', 'kind': 'Deployment', 'name': 'booking-service'}, 'minReplicas': 1, 'maxReplicas': 1}}
+    pdb = {'apiVersion': 'policy/v1', 'kind': 'PodDisruptionBudget', 'metadata': {'name': 'booking-service', 'namespace': 'flash-ticket'},
            'spec': {'minAvailable': 1, 'selector': selector}}
-    config = json.loads(json.dumps(config).replace('payment-service', 'booking-service'))
-    for name, document in [('deployment', manifest), ('configmap', config),
-                           ('service', {'kind': 'Service', 'metadata': {'name': 'booking-service'}}),
-                           ('hpa', hpa), ('pdb', pdb)]:
+    config = {'apiVersion': 'v1', 'kind': 'ConfigMap', 'metadata': {'name': 'booking-service-config', 'namespace': 'flash-ticket'}, 'data': {'BOOKING_DDL_AUTO': 'none'}}
+    documents = {'deployment': manifest, 'configmap': config, 'service': {'apiVersion': 'v1', 'kind': 'Service', 'metadata': {'name': 'booking-service', 'namespace': 'flash-ticket'}}, 'hpa': hpa, 'pdb': pdb}
+    for name, document in documents.items():
         (app / (name + '.yaml')).write_text(json.dumps(document))
     env_file = root / 'env/booking-service.env'
     state = root / 'state/k8s/booking-service'
-    writer_env = ('BOOKING_DB_PASSWORD=fixture-booking-writer\nREDIS_PASSWORD=fixture-booking-redis\n'
-                  'RABBITMQ_PASSWORD=fixture-booking-broker\nINTERNAL_SERVICE_CLIENT_SECRET=fixture-booking-client\n')
-    prefix = 'BOOKING_SALES_CHART_REPLICA_'
-    jdbc = 'jdbc:postgresql://reader.fixture:5432/booking_db?sslmode=require&targetServerType=secondary'
-    pilot = {'ENABLED': 'true', 'JDBC_URL': jdbc, 'USERNAME': 'fixture-booking-reader',
-             'PASSWORD': 'fixture-reader-value', 'PROBE_INTERVAL': 'PT2S', 'PROBE_QUERY_TIMEOUT': '1',
-             'MAX_SAMPLE_AGE': 'PT3S', 'READER_TRANSACTION_TIMEOUT': '2'}
-    command = [bash, SCRIPT.as_posix(), 'booking-service', REPOSITORY.replace('payment-service', 'booking-service') + 'b' * 64, SHA]
+    state.mkdir()
+    business = {'REDIS_PASSWORD': 'fixture-booking-redis', 'RABBITMQ_PASSWORD': 'fixture-booking-broker', 'INTERNAL_SERVICE_CLIENT_SECRET': 'fixture-booking-client'}
+    database = {'PG_RW_HOST': 'writer.fixture', 'PG_RO_HOST': 'reader.fixture', 'PG_DB': 'booking_db', 'PG_USER': 'booking_fixture', 'PG_PASSWORD': 'fixture-booking-password'}
+    new_image = REPOSITORY.replace('payment-service', 'booking-service') + 'b' * 64
+    old_image = REPOSITORY.replace('payment-service', 'booking-service') + 'c' * 64
+    command = [bash, SCRIPT.as_posix(), 'booking-service', new_image, SHA]
+    legacy = state / ('1700000000-' + SHA[:12] + '-777')
+    legacy.mkdir()
+    for name, original in documents.items():
+        doc = json.loads(json.dumps(original))
+        if name == 'deployment':
+            doc['spec']['template']['metadata'].setdefault('annotations', {})['flash-ticket/release'] = legacy.name
+            doc['spec']['template']['spec']['containers'][0]['image'] = old_image
+        if name == 'hpa':
+            doc['spec'].update(minReplicas=2, maxReplicas=2)
+        if name == 'configmap':
+            doc['data'].update(BOOKING_DB_URL='jdbc:postgresql://old.fixture:5432/booking_db', BOOKING_DB_USERNAME='legacy_booking')
+        (legacy / (name + '.json')).write_text(json.dumps(doc))
+    old_secret = {'apiVersion': 'v1', 'kind': 'Secret', 'metadata': {'name': 'booking-service-secret', 'namespace': 'flash-ticket'}, 'type': 'Opaque',
+                  'data': {key: base64.b64encode(value.encode()).decode() for key, value in {**business, 'BOOKING_DB_PASSWORD': 'legacy-booking-password'}.items()}}
+    (legacy / 'secret-env.json').write_text(json.dumps(old_secret))
+    (legacy / 'image').write_text(old_image + '\n')
+    (legacy / 'writer-baseline').write_text(legacy.name + '\n')
+    preserved = {p.name: p.read_bytes() for p in legacy.iterdir()}
+    (state / 'current').write_text(legacy.name + '\n')
+    (root / 'state/k8s/booking-service.current').write_text(old_image + '\n')
 
     def run(values, mode='deploy'):
-        env_file.write_text(writer_env + ''.join(f'{k if k.startswith("BOOKING_") else prefix + k}={v}\n' for k, v in values.items()), encoding='utf-8')
+        env_file.write_text(''.join(f'{key}={value}\n' for key, value in {**business, **database, **values}.items()), encoding='utf-8')
         result = subprocess.run([*command, mode], env=env, capture_output=True, text=True, timeout=90)
-        assert not any(v in result.stdout + result.stderr for v in (jdbc, 'fixture-reader-value', 'fixture-booking-writer'))
+        assert not any(value in result.stdout + result.stderr for value in ('fixture-booking-password', 'legacy-booking-password', 'fixture-booking-broker'))
         return result
 
     def live(kind):
         return json.loads((root / 'api' / (kind + '.json')).read_text())
 
-    def reject(values, marker):
+    def reject(values, marker, mode='deploy'):
         before = {p.name: p.read_bytes() for p in (root / 'api').glob('*.json')}
-        current = (state / 'current').read_bytes() if (state / 'current').exists() else None
-        result = run(values)
-        assert result.returncode and marker in result.stderr, result.stdout + result.stderr
+        pointers = {str(p.relative_to(root)): p.read_bytes() for p in (state / 'current', state / 'previous', root / 'state/k8s/booking-service.current') if p.exists()}
+        result = run(values, mode)
+        assert result.returncode and marker in result.stderr, 'Expected ' + marker + ': ' + result.stdout + result.stderr
         assert before == {p.name: p.read_bytes() for p in (root / 'api').glob('*.json')}
-        assert current == ((state / 'current').read_bytes() if (state / 'current').exists() else None)
+        assert pointers == {name: (root / name).read_bytes() for name in pointers}
 
     with http.server.ThreadingHTTPServer(('127.0.0.1', 0), Registry) as server:
         server.fixture_root = root
@@ -816,249 +839,191 @@ def booking_fixture(root, bash, env, scripts, deployment, config):
         (root / 'port').write_text(str(server.server_port))
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
-            reject(pilot, 'BOOKING_WRITER_REVISION_REQUIRED')
-            # Cùng PDB/placement, writer-only1 không phải baseline cho reader HA2.
-            one_hpa = dict(hpa, spec=dict(hpa['spec'], minReplicas=1, maxReplicas=1))
-            (app / 'hpa.yaml').write_text(json.dumps(one_hpa))
             result = run({})
-            assert result.returncode == 0, 'BOOKING_ONE_POD_WRITER_REJECTED: ' + result.stdout + result.stderr
-            one = (state / 'current').read_text().strip()
-            assert live('Deployment')['spec']['replicas'] == 1
+            assert result.returncode == 0, 'BOOKING_PG_FORWARD_REJECTED: ' + result.stdout + result.stderr
+            modern = (state / 'current').read_text().strip()
+            snapshot = state / modern
+            contract = json.loads((snapshot / 'booking-database-contract.json').read_text())
+            assert contract == {'format': 'booking-tx-ro-v1', 'image': new_image, 'sourceSha': SHA}
+            assert not (snapshot / 'writer-baseline').exists()
             assert live('HorizontalPodAutoscaler')['spec']['minReplicas'] == live('HorizontalPodAutoscaler')['spec']['maxReplicas'] == 1
             assert live('PodDisruptionBudget')['spec'] == pdb['spec']
-            reject(pilot, 'INVALID_BOOKING_POD_HA')
-            for wrong_min, wrong_max in ((1, 2), (0, 0)):
-                (app / 'hpa.yaml').write_text(json.dumps(dict(hpa, spec=dict(hpa['spec'], minReplicas=wrong_min, maxReplicas=wrong_max))))
-                reject({}, 'INVALID_BOOKING_POD_HA')
-            (app / 'hpa.yaml').write_text(json.dumps(one_hpa))
-            check_source = SCRIPT.read_text(encoding='utf-8').split(
-                '    if python3 - "$revision" "$service" 2>"$revision/rollout-check.error" <<\'PY\'\n', 1)[1].split('\nPY\n', 1)[0]
-            path = state / one / 'hpa-live.json'
+            assert 'PG_PASSWORD' in live('Secret')['data'] and 'BOOKING_DB_URL' not in live('ConfigMap')['data']
+            assert (state / 'previous').read_text().strip() == legacy.name
+            for key in database:
+                reject({key: ''}, 'MISSING_SECRET_KEYS')
+            for key, ceiling in (('PG_WRITE_POOL_SIZE', 5), ('PG_READ_POOL_SIZE', 2)):
+                for value in ('0', '-1', 'text', str(ceiling + 1)):
+                    reject({key: value}, 'INVALID_BOOKING_DB_POOL')
+            for key, value in (('PG_RW_HOST', 'jdbc:postgresql://wrong'), ('PG_RO_HOST', 'writer.fixture'), ('PG_DB', 'booking/db'), ('PG_USER', 'bad user')):
+                reject({key: value}, 'INVALID_BOOKING_DB_ENDPOINT')
+            for key in ('BOOKING_DB_URL', 'BOOKING_DB_USERNAME', 'BOOKING_DB_PASSWORD', 'BOOKING_SALES_CHART_REPLICA_ENABLED', 'booking.sales-event-report-replica.enabled'):
+                reject({key: 'true'}, 'RETIRED_BOOKING_DB_KEYS')
+            reject({'app.db.read.jdbc-url': 'override'}, 'INVALID_BOOKING_DB_SOURCE')
+            for key in ('BOOKING_AVAILABILITY_CACHE_TTL', 'BOOKING_BUYER_ORDERS_CACHE_TTL', 'BOOKING_SALES_STATISTICS_CACHE_TTL', 'BOOKING_SALES_SUMMARY_CACHE_TTL'):
+                reject({key: 'PT24H'}, 'INVALID_BOOKING_CACHE_POLICY')
+            reject({'BOOKING_BUYER_ORDERS_CACHE_KEY_PREFIX': 'old:v2:'}, 'INVALID_BOOKING_CACHE_POLICY')
+            mutations = [
+                ('configmap', lambda d: d['data'].update(PG_RW_HOST='override')),
+                ('configmap', lambda d: d['data'].update(BOOKING_DDL_AUTO='update')),
+                ('configmap', lambda d: d['data'].update(SPRING_APPLICATION_JSON='{"app":{"db":{"read":{"jdbc-url":"override"}}}}')),
+                ('configmap', lambda d: d['data'].update(SPRING_APPLICATION_JSON='{"spring":{"jpa":{"properties":{"hibernate":{"default_schema":"other"}}}}}')),
+                ('configmap', lambda d: d['data'].update(SPRING_APPLICATION_JSON='{"booking":{"buyer-orders-cache":{"ttl":"PT24H"}}}')),
+                ('deployment', lambda d: d['spec']['template']['spec']['containers'][0].setdefault('env', []).append({'name': 'SPRING_APPLICATION_JSON', 'value': '{"app.db.read.jdbc-url":"override"}'})),
+                ('deployment', lambda d: d['spec']['template']['spec']['containers'][0].setdefault('env', []).append({'name': 'JAVA_TOOL_OPTIONS', 'value': '-Dspring.datasource.url=override'})),
+                ('deployment', lambda d: d['spec']['template']['spec']['containers'][0]['envFrom'].append({'secretRef': {'name': 'other'}})),
+                ('deployment', lambda d: d['spec']['template']['spec']['containers'][0].update(args=['--app.db.read.jdbc-url=override'])),
+            ]
+            for name, change in mutations:
+                path = app / (name + '.yaml')
+                original = path.read_bytes()
+                doc = json.loads(original)
+                change(doc)
+                path.write_text(json.dumps(doc))
+                try:
+                    reject({}, 'INVALID_BOOKING_DB_SOURCE')
+                finally:
+                    path.write_bytes(original)
+            for wrong in ((0, 0), (1, 2), (2, 2)):
+                doc = json.loads(json.dumps(hpa))
+                doc['spec'].update(minReplicas=wrong[0], maxReplicas=wrong[1])
+                (app / 'hpa.yaml').write_text(json.dumps(doc))
+                try:
+                    reject({}, 'INVALID_BOOKING_POD_HA')
+                finally:
+                    (app / 'hpa.yaml').write_text(json.dumps(hpa))
+            # Actual workflow guard and env-write block, with a fake SSH executing locally.
+            workflow = (SCRIPT.parents[2] / '.github/workflows/_deploy-service.yml').read_text(encoding='utf-8')
+            block = workflow.split('          # BOOKING_DATABASE_PRE_ENV_BEGIN\n', 1)[1].split('          # BOOKING_DATABASE_ENV_END\n', 1)[0]
+            block = '\n'.join(line[10:] if line.startswith('          ') else line for line in block.splitlines())
+            prefix = 'set -euo pipefail\nopts=(); dest=fixture\nssh() { printf "%s\\n" "${@: -1}" >> "$APP_ROOT/ssh-commands.log"; bash -c "${@: -1}"; }\n'
+            guard_env = dict(env, SERVICE='booking-service', RUNTIME='k8s', KIND='maven', MODE='recreate', ENV_SECRET='fixture-env-replacement', image=new_image)
+            def pre_env(success):
+                env_file.write_text('ENV_SENTINEL\n')
+                calls = root / 'ssh-commands.log'
+                calls.unlink(missing_ok=True)
+                checked = subprocess.run([bash, '-c', prefix + block], env=guard_env, capture_output=True, text=True, timeout=20)
+                assert (checked.returncode == 0) == success, checked.stdout + checked.stderr
+                assert env_file.read_text() == ('fixture-env-replacement\n' if success else 'ENV_SENTINEL\n')
+                assert ('cat >' in calls.read_text()) == success, 'RECREATE_WROTE_ENV_BEFORE_GUARD'
+                assert 'fixture-env-replacement' not in checked.stdout + checked.stderr
+            pre_env(True)
+            for change in (lambda d: d.update(format='legacy'), lambda d: d.update(sourceSha='bad'), lambda d: d.update(image=old_image)):
+                path = snapshot / 'booking-database-contract.json'
+                original = path.read_bytes()
+                doc = json.loads(original)
+                change(doc)
+                path.write_text(json.dumps(doc))
+                try:
+                    pre_env(False)
+                    reject({}, 'BOOKING_DATABASE_REBUILD_REQUIRED', 'recreate')
+                finally:
+                    path.write_bytes(original)
+            path = snapshot / 'booking-database-contract.json'
             original = path.read_bytes()
-            wrong = json.loads(original)
-            wrong['spec'].update(minReplicas=2, maxReplicas=2)
-            path.write_text(json.dumps(wrong))
+            path.unlink()
             try:
-                checked = subprocess.run([sys.executable, '-I', '-c', check_source, str(state / one), 'booking-service'], capture_output=True, text=True, timeout=15)
-                assert checked.returncode and 'BOOKING_HA_REPLICA_COUNT_MISMATCH' in checked.stderr
+                pre_env(False)
+                reject({}, 'BOOKING_DATABASE_REBUILD_REQUIRED', 'recreate')
+                (state / 'previous').write_text(modern + '\n')
+                reject({}, 'BOOKING_DATABASE_REBUILD_REQUIRED', 'rollback')
             finally:
                 path.write_bytes(original)
-            (app / 'hpa.yaml').write_text(json.dumps(hpa))
-            result = run({})
-            assert result.returncode == 0, result.stdout + result.stderr
-            assert live('Deployment')['spec']['replicas'] == 2
-            result = run({}, 'rollback')
-            assert result.returncode == 0, result.stdout + result.stderr
-            assert (state / 'current').read_text().strip() == one
-            assert live('Deployment')['spec']['replicas'] == 1
-            reject(pilot, 'BOOKING_WRITER_REVISION_REQUIRED')
-            if '--one-pod-only' in sys.argv:
-                print('Booking one-Pod writer fixtures passed: admission, reader rejection, live drift and HA2-to-one restore.')
-                return
-            result = run({})
-            assert result.returncode == 0, result.stdout + result.stderr
-            assert 'binaryData' not in live('ConfigMap')
-            assert (root / 'api/PodDisruptionBudget.json').is_file(), 'PDB must be applied with the revision'
-            assert live('PodDisruptionBudget')['spec'] == pdb['spec']
-            assert live('HorizontalPodAutoscaler')['spec']['minReplicas'] == 2
-            assert live('HorizontalPodAutoscaler')['spec']['maxReplicas'] == 2
-            assert not any(k.startswith(prefix) for k in live('Secret')['data'])
-            # Reproduce the incident: pinning was added out of band, not by kubectl apply.
-            legacy_pinning = {'requiredDuringSchedulingIgnoredDuringExecution': {
-                'nodeSelectorTerms': [{'matchExpressions': [
-                    {'key': 'kubernetes.io/hostname', 'operator': 'In', 'values': ['ft84', 'server-2']},
-                ]}],
-            }}
-            live_deployment = live('Deployment')
-            live_deployment['spec']['template']['spec']['affinity']['nodeAffinity'] = legacy_pinning
-            last_applied = json.loads(live_deployment['metadata']['annotations']['kubectl.kubernetes.io/last-applied-configuration'])
-            last_applied['spec']['template']['spec']['affinity'].pop('nodeAffinity', None)
-            live_deployment['metadata']['annotations']['kubectl.kubernetes.io/last-applied-configuration'] = json.dumps(last_applied)
-            (root / 'api/Deployment.json').write_text(json.dumps(live_deployment))
-            result = run({'ENABLED': 'false'})
-            assert result.returncode == 0, result.stdout + result.stderr
-            assert live('Deployment')['spec']['template']['spec']['affinity'] == spec['affinity'], 'Booking HA must clear live-only nodeAffinity'
-            writer = (state / 'current').read_text().strip()
-            old_config, old_secret = live('ConfigMap'), live('Secret')
-            assert base64.b64decode(old_secret['data'][prefix + 'ENABLED']) == b'false'
-            snapshot = state / writer
-            canonical = json.loads((snapshot / 'deployment.json').read_text())
-            assert canonical['spec']['template']['spec']['affinity'] == spec['affinity']
-
-            # Simulate pinning that survives apply; fail before rollout wait and restore the writer.
-            live_deployment = live('Deployment')
-            live_deployment['spec']['template']['spec']['affinity']['nodeAffinity'] = legacy_pinning
-            (root / 'api/Deployment.json').write_text(json.dumps(live_deployment))
-            (root / 'keep-booking-pinning-once').touch()
-            result = run(pilot)
-            assert result.returncode and 'BOOKING_HA_NODE_PINNING_PRESENT' in result.stderr, result.stdout + result.stderr
-            assert 'RESTORED_PREVIOUS' in result.stderr
-            assert not (root / 'rollout-waited-with-pinning').exists(), 'Must reject pinning before waiting for rollout'
-            assert (state / 'current').read_text().strip() == writer
-            assert live('Deployment')['spec']['template']['spec']['affinity'] == spec['affinity']
-            assert live('Secret') == old_secret
+            # Recreate giữ SHA build từ contract, không đổi sang SHA source render hiện tại.
+            contract_path = snapshot / 'booking-database-contract.json'
+            saved = json.loads(contract_path.read_text())
+            saved['sourceSha'] = 'd' * 40
+            contract_path.write_text(json.dumps(saved))
+            assert run({}, 'recreate').returncode == 0
+            latest = state / (state / 'current').read_text().strip()
+            assert json.loads((latest / 'booking-database-contract.json').read_text())['sourceSha'] == 'd' * 40
+            command[3] = old_image
+            reject({}, 'BOOKING_DATABASE_REBUILD_REQUIRED', 'recreate')
+            command[3] = new_image
             check_source = SCRIPT.read_text(encoding='utf-8').split(
                 '    if python3 - "$revision" "$service" 2>"$revision/rollout-check.error" <<\'PY\'\n', 1)[1].split('\nPY\n', 1)[0]
-            # Chạy chính validator của script, không dựng lại logic scheduler trong test.
-            pod_snapshot = snapshot / 'live-pods.json'
-            original_pods = pod_snapshot.read_bytes()
-            for missing_node in (False, True):
-                wrong = json.loads(original_pods)
-                for pod in wrong['items']:
-                    if missing_node:
-                        pod['spec'].pop('nodeName', None)
-                    else:
-                        pod['spec']['nodeName'] = 'same-fixture-node'
-                pod_snapshot.write_text(json.dumps(wrong))
-                try:
-                    checked = subprocess.run([sys.executable, '-I', '-c', check_source, str(snapshot), 'booking-service'],
-                                             capture_output=True, text=True, timeout=15)
-                    assert checked.returncode and 'BOOKING_HA_NODE_PLACEMENT_MISMATCH' in checked.stderr
-                finally:
-                    pod_snapshot.write_bytes(original_pods)
-            service_snapshot = snapshot / 'service.json'
-            original_service = service_snapshot.read_bytes()
-            service_snapshot.unlink()
-            try:
-                reject(pilot, 'BOOKING_WRITER_REVISION_REQUIRED')
-            finally:
-                service_snapshot.write_bytes(original_service)
-            for file, change in (
-                ('secret-env.json', lambda d: d['data'].update({prefix + 'ENABLED': 'dHJ1ZQ=='})),
-                ('deployment.json', lambda d: d['spec']['template']['spec'].pop('affinity')),
+            for name, change, marker in (
+                ('hpa-live.json', lambda d: d['spec'].update(minReplicas=2, maxReplicas=2), 'BOOKING_HA_REPLICA_COUNT_MISMATCH'),
+                ('pdb-live.json', lambda d: d['spec'].update(minAvailable=0), 'BOOKING_HA_PDB_MISMATCH'),
+                ('live-pods.json', lambda d: d['items'][0]['spec'].pop('nodeName', None), 'BOOKING_HA_NODE_PLACEMENT_MISMATCH'),
+                ('live-deployment.json', lambda d: d['spec'].update(replicas=0), 'REPLICA_COUNT_MISMATCH'),
             ):
-                path = snapshot / file
+                path = latest / name
                 original = path.read_bytes()
-                modified = json.loads(original)
-                change(modified)
-                path.write_text(json.dumps(modified))
+                doc = json.loads(original)
+                change(doc)
+                path.write_text(json.dumps(doc))
                 try:
-                    reject(pilot, 'BOOKING_WRITER_REVISION_REQUIRED')
+                    checked = subprocess.run([sys.executable, '-I', '-c', check_source, str(latest), 'booking-service'], capture_output=True, text=True, timeout=15)
+                    assert checked.returncode and marker in checked.stderr, checked.stdout + checked.stderr
                 finally:
                     path.write_bytes(original)
-            digest = snapshot / 'image'
-            original_digest = digest.read_bytes()
-            deploy_snapshot = snapshot / 'deployment.json'
-            original_deploy = deploy_snapshot.read_bytes()
-            wrong_image = command[3].rsplit(':', 1)[0] + ':' + 'c' * 64
-            wrong_deploy = json.loads(original_deploy)
-            wrong_deploy['spec']['template']['spec']['containers'][0]['image'] = wrong_image
-            digest.write_text(wrong_image + '\n')
-            deploy_snapshot.write_text(json.dumps(wrong_deploy))
-            try:
-                reject(pilot, 'BOOKING_WRITER_REVISION_REQUIRED')
-            finally:
-                digest.write_bytes(original_digest)
-                deploy_snapshot.write_bytes(original_deploy)
-            pdb_snapshot = snapshot / 'pdb.json'
-            original_pdb = pdb_snapshot.read_bytes()
-            pdb_snapshot.unlink()
-            try:
-                reject(pilot, 'BOOKING_WRITER_REVISION_REQUIRED')
-            finally:
-                pdb_snapshot.write_bytes(original_pdb)
-            for group in ('BOOKING_SALES_ORGANIZER_REPORT_REPLICA_ENABLED', 'BOOKING_SALES_EVENT_REPORT_REPLICA_ENABLED'):
-                reject({group: 'true'}, 'BOOKING_READER_BASE_REQUIRED')
-                reject(dict(pilot, **{group: 'yes'}), 'INVALID_BOOKING_READER_FLAG')
-            for file, change in (
-                ('hpa.json', lambda d: d['spec'].update(minReplicas=1)),
-                ('pdb.json', lambda d: d['spec'].update(selector={'matchLabels': {'app.kubernetes.io/name': 'other'}})),
-            ):
-                path = snapshot / file
-                original = path.read_bytes()
-                modified = json.loads(original)
-                change(modified)
-                path.write_text(json.dumps(modified))
-                try:
-                    reject(pilot, 'BOOKING_WRITER_REVISION_REQUIRED')
-                finally:
-                    path.write_bytes(original)
-            reject(dict(pilot, ENABLED='yes'), 'INVALID_BOOKING_READER_FLAG')
-            reject(dict(pilot, PASSWORD=''), 'MISSING_BOOKING_READER_KEYS')
-            for value in (jdbc.replace('sslmode=require', 'sslmode=verify-full'), jdbc + '&sslmode=disable',
-                          jdbc.replace('reader.fixture:5432', 'reader.fixture:5432,writer.fixture:5432'),
-                          jdbc + '&user=fixture-embedded', jdbc + '&sslrootcert=/fixture-ca.crt'):
-                reject(dict(pilot, JDBC_URL=value), 'INVALID_BOOKING_READER_URL')
+            # Live-only node pinning must be cleared, or reject before waiting and restore.
+            doc = live('Deployment')
+            pin = {'requiredDuringSchedulingIgnoredDuringExecution': {'nodeSelectorTerms': []}}
+            doc['spec']['template']['spec']['affinity']['nodeAffinity'] = pin
+            (root / 'api/Deployment.json').write_text(json.dumps(doc))
+            assert run({}).returncode == 0
+            assert live('Deployment')['spec']['template']['spec']['affinity'] == spec['affinity']
+            stable = (state / 'current').read_text().strip()
+            old = live('Secret')
+            doc = live('Deployment')
+            doc['spec']['template']['spec']['affinity']['nodeAffinity'] = pin
+            (root / 'api/Deployment.json').write_text(json.dumps(doc))
+            (root / 'keep-booking-pinning-once').touch()
+            result = run({})
+            assert result.returncode and 'BOOKING_HA_NODE_PINNING_PRESENT' in result.stderr
+            assert 'RESTORED_PREVIOUS' in result.stderr and not (root / 'rollout-waited-with-pinning').exists()
+            assert (state / 'current').read_text().strip() == stable and live('Secret') == old
             (root / 'fail-once').touch()
-            result = run(pilot)
+            result = run({})
             assert result.returncode and 'RESTORED_PREVIOUS' in result.stderr
-            assert (state / 'current').read_text().strip() == writer
-            assert live('ConfigMap') == old_config and live('Secret') == old_secret
-            result = run(pilot)
-            assert result.returncode == 0, result.stdout + result.stderr
-            deployed = live('Secret')['data']
-            assert {k: base64.b64decode(deployed[prefix + k]).decode() for k in pilot} == pilot
-            assert live('ConfigMap') == old_config
-            assert (state / 'previous').read_text().strip() == writer
-            active = state / (state / 'current').read_text().strip()
-            assert (active / 'writer-baseline').is_file(), 'Active revision must retain a writer baseline'
-            assert (active / 'writer-baseline').read_text().strip() == writer
-            organizer = dict(pilot, BOOKING_SALES_ORGANIZER_REPORT_REPLICA_ENABLED='true')
-            baseline_file = active / 'writer-baseline'
-            original_baseline = baseline_file.read_bytes()
-            for broken in (None, '../not-a-revision'):
-                if broken is None:
-                    baseline_file.unlink()
-                else:
-                    baseline_file.write_text(broken)
-                try:
-                    reject(organizer, 'BOOKING_WRITER_REVISION_REQUIRED')
-                finally:
-                    baseline_file.write_bytes(original_baseline)
-            config_source = app / 'configmap.yaml'
-            original_config = config_source.read_bytes()
-            overridden = json.loads(original_config)
-            overridden['data']['BOOKING_SALES_EVENT_REPORT_REPLICA_ENABLED'] = 'false'
-            config_source.write_text(json.dumps(overridden))
-            try:
-                reject(organizer, 'INVALID_BOOKING_READER_FLAG_SOURCE')
-            finally:
-                config_source.write_bytes(original_config)
-            assert run(organizer).returncode == 0
-            assert (state / 'previous').read_text().strip() == writer
-            both = dict(organizer, BOOKING_SALES_EVENT_REPORT_REPLICA_ENABLED='true')
-            (root / 'fail-once').touch()
-            result = run(both)
-            assert result.returncode and 'RESTORED_PREVIOUS' in result.stderr
-            assert (state / 'current').read_text().strip() == writer
-            assert live('Secret') == old_secret
-            assert live('PodDisruptionBudget')['spec'] == pdb['spec']
-            assert run(pilot).returncode == 0
-            assert run(organizer).returncode == 0
-            assert run(both).returncode == 0
-            assert (state / 'previous').read_text().strip() == writer
-            env_file.unlink()  # Rollback chỉ dùng snapshot, không đọc env của operator.
-            result = subprocess.run([*command, 'rollback'], env=env, capture_output=True, text=True, timeout=90)
-            assert result.returncode == 0, result.stdout + result.stderr
-            assert (state / 'current').read_text().strip() == writer
-            assert live('ConfigMap') == old_config and live('Secret') == old_secret
-            pod = live('Deployment')['spec']['template']
-            assert pod['metadata']['annotations']['flash-ticket/release'] == writer
-            assert pod['spec']['affinity'] == spec['affinity']
-            assert live('Deployment')['spec']['replicas'] == 2
-            assert (state / 'previous').read_text().strip() == writer
-            # Infra rollback cũ không có PDB: khôi phục đúng absence, không coi là reader baseline.
-            legacy = state / ('1700000000-' + SHA[:12] + '-777')
-            shutil.copytree(snapshot, legacy)
-            (legacy / 'pdb.json').unlink()
-            (legacy / 'writer-baseline').unlink(missing_ok=True)
-            old_deployment = json.loads((legacy / 'deployment.json').read_text())
-            old_deployment['spec']['template']['metadata']['annotations']['flash-ticket/release'] = legacy.name
-            old_deployment['spec']['template']['spec']['affinity'] = {'nodeAffinity': legacy_pinning}
-            (legacy / 'deployment.json').write_text(json.dumps(old_deployment))
-            old_hpa = json.loads((legacy / 'hpa.json').read_text())
-            old_hpa['spec'].update(minReplicas=1, maxReplicas=2)
-            (legacy / 'hpa.json').write_text(json.dumps(old_hpa))
+            assert (state / 'current').read_text().strip() == stable and live('Secret') == old
+            # Two distinct image/config formats; rollback never reads current env-file.
             (state / 'previous').write_text(legacy.name + '\n')
+            command[3] = old_image
+            assert run({}, 'rollback').returncode == 0
+            assert live('Secret') == old_secret
+            assert live('Deployment')['spec']['template']['spec']['containers'][0]['image'] == old_image
+            assert live('HorizontalPodAutoscaler')['spec']['minReplicas'] == 2
+            guard_env['image'] = old_image
+            pre_env(False)
+            reject({}, 'BOOKING_DATABASE_REBUILD_REQUIRED', 'recreate')
+            command[3] = new_image
+            (root / 'fail-once').touch()
+            result = run({})
+            assert result.returncode and 'RESTORED_PREVIOUS' in result.stderr
+            assert live('Secret') == old_secret and (state / 'current').read_text().strip() == legacy.name
+            assert run({}).returncode == 0
+            new_revision = (state / 'current').read_text().strip()
+            command[3] = old_image
+            assert run({}, 'rollback').returncode == 0
+            command[3] = new_image
+            env_file.unlink()
             result = subprocess.run([*command, 'rollback'], env=env, capture_output=True, text=True, timeout=90)
+            assert result.returncode == 0, result.stdout + result.stderr
+            assert (state / 'current').read_text().strip() == new_revision
+            assert preserved == {name: (legacy / name).read_bytes() for name in preserved}, 'LEGACY_BOOKING_SNAPSHOT_MUTATED'
+            # Legacy absence of PDB and historical placement remain rollback-only.
+            no_pdb = state / ('1700000001-' + SHA[:12] + '-778')
+            shutil.copytree(legacy, no_pdb)
+            (no_pdb / 'pdb.json').unlink()
+            doc = json.loads((no_pdb / 'deployment.json').read_text())
+            doc['spec']['template']['metadata']['annotations']['flash-ticket/release'] = no_pdb.name
+            doc['spec']['template']['spec']['affinity'] = {'nodeAffinity': pin}
+            (no_pdb / 'deployment.json').write_text(json.dumps(doc))
+            old_hpa = json.loads((no_pdb / 'hpa.json').read_text())
+            old_hpa['spec'].update(minReplicas=1, maxReplicas=2)
+            (no_pdb / 'hpa.json').write_text(json.dumps(old_hpa))
+            (state / 'previous').write_text(no_pdb.name + '\n')
+            command[3] = old_image
+            result = run({}, 'rollback')
             assert result.returncode == 0, result.stdout + result.stderr
             assert not (root / 'api/PodDisruptionBudget.json').exists()
-            assert (state / 'current').read_text().strip() == legacy.name
-            assert live('Deployment')['spec']['replicas'] == 1
-            assert live('Deployment')['spec']['template']['spec']['affinity'] == {'nodeAffinity': legacy_pinning}
+            assert live('Deployment')['spec']['template']['spec']['affinity'] == {'nodeAffinity': pin}
         finally:
             server.shutdown()
-    print('Booking fixtures passed: 3 reader flags, dynamic 2-Pod placement, PDB presence/absence and writer-baseline rollback.')
+    print('Booking fixtures passed: PG contract, pre-env recreate guard, one-Pod policy, source overrides and exact old/new rollback.')
 
 
 def event_fixture(root, bash, env, scripts, deployment, config):

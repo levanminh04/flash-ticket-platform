@@ -30,22 +30,18 @@ public class BookingOutboxWorker {
   @Scheduled(fixedDelayString = "${booking.outbox.poll-interval:PT2S}")
   public void publishDueBookingMessages() {
     // Chỉ truyền ID; service đọc lại row có khóa trong transaction riêng.
-    var dueMessages =
-        outboxMessageRepository
-            .findByMessageTypeInAndPublishedAtIsNullAndNextAttemptAtLessThanEqualOrderByOccurredAtAscMessageIdAsc(
-                List.of("booking.payment-decision.v1", "booking.order-completed.v1"),
-                Instant.now(),
-                PageRequest.of(0, batchSize));
-    for (var candidate : dueMessages) {
+    var dueMessageIds =
+        outboxMessageRepository.findDueBookingMessageIds(
+            List.of("booking.payment-decision.v1", "booking.order-completed.v1"),
+            Instant.now(),
+            PageRequest.of(0, batchSize));
+    for (var messageId : dueMessageIds) {
       if (Thread.currentThread().isInterrupted()) break;
       try {
-        messagingService.publishBookingMessage(candidate.getMessageId());
+        messagingService.publishBookingMessage(messageId);
       } catch (RuntimeException exception) {
         LoggerFactory.getLogger(BookingOutboxWorker.class)
-            .warn(
-                "Outbox messageId={} errorCode={}",
-                candidate.getMessageId(),
-                ErrorCode.from(exception));
+            .warn("Outbox messageId={} errorCode={}", messageId, ErrorCode.from(exception));
       }
     }
   }

@@ -2,12 +2,16 @@ package com.flashticket.booking_service.persistence;
 
 import static com.flashticket.booking_service.support.BookingFixtures.*;
 import static org.assertj.core.api.Assertions.*;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 
 import com.flashticket.booking_service.availability.event.AvailabilityChangedEvent;
 import com.flashticket.booking_service.availability.repository.EventSalesSnapshotRepository;
 import com.flashticket.booking_service.availability.service.AvailabilityCacheService;
 import com.flashticket.booking_service.availability.service.AvailabilityService;
 import com.flashticket.booking_service.availability.service.impl.AvailabilityServiceImpl;
+import com.flashticket.booking_service.config.BookingDataSourceConfig;
 import com.flashticket.booking_service.config.BookingJsonConfig;
 import com.flashticket.booking_service.dto.message.AcceptPayment;
 import com.flashticket.booking_service.dto.message.BookingIssuanceResult;
@@ -35,12 +39,15 @@ import com.flashticket.booking_service.order.event.BuyerOrdersChangedEvent;
 import com.flashticket.booking_service.order.repository.OrderRepository;
 import com.flashticket.booking_service.order.service.BuyerOrdersCacheService;
 import com.flashticket.booking_service.order.service.OrderService;
+import com.flashticket.booking_service.order.service.SalesStatisticsCacheService;
 import com.flashticket.booking_service.order.service.impl.OrderServiceImpl;
 import com.flashticket.booking_service.redis.service.RedisService;
+import com.zaxxer.hikari.HikariDataSource;
 import jakarta.persistence.*;
 import java.math.BigDecimal;
 import java.nio.file.*;
 import java.sql.DriverManager;
+import java.sql.SQLException;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
@@ -61,9 +68,13 @@ import org.springframework.amqp.rabbit.core.RabbitTemplate;
 import org.springframework.amqp.rabbit.listener.MethodRabbitListenerEndpoint;
 import org.springframework.amqp.support.converter.JacksonJsonMessageConverter;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.autoconfigure.ImportAutoConfiguration;
 import org.springframework.boot.data.jpa.test.autoconfigure.DataJpaTest;
 import org.springframework.boot.env.YamlPropertySourceLoader;
+import org.springframework.boot.health.contributor.Status;
 import org.springframework.boot.jackson.autoconfigure.JacksonAutoConfiguration;
+import org.springframework.boot.jdbc.autoconfigure.health.DataSourceHealthContributorAutoConfiguration;
+import org.springframework.boot.jdbc.health.DataSourceHealthIndicator;
 import org.springframework.boot.jdbc.test.autoconfigure.AutoConfigureTestDatabase;
 import org.springframework.boot.validation.autoconfigure.ValidationAutoConfiguration;
 import org.springframework.context.ApplicationContext;
@@ -83,7 +94,9 @@ import org.springframework.test.context.ContextConfiguration;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -103,7 +116,11 @@ import tools.jackson.databind.json.JsonMapper;
     })
 @AutoConfigureTestDatabase(replace = AutoConfigureTestDatabase.Replace.NONE)
 @ContextConfiguration(initializers = BookingPersistenceIT.BookingConfigInitializer.class)
+@ImportAutoConfiguration(DataSourceHealthContributorAutoConfiguration.class)
 @Import({
+  BookingDataSourceConfig.class,
+  io.micrometer.core.instrument.simple.SimpleMeterRegistry.class,
+  SalesStatisticsCacheService.class,
   BuyerOrdersCacheService.class,
   AvailabilityCacheService.class,
   RedisService.class,
@@ -208,9 +225,11 @@ class BookingPersistenceIT {
 
   @DynamicPropertySource
   static void database(DynamicPropertyRegistry registry) {
-    registry.add("spring.datasource.url", POSTGRES::getJdbcUrl);
-    registry.add("spring.datasource.username", POSTGRES::getUsername);
-    registry.add("spring.datasource.password", POSTGRES::getPassword);
+    for (String pool : List.of("write", "read")) {
+      registry.add("app.db." + pool + ".jdbc-url", POSTGRES::getJdbcUrl);
+      registry.add("app.db." + pool + ".username", POSTGRES::getUsername);
+      registry.add("app.db." + pool + ".password", POSTGRES::getPassword);
+    }
   }
 
   @BeforeAll
@@ -220,17 +239,15 @@ class BookingPersistenceIT {
                 POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
         var statement = connection.createStatement()) {
       statement.execute("CREATE ROLE booking_owner NOLOGIN");
-      statement.execute("CREATE SCHEMA booking_schema AUTHORIZATION booking_owner");
     }
     Path repository = Path.of(System.getProperty("basedir", ".")).resolve("../..").normalize();
+    Path schema = repository.resolve("docs/architecture/data/postgres/20-booking.sql");
+    Path prefix = repository.resolve("services/99-table-prefix.sql");
     POSTGRES.copyFileToContainer(
-        MountableFile.forHostPath(
-            repository.resolve("docs/architecture/data/postgres/20-booking.sql").toString()),
-        "/tmp/20-booking.sql");
+        MountableFile.forHostPath(schema.toString()), "/tmp/20-booking.sql");
     POSTGRES.copyFileToContainer(
-        MountableFile.forHostPath(repository.resolve("services/99-table-prefix.sql").toString()),
-        "/tmp/99-table-prefix.sql");
-    // Use the same script order and psql interpreter as the deployment initializer.
+        MountableFile.forHostPath(prefix.toString()), "/tmp/99-table-prefix.sql");
+
     var result =
         POSTGRES.execInContainer(
             "psql",
@@ -241,6 +258,8 @@ class BookingPersistenceIT {
             POSTGRES.getUsername(),
             "-d",
             POSTGRES.getDatabaseName(),
+            "-c",
+            "CREATE SCHEMA booking_schema AUTHORIZATION booking_owner",
             "-f",
             "/tmp/20-booking.sql",
             "-f",
@@ -256,6 +275,11 @@ class BookingPersistenceIT {
   @Autowired RabbitTemplate relayRabbitTemplate;
   @Autowired com.flashticket.booking_service.promotion.service.PromotionService promotionService;
   @Autowired OrderService orderService;
+  @Autowired SalesStatisticsCacheService salesStatisticsCacheService;
+
+  @MockitoSpyBean(name = "readDs")
+  HikariDataSource chartReader;
+
   @Autowired AvailabilityService salesService;
   @Autowired EventSalesSnapshotRepository snapshots;
   @Autowired PlatformTransactionManager transactionManager;
@@ -1574,6 +1598,13 @@ class BookingPersistenceIT {
       } finally {
         updater.destroy();
       }
+      // DROP/ADD cột làm prepared plan cũ mất hiệu lực ở cả pool đọc và ghi.
+      for (String pool : List.of("writeDs", "readDs")) {
+        var poolManagement = context.getBean(pool, HikariDataSource.class).getHikariPoolMXBean();
+        if (poolManagement != null) {
+          poolManagement.softEvictConnections();
+        }
+      }
       jdbc.execute(
           "truncate booking_schema.tbl_event_sales_snapshots, booking_schema.tbl_inbox_messages cascade");
       var message =
@@ -1604,11 +1635,13 @@ class BookingPersistenceIT {
     } finally {
       jdbc.execute(
           "truncate booking_schema.tbl_event_sales_snapshots, booking_schema.tbl_inbox_messages cascade");
-      // Test này DROP/ADD cột thật: bỏ connection cache plan cũ trước test tiếp theo.
-      context
-          .getBean(com.zaxxer.hikari.HikariDataSource.class)
-          .getHikariPoolMXBean()
-          .softEvictConnections();
+      // Không để connection giữ schema plan của test này ảnh hưởng test tiếp theo.
+      for (String pool : List.of("writeDs", "readDs")) {
+        var poolManagement = context.getBean(pool, HikariDataSource.class).getHikariPoolMXBean();
+        if (poolManagement != null) {
+          poolManagement.softEvictConnections();
+        }
+      }
     }
   }
 
@@ -6834,12 +6867,50 @@ class BookingPersistenceIT {
               result);
 
       orderService.processBookingIssuanceResult(message);
+      var outboxRepository =
+          context.getBean(
+              com.flashticket.booking_service.messaging.repository.OutboxMessageRepository.class);
+      // Ghim cùng mốc và rollback fixture để không ảnh hưởng phần relay thật bên dưới.
+      new TransactionTemplate(transactionManager)
+          .executeWithoutResult(
+              status -> {
+                var types = List.of("booking.payment-decision.v1", "booking.order-completed.v1");
+                var due = Instant.parse("2024-01-01T00:00:00Z");
+                jdbc.update(
+                    "update booking_schema.tbl_outbox_messages set occurred_at=?, next_attempt_at=?",
+                    java.sql.Timestamp.from(due),
+                    java.sql.Timestamp.from(due));
+                var expectedIds =
+                    jdbc.queryForList(
+                        "select message_id from booking_schema.tbl_outbox_messages order by message_id",
+                        UUID.class);
+                assertThat(expectedIds).hasSize(2);
+                jdbc.update(
+                    """
+                    insert into booking_schema.tbl_outbox_messages
+                      (message_id, aggregate_id, aggregate_version, message_type, payload,
+                       occurred_at, correlation_id, next_attempt_at)
+                    select gen_random_uuid(), aggregate_id, aggregate_version, 'test.other.v1',
+                           payload, occurred_at - interval '1 second', correlation_id, next_attempt_at
+                    from booking_schema.tbl_outbox_messages where message_id = ?
+                    """,
+                    expectedIds.getFirst());
+                var firstPage = org.springframework.data.domain.PageRequest.of(0, 20);
+                assertThat(
+                        outboxRepository.findDueBookingMessageIds(
+                            types, due.minusSeconds(1), firstPage))
+                    .isEmpty();
+                assertThat(outboxRepository.findDueBookingMessageIds(types, due, firstPage))
+                    .containsExactlyElementsOf(expectedIds);
+                assertThat(
+                        outboxRepository.findDueBookingMessageIds(
+                            types, due, org.springframework.data.domain.PageRequest.of(0, 1)))
+                    .containsExactly(expectedIds.getFirst());
+                status.setRollbackOnly();
+              });
       var worker =
           new com.flashticket.booking_service.messaging.BookingOutboxWorker(
-              context.getBean(
-                  com.flashticket.booking_service.messaging.repository.OutboxMessageRepository
-                      .class),
-              messagingService);
+              outboxRepository, messagingService);
       org.springframework.test.util.ReflectionTestUtils.setField(worker, "batchSize", 20);
       worker.publishDueBookingMessages();
       var types = new HashSet<String>();
@@ -10993,7 +11064,7 @@ class BookingPersistenceIT {
     var values = availabilityRedisTemplate.opsForValue();
     UUID committedEvent = UUID.randomUUID();
     UUID rolledBackEvent = UUID.randomUUID();
-    String prefix = "flash-ticket:dev:booking:availability:v2:";
+    String prefix = "flash-ticket:dev:booking:availability:v3:";
     org.mockito.Mockito.clearInvocations(values);
 
     new TransactionTemplate(transactionManager)
@@ -11030,7 +11101,7 @@ class BookingPersistenceIT {
     Object previousDuration =
         org.springframework.test.util.ReflectionTestUtils.getField(
             target, "reservationHoldDuration");
-    String prefix = "flash-ticket:dev:booking:availability:v2:";
+    String prefix = "flash-ticket:dev:booking:availability:v3:";
     try {
       for (int mode = 0; mode < 3; mode++) {
         for (String outcome :
@@ -11220,7 +11291,7 @@ class BookingPersistenceIT {
   @Transactional(propagation = Propagation.NOT_SUPPORTED)
   void salesConfigurationAndCancellationInvalidateAvailabilityCache() {
     var values = availabilityRedisTemplate.opsForValue();
-    String prefix = "flash-ticket:dev:booking:availability:v2:";
+    String prefix = "flash-ticket:dev:booking:availability:v3:";
     try {
       var config = seedOrderCreationConfiguration(SalesMode.QUANTITY, null, 20, 5);
       String generationKey = prefix + config.eventId() + ":generation";
@@ -11985,7 +12056,9 @@ class BookingPersistenceIT {
       }
       var from = LocalDate.parse("2019-12-31");
       var to = LocalDate.parse("2020-01-03");
-      var daily = orderService.getSalesStatisticsChart("chart-owner", from, to, SalesGrouping.DAY);
+      var daily =
+          salesStatisticsCacheService.getSalesStatisticsChart(
+              "chart-owner", from, to, SalesGrouping.DAY);
       assertThat(daily.getItems())
           .extracting(item -> item.getSoldOrderCount())
           .containsExactly(1L, 1L, 1L, 0L);
@@ -12008,6 +12081,30 @@ class BookingPersistenceIT {
       assertThat(month.getItems())
           .extracting(item -> item.getSoldOrderCount())
           .containsExactly(1L, 2L);
+      // Fixture regression này bind cả hai pool vào primary; physical standby được kiểm ở routing
+      // IT.
+      var system =
+          salesStatisticsCacheService.getSalesStatisticsChart(null, from, to, SalesGrouping.MONTH);
+      assertThat(system.getItems()).usingRecursiveComparison().isEqualTo(month.getItems());
+
+      assertThat(context.getBeansOfType(EntityManagerFactory.class)).hasSize(1);
+      assertThat(context.getBeansOfType(PlatformTransactionManager.class)).hasSize(1);
+
+      var ambient = new TransactionTemplate(transactionManager);
+      ambient.setName("existingBookingRead");
+      ambient.setReadOnly(true);
+      ambient.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
+      ambient.executeWithoutResult(
+          status -> {
+            var joined =
+                salesStatisticsCacheService.getSalesStatisticsChart(
+                    null, from, to, SalesGrouping.MONTH);
+            assertThat(joined.getItems())
+                .extracting(item -> item.getSoldOrderCount())
+                .containsExactly(1L, 2L);
+            assertThat(em.createNativeQuery("select current_database()").getSingleResult())
+                .isEqualTo("booking_db");
+          });
       assertThat(
               orderService.getSalesStatisticsChart("empty", from, to, SalesGrouping.DAY).getItems())
           .allSatisfy(item -> assertThat(item.getSoldOrderCount()).isZero());
@@ -12022,6 +12119,18 @@ class BookingPersistenceIT {
       jdbc.execute(
           "truncate booking_schema.tbl_event_sales_snapshots, booking_schema.tbl_inbox_messages, booking_schema.tbl_outbox_messages cascade");
     }
+  }
+
+  @Test
+  void keepsDatabaseHealthOnWriterWhenChartReaderFails() throws SQLException {
+    doThrow(new SQLException("test-only reader failure")).when(chartReader).getConnection();
+
+    var contributor = context.getBean("dbHealthContributor");
+    assertThat(contributor)
+        .isInstanceOfSatisfying(
+            DataSourceHealthIndicator.class,
+            indicator -> assertThat(indicator.health().getStatus()).isEqualTo(Status.UP));
+    verify(chartReader, never()).getConnection();
   }
 
   @Test

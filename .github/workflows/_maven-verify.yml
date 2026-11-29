@@ -111,7 +111,13 @@ jobs:
         env:
           MVN: ${{ inputs.mvn }}
           JAVA_TOOL_OPTIONS: -Duser.timezone=UTC
-        run: $MVN -B -ntp verify
+          SERVICE_NAME: ${{ inputs.name }}
+        run: |
+          if [[ $SERVICE_NAME == booking-service ]]; then
+            $MVN -B -ntp -P integration verify
+          else
+            $MVN -B -ntp verify
+          fi
         working-directory: ${{ inputs.path }}
 
       - name: Upload Maven reports

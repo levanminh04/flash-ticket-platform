@@ -34,7 +34,7 @@ import tools.jackson.databind.json.JsonMapper;
 class BuyerOrdersCacheServiceTests {
   private static final String PREFIX = "test:buyer-orders:";
   private static final String BUYER_KEY = PREFIX + "YnV5ZXI";
-  private static final Duration TTL = Duration.ofHours(24);
+  private static final Duration TTL = Duration.ofSeconds(10);
   @Mock OrderService orderService;
   @Mock StringRedisTemplate stringRedisTemplate;
   @Mock ValueOperations<String, String> values;
@@ -72,6 +72,23 @@ class BuyerOrdersCacheServiceTests {
             orderService, new RedisService(stringRedisTemplate), jsonMapper);
     ReflectionTestUtils.setField(cacheService, "cacheTtl", TTL);
     ReflectionTestUtils.setField(cacheService, "keyPrefix", PREFIX);
+  }
+
+  @Test
+  void doesNotRefreshBuyerOrdersTtlOnCacheHit() {
+    when(stringRedisTemplate.opsForValue()).thenReturn(values);
+    String key = BUYER_KEY + ":data:g1:state:ALL:page:0:size:10";
+    String json = jsonMapper.writeValueAsString(orderPage);
+    when(values.get(BUYER_KEY + ":generation")).thenReturn("g1");
+    when(values.get(key)).thenReturn(null, json, json);
+    when(orderService.getOrders("buyer", null, 0, 10)).thenReturn(orderPage);
+    assertThat(cacheService.getOrders("buyer", null, 0, 10)).isSameAs(orderPage);
+    cacheService.getOrders("buyer", null, 0, 10);
+    cacheService.getOrders("buyer", null, 0, 10);
+    verify(values).set(key, json, Duration.ofSeconds(10));
+    verify(orderService).getOrders("buyer", null, 0, 10);
+    verify(stringRedisTemplate, never()).expire(anyString(), any(Duration.class));
+    verify(values, never()).getAndExpire(anyString(), any(Duration.class));
   }
 
   @Test
@@ -257,7 +274,7 @@ class BuyerOrdersCacheServiceTests {
         .usingRecursiveComparison()
         .isEqualTo(empty);
     verify(orderService).getOrders("buyer", null, 0, 10);
-    verify(values).set(anyString(), anyString(), eq(Duration.ofHours(24)));
+    verify(values).set(anyString(), anyString(), eq(Duration.ofSeconds(10)));
     when(orderService.getOrders("buyer", null, 0, 500))
         .thenThrow(new BusinessException(ErrorCode.INVALID_REQUEST));
     assertThatThrownBy(() -> cacheService.getOrders("buyer", null, 0, 500))
