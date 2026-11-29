@@ -12133,6 +12133,39 @@ class BookingPersistenceIT {
     verify(chartReader, never()).getConnection();
   }
 
+  @ParameterizedTest
+  @CsvSource({
+    "DAY,2024-01-01,2024-12-31,2025-01-01",
+    "WEEK,2024-01-03,2025-12-28,2025-12-29",
+    "MONTH,2020-02-13,2025-01-31,2025-02-01"
+  })
+  void limitsSalesChartPeriods(
+      SalesGrouping grouping, LocalDate from, LocalDate lastAcceptedTo, LocalDate firstRejectedTo) {
+    int maxPeriods =
+        switch (grouping) {
+          case DAY -> 366;
+          case WEEK -> 104;
+          case MONTH -> 60;
+        };
+    var chart =
+        orderService.getSalesStatisticsChart("empty-chart-owner", from, lastAcceptedTo, grouping);
+    assertThat(chart.getItems())
+        .hasSize(maxPeriods)
+        .allSatisfy(period -> assertThat(period.getSoldOrderCount()).isZero());
+
+    org.mockito.Mockito.clearInvocations(orders);
+    assertThatThrownBy(
+            () ->
+                orderService.getSalesStatisticsChart(
+                    "empty-chart-owner", from, firstRejectedTo, grouping))
+        .isInstanceOfSatisfying(
+            BusinessException.class,
+            exception ->
+                assertThat(exception.getErrorCode()).isEqualTo(ErrorCode.INVALID_DATE_RANGE));
+    org.mockito.Mockito.verify(orders).currentDatabaseTime();
+    org.mockito.Mockito.verifyNoMoreInteractions(orders);
+  }
+
   @Test
   @Transactional(propagation = Propagation.NOT_SUPPORTED)
   void ranksEventSalesStatisticsWithZeroRows() {
@@ -12323,12 +12356,18 @@ class BookingPersistenceIT {
       assertThatThrownBy(
               () -> orderService.getSalesEventOrganizerSubject(UUID.randomUUID(), "admin", true))
           .isInstanceOf(BusinessException.class);
+      var zone = ZoneId.of("Asia/Ho_Chi_Minh");
+      org.mockito.Mockito.clearInvocations(orders);
       var detail =
           orderService.getEventSalesStatistics("detail-owner", config.eventId(), null, null);
+      org.mockito.Mockito.verify(orders).currentDatabaseTime();
+      assertThat(detail.getTo()).isEqualTo(LocalDate.ofInstant(detail.getAsOf(), zone));
       assertThat(detail.getFrom()).isEqualTo(detail.getTo().withDayOfMonth(1));
+      org.mockito.Mockito.clearInvocations(orders);
       var legacy = orderService.getSalesSummary("detail-owner", config.eventId(), null, null);
-      assertThat(legacy.getFrom())
-          .isEqualTo(LocalDate.ofInstant(config.saleStartsAt(), ZoneId.of("Asia/Ho_Chi_Minh")));
+      org.mockito.Mockito.verify(orders).currentDatabaseTime();
+      assertThat(legacy.getTo()).isEqualTo(LocalDate.ofInstant(legacy.getAsOf(), zone));
+      assertThat(legacy.getFrom()).isEqualTo(LocalDate.ofInstant(config.saleStartsAt(), zone));
       jdbc.update(
           "update booking_schema.tbl_event_sales_snapshots set event_status='CANCELLED' where event_id=?",
           config.eventId());

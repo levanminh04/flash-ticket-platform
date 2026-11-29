@@ -1,0 +1,94 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mxfile host="app.diagrams.net">
+  <diagram id="ha-02-api-nlb" name="API K3s qua NLB private">
+    <mxGraphModel dx="1320" dy="680" grid="0" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1320" pageHeight="680" background="#FFFFFF" math="0" shadow="0">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+        <mxCell id="title" value="Một địa chỉ private cho API K3s" style="text;html=0;align=left;verticalAlign=middle;fontSize=30;fontStyle=1;fontColor=#111827;spacing=0;" vertex="1" parent="1">
+          <mxGeometry x="40" y="22" width="1240" height="45" as="geometry" />
+        </mxCell>
+        <mxCell id="subtitle" value="Phương án đề xuất · AWS NLB chuyển tiếp TCP 6443 · Không đi qua Ingress hay Traefik" style="text;html=0;align=left;verticalAlign=middle;fontSize=17;fontColor=#374151;spacing=0;" vertex="1" parent="1">
+          <mxGeometry x="40" y="71" width="1240" height="26" as="geometry" />
+        </mxCell>
+
+        <mxCell id="normal-panel" value="" style="rounded=1;arcSize=3;fillColor=#F8FAFC;strokeColor=#CBD5E1;" vertex="1" parent="1">
+          <mxGeometry x="40" y="112" width="600" height="475" as="geometry" />
+        </mxCell>
+        <mxCell id="failure-panel" value="" style="rounded=1;arcSize=3;fillColor=#F8FAFC;strokeColor=#CBD5E1;" vertex="1" parent="1">
+          <mxGeometry x="680" y="112" width="600" height="475" as="geometry" />
+        </mxCell>
+        <mxCell id="normal-heading" value="01   Cả ba node hoạt động" style="text;html=0;align=left;verticalAlign=middle;fontSize=20;fontStyle=1;fontColor=#111827;spacing=0;" vertex="1" parent="1">
+          <mxGeometry x="64" y="127" width="552" height="32" as="geometry" />
+        </mxCell>
+        <mxCell id="failure-heading" value="02   Khi ft84 mất kết nối" style="text;html=0;align=left;verticalAlign=middle;fontSize=20;fontStyle=1;fontColor=#111827;spacing=0;" vertex="1" parent="1">
+          <mxGeometry x="704" y="127" width="552" height="32" as="geometry" />
+        </mxCell>
+
+        <mxCell id="normal-client" value="kubectl&#xa;Mạng private" style="rounded=1;arcSize=12;whiteSpace=wrap;html=0;fillColor=#FFFFFF;strokeColor=#64748B;fontColor=#111827;fontSize=16;" vertex="1" parent="1">
+          <mxGeometry x="215" y="172" width="250" height="60" as="geometry" />
+        </mxCell>
+        <mxCell id="failure-client" value="kubectl&#xa;Cùng kubeconfig, cùng địa chỉ" style="rounded=1;arcSize=12;whiteSpace=wrap;html=0;fillColor=#FFFFFF;strokeColor=#64748B;fontColor=#111827;fontSize=16;" vertex="1" parent="1">
+          <mxGeometry x="855" y="172" width="250" height="60" as="geometry" />
+        </mxCell>
+        <mxCell id="normal-lb" value="AWS NLB internal&#xa;DNS private cố định · TCP 6443" style="rounded=1;arcSize=12;whiteSpace=wrap;html=0;fillColor=#E2E8F0;strokeColor=#334155;strokeWidth=2;fontColor=#111827;fontSize=17;fontStyle=1;" vertex="1" parent="1">
+          <mxGeometry x="175" y="270" width="330" height="72" as="geometry" />
+        </mxCell>
+        <mxCell id="failure-lb" value="AWS NLB internal&#xa;DNS private cố định · TCP 6443" style="rounded=1;arcSize=12;whiteSpace=wrap;html=0;fillColor=#E2E8F0;strokeColor=#334155;strokeWidth=2;fontColor=#111827;fontSize=17;fontStyle=1;" vertex="1" parent="1">
+          <mxGeometry x="815" y="270" width="330" height="72" as="geometry" />
+        </mxCell>
+
+        <mxCell id="normal-ft84" value="ft84&#xa;API K3s + etcd" style="rounded=1;arcSize=10;whiteSpace=wrap;html=0;fillColor=#FFFFFF;strokeColor=#64748B;fontColor=#111827;fontSize=16;" vertex="1" parent="1">
+          <mxGeometry x="66" y="424" width="158" height="75" as="geometry" />
+        </mxCell>
+        <mxCell id="normal-ft70" value="ft70&#xa;API K3s + etcd" style="rounded=1;arcSize=10;whiteSpace=wrap;html=0;fillColor=#FFFFFF;strokeColor=#64748B;fontColor=#111827;fontSize=16;" vertex="1" parent="1">
+          <mxGeometry x="261" y="424" width="158" height="75" as="geometry" />
+        </mxCell>
+        <mxCell id="normal-ft26" value="ft26&#xa;API K3s + etcd" style="rounded=1;arcSize=10;whiteSpace=wrap;html=0;fillColor=#FFFFFF;strokeColor=#64748B;fontColor=#111827;fontSize=16;" vertex="1" parent="1">
+          <mxGeometry x="456" y="424" width="158" height="75" as="geometry" />
+        </mxCell>
+        <mxCell id="failure-ft84" value="ft84&#xa;× Không khả dụng" style="rounded=1;arcSize=10;whiteSpace=wrap;html=0;dashed=1;dashPattern=4 4;fillColor=#F1F5F9;strokeColor=#64748B;fontColor=#374151;fontSize=16;" vertex="1" parent="1">
+          <mxGeometry x="706" y="424" width="158" height="75" as="geometry" />
+        </mxCell>
+        <mxCell id="failure-ft70" value="ft70&#xa;API K3s + etcd" style="rounded=1;arcSize=10;whiteSpace=wrap;html=0;fillColor=#FFFFFF;strokeColor=#64748B;fontColor=#111827;fontSize=16;" vertex="1" parent="1">
+          <mxGeometry x="901" y="424" width="158" height="75" as="geometry" />
+        </mxCell>
+        <mxCell id="failure-ft26" value="ft26&#xa;API K3s + etcd" style="rounded=1;arcSize=10;whiteSpace=wrap;html=0;fillColor=#FFFFFF;strokeColor=#64748B;fontColor=#111827;fontSize=16;" vertex="1" parent="1">
+          <mxGeometry x="1096" y="424" width="158" height="75" as="geometry" />
+        </mxCell>
+
+        <mxCell id="normal-entry" style="edgeStyle=segmentEdgeStyle;html=0;strokeColor=#334155;strokeWidth=2;endArrow=block;endFill=1;exitX=0.5;exitY=1;entryX=0.5;entryY=0;" edge="1" parent="1" source="normal-client" target="normal-lb">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="normal-route-84" style="edgeStyle=segmentEdgeStyle;html=0;strokeColor=#334155;strokeWidth=2;endArrow=block;endFill=1;exitX=0.2;exitY=1;entryX=0.5;entryY=0;" edge="1" parent="1" source="normal-lb" target="normal-ft84">
+          <mxGeometry relative="1" as="geometry"><Array as="points"><mxPoint x="241" y="381" /><mxPoint x="145" y="381" /></Array></mxGeometry>
+        </mxCell>
+        <mxCell id="normal-route-70" style="edgeStyle=segmentEdgeStyle;html=0;strokeColor=#334155;strokeWidth=2;endArrow=block;endFill=1;exitX=0.5;exitY=1;entryX=0.5;entryY=0;" edge="1" parent="1" source="normal-lb" target="normal-ft70">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="normal-route-26" style="edgeStyle=segmentEdgeStyle;html=0;strokeColor=#334155;strokeWidth=2;endArrow=block;endFill=1;exitX=0.8;exitY=1;entryX=0.5;entryY=0;" edge="1" parent="1" source="normal-lb" target="normal-ft26">
+          <mxGeometry relative="1" as="geometry"><Array as="points"><mxPoint x="439" y="381" /><mxPoint x="535" y="381" /></Array></mxGeometry>
+        </mxCell>
+        <mxCell id="failure-entry" style="edgeStyle=segmentEdgeStyle;html=0;strokeColor=#334155;strokeWidth=2;endArrow=block;endFill=1;exitX=0.5;exitY=1;entryX=0.5;entryY=0;" edge="1" parent="1" source="failure-client" target="failure-lb">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="failure-route-70" style="edgeStyle=segmentEdgeStyle;html=0;strokeColor=#334155;strokeWidth=2;endArrow=block;endFill=1;exitX=0.5;exitY=1;entryX=0.5;entryY=0;" edge="1" parent="1" source="failure-lb" target="failure-ft70">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="failure-route-26" style="edgeStyle=segmentEdgeStyle;html=0;strokeColor=#334155;strokeWidth=2;endArrow=block;endFill=1;exitX=0.8;exitY=1;entryX=0.5;entryY=0;" edge="1" parent="1" source="failure-lb" target="failure-ft26">
+          <mxGeometry relative="1" as="geometry"><Array as="points"><mxPoint x="1079" y="381" /><mxPoint x="1175" y="381" /></Array></mxGeometry>
+        </mxCell>
+
+        <mxCell id="normal-caption" value="Mỗi kết nối đi tới một trong ba node khỏe.&#xa;etcd: 3/3 member hoạt động." style="text;html=0;whiteSpace=wrap;align=left;verticalAlign=middle;fontSize=16;fontColor=#374151;spacing=0;" vertex="1" parent="1">
+          <mxGeometry x="66" y="515" width="548" height="54" as="geometry" />
+        </mxCell>
+        <mxCell id="failure-caption" value="Sau khi health check loại ft84, kết nối mới đi tới ft70 hoặc ft26.&#xa;etcd: 2/3 member còn sống, vẫn đủ quorum." style="text;html=0;whiteSpace=wrap;align=left;verticalAlign=middle;fontSize=16;fontColor=#374151;spacing=0;" vertex="1" parent="1">
+          <mxGeometry x="706" y="515" width="548" height="54" as="geometry" />
+        </mxCell>
+        <mxCell id="footer" value="NLB giữ đường vào API. etcd giữ quorum. Mất hai node thì NLB không khôi phục được quorum." style="text;html=0;whiteSpace=wrap;align=left;verticalAlign=middle;fontSize=17;fontStyle=1;fontColor=#111827;spacing=0;" vertex="1" parent="1">
+          <mxGeometry x="40" y="608" width="1240" height="36" as="geometry" />
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+</mxfile>

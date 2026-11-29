@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="vi" class="login-pf">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>FlashTicket — bản xem theme, không đăng nhập thật</title>
+  <link rel="icon" href="../../frontend/public/brand/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../../deploy/keycloak/themes/flash-ticket/login/resources/css/flash-ticket.css">
+  <style>
+    body { min-height:100vh; }
+    .preview-note { margin:0; padding:12px 20px; color:#f4d773; text-align:center; font-size:13px; border-bottom:1px solid #5c606b; }
+    .login-pf-page { padding-top:32px; }
+    .preview-social { display:grid; gap:12px; padding:0; list-style:none; margin:20px 0 0; }
+    #kc-social-providers li a { width:100%; }
+    .preview-settings { display:flex; justify-content:space-between; align-items:center; }
+    .preview-icon { width:22px; height:22px; display:inline-flex; align-items:center; justify-content:center; font-weight:750; }
+    .preview-google { color:#4285f4; }
+    .preview-facebook { color:#1877f2; }
+    .preview-state { color:#f8fafc; text-align:center; font-size:13px; margin:24px auto; }
+    .preview-state a { color:#f4d773; margin:0 8px; }
+  </style>
+</head>
+<body>
+  <p class="preview-note">Bản xem CSS theme · Không kết nối đăng nhập · Không nhập thông tin thật</p>
+  <main class="login-pf-page">
+    <div id="kc-header"><div id="kc-header-wrapper">FlashTicket</div></div>
+    <section class="card-pf" aria-labelledby="kc-page-title">
+      <header class="login-pf-header"><h1 id="kc-page-title">Đăng nhập</h1></header>
+      <div id="kc-content"><div id="kc-content-wrapper">
+        <form onsubmit="return false" autocomplete="off">
+          <div class="form-group"><label for="username">Email</label><input id="username" class="pf-c-form-control" type="email" placeholder="Địa chỉ email của bạn" aria-describedby="preview-warning"></div>
+          <div class="form-group"><label for="password">Mật khẩu</label><input id="password" class="pf-c-form-control" type="password" placeholder="Mật khẩu" aria-describedby="preview-warning"></div>
+          <div class="preview-settings login-pf-settings"><label><input type="checkbox"> Ghi nhớ đăng nhập</label><a href="#preview-warning">Quên mật khẩu?</a></div>
+          <div id="kc-form-buttons"><button id="kc-login" type="button">Đăng nhập</button></div>
+        </form>
+        <div id="kc-social-providers"><p style="text-align:center;color:var(--ft-muted);font-size:14px;margin:24px 0 0">Hoặc tiếp tục với</p>
+          <ul class="preview-social"><li><a href="#preview-warning"><span class="preview-icon preview-google" aria-hidden="true">G</span>Google</a></li><li><a href="#preview-warning"><span class="preview-icon preview-facebook" aria-hidden="true">f</span>Facebook</a></li></ul>
+        </div>
+        <div id="kc-info-wrapper"><div id="kc-registration-container"><p class="login-pf-signup">Chưa có tài khoản? <a href="#preview-warning">Đăng ký</a></p></div></div>
+      </div></div>
+    </section>
+    <p id="preview-warning" class="preview-state">Chỉ kiểm bố cục, màu sắc và focus. Form thật vẫn do Keycloak cung cấp.</p>
+  </main>
+</body>
+</html>

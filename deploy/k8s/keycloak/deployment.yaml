@@ -63,3 +63,7 @@ spec:
                 path: login/resources/css/flash-ticket.css
               - key: theme-3
                 path: login/theme.properties
+              - key: brand-mark
+                path: login/resources/img/flash-ticket-mark.svg
+              - key: brand-favicon
+                path: login/resources/img/favicon.ico

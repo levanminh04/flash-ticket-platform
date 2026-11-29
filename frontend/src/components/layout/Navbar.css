@@ -32,7 +32,8 @@
   width: 32px;
   height: 32px;
   object-fit: contain;
-  filter: brightness(0) drop-shadow(.3px 0 currentColor) drop-shadow(-.3px 0 currentColor);
+  /* Giữ nguyên màu của logo vé–mèo, không áp filter đơn sắc của icon cũ. */
+  filter: none;
 }
 
 .discovery-navbar .discovery-nav-links {

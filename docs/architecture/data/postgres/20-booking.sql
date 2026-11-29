@@ -160,6 +160,7 @@ CREATE INDEX orders_created_at_idx ON orders(created_at);
 CREATE INDEX orders_expiry_idx ON orders(expires_at);
 CREATE INDEX reservations_expiry_idx ON reservations(expires_at) WHERE state = 'HELD';
 CREATE INDEX allocations_item_idx ON reservation_allocations(order_item_id, order_id, event_id);
+CREATE INDEX allocations_reservation_idx ON reservation_allocations(reservation_id);
 CREATE INDEX seats_reservation_idx ON seat_inventory(current_reservation_id) WHERE current_reservation_id IS NOT NULL;
 CREATE INDEX promotion_usage_buyer_idx ON promotion_usages(promotion_id, buyer_subject, state);
 COMMENT ON COLUMN orders.lifecycle_state IS 'S-01/GOV-136. One order row progresses through the lifecycle; legal transitions and inventory updates are one Booking transaction.';

@@ -347,7 +347,7 @@ const Navbar = () => {
             className="logo"
             style={{ transition: "none" }}
           >
-            <img className="nav-brand-cat" src="/icons/icons8-black-cat.png" alt="" width={32} height={32} />
+            <img className="nav-brand-cat" src="/brand/flash-ticket-mark.svg" alt="" width={32} height={32} />
             <span>FlashTicket</span>
           </Link>
         </div>
