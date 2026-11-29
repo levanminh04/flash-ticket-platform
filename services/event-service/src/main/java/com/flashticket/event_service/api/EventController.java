@@ -18,8 +18,14 @@ import org.springframework.web.bind.annotation.*;
 public class EventController {
   private final EventService service;
 
-  public EventController(EventService service) {
+  private final com.flashticket.event_service.application.EventPublicCacheService
+      publicCacheService;
+
+  public EventController(
+      EventService service,
+      com.flashticket.event_service.application.EventPublicCacheService publicCacheService) {
     this.service = service;
+    this.publicCacheService = publicCacheService;
   }
 
   @PostMapping("/organizer/events")
@@ -98,12 +104,12 @@ public class EventController {
 
   @GetMapping("/events/home-discovery")
   public EventViews.HomeDiscovery homeDiscovery() {
-    return service.homeDiscovery();
+    return publicCacheService.homeDiscovery();
   }
 
   @GetMapping("/events/{id}")
   public EventViews.Public publicEvent(@PathVariable UUID id) {
-    return service.readPublic(id);
+    return publicCacheService.readPublic(id);
   }
 
   @GetMapping("/events")
@@ -119,7 +125,7 @@ public class EventController {
       @RequestParam(required = false) String cursor,
       @RequestParam(defaultValue = "false") boolean compact,
       @RequestParam(defaultValue = "true") boolean includeSeatMap) {
-    return service.listPublic(
+    return publicCacheService.listPublic(
         q,
         categoryId,
         from,
@@ -135,12 +141,12 @@ public class EventController {
 
   @GetMapping("/categories")
   public List<EventViews.Lookup> categories() {
-    return service.categories();
+    return publicCacheService.categories();
   }
 
   @GetMapping("/venues")
   public List<EventViews.Venue> venues() {
-    return service.venues();
+    return publicCacheService.venues();
   }
 
   static String actor(Jwt jwt) {

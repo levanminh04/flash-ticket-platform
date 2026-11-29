@@ -29,7 +29,7 @@ import org.springframework.jdbc.core.RowCallbackHandler;
 import tools.jackson.databind.json.JsonMapper;
 
 class SeatMapOptimizationTests {
-  private static EventData sampleEvent(UUID id) {
+  static EventData sampleEvent(UUID id) {
     var now = Instant.parse("2026-11-21T17:00:00Z");
     return new EventData(
         id,
@@ -65,7 +65,9 @@ class SeatMapOptimizationTests {
     var repo = mock(EventRepository.class);
     var outbox = mock(OutboxStore.class);
     var audit = mock(EventAudit.class);
-    var service = new EventService(repo, outbox, audit);
+    var service =
+        new EventService(
+            repo, outbox, audit, mock(org.springframework.context.ApplicationEventPublisher.class));
     var event = sampleEvent(UUID.randomUUID());
     when(repo.list(
             any(),

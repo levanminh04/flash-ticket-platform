@@ -127,6 +127,53 @@ class ServiceLocalConfigurationTests {
   }
 
   @Test
+  void bindsPublicCacheDefaultsAndScopedRedisOverrides() {
+    runner.run(
+        context -> {
+          assertThat(context).hasNotFailed();
+          var env = context.getEnvironment();
+          assertThat(env.getProperty("event.public-cache.enabled", Boolean.class)).isTrue();
+          assertThat(env.getProperty("event.public-cache.list-ttl")).isEqualTo("PT30S");
+          assertThat(env.getProperty("event.public-cache.detail-ttl")).isEqualTo("PT30S");
+          assertThat(env.getProperty("event.public-cache.home-ttl")).isEqualTo("PT30S");
+          assertThat(env.getProperty("event.public-cache.categories-ttl")).isEqualTo("PT5M");
+          assertThat(env.getProperty("event.public-cache.venues-ttl")).isEqualTo("PT5M");
+          assertThat(env.getProperty("spring.data.redis.timeout")).isEqualTo("500ms");
+          assertThat(env.getProperty("spring.data.redis.connect-timeout")).isEqualTo("500ms");
+          assertThat(env.getProperty("management.health.redis.enabled", Boolean.class)).isFalse();
+        });
+    runner
+        .withPropertyValues(
+            "REDIS_HOST=shared.fixture",
+            "REDIS_USERNAME=shared-user",
+            "REDIS_PASSWORD=shared-fixture",
+            "EVENT_REDIS_HOST=scoped.fixture",
+            "EVENT_REDIS_USERNAME=scoped-user",
+            "EVENT_REDIS_PASSWORD=scoped-fixture",
+            "EVENT_PUBLIC_CACHE_ENABLED=false",
+            "EVENT_PUBLIC_CACHE_KEY_PREFIX=fixture:event:")
+        .run(
+            context -> {
+              var env = context.getEnvironment();
+              assertThat(env.getProperty("spring.data.redis.host")).isEqualTo("scoped.fixture");
+              assertThat(env.getProperty("spring.data.redis.username")).isEqualTo("scoped-user");
+              assertThat(env.getProperty("spring.data.redis.password")).isEqualTo("scoped-fixture");
+              assertThat(env.getProperty("event.public-cache.enabled", Boolean.class)).isFalse();
+              assertThat(env.getProperty("event.public-cache.key-prefix"))
+                  .isEqualTo("fixture:event:");
+            });
+    runner
+        .withPropertyValues("REDIS_HOST=shared.fixture", "REDIS_PASSWORD=shared-fixture")
+        .run(
+            context -> {
+              assertThat(context.getEnvironment().getProperty("spring.data.redis.host"))
+                  .isEqualTo("shared.fixture");
+              assertThat(context.getEnvironment().getProperty("spring.data.redis.password"))
+                  .isEqualTo("shared-fixture");
+            });
+  }
+
+  @Test
   void canonicalGenericEnvironmentVariablesSatisfyAllSharedEndpoints() {
     new ApplicationContextRunner()
         .withInitializer(new ConfigDataApplicationContextInitializer())

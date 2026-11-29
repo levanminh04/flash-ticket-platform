@@ -60,6 +60,7 @@ import org.testcontainers.utility.MountableFile;
 @AutoConfigureMockMvc
 @Testcontainers
 class EventReplicaReadTests {
+  static org.testcontainers.containers.GenericContainer<?> redis;
   static Network network;
   static PostgreSQLContainer primary;
   static PostgreSQLContainer standby;
@@ -69,7 +70,10 @@ class EventReplicaReadTests {
   @Autowired EventService service;
   @Autowired CancellationTransactions cancellations;
   @Autowired OutboxStore outbox;
-  @Autowired JdbcTemplate jdbc;
+  @MockitoSpyBean JdbcTemplate jdbc;
+  @Autowired EventPublicCacheService publicCacheService;
+  @Autowired org.springframework.data.redis.core.StringRedisTemplate redisTemplate;
+  @MockitoSpyBean com.flashticket.event_service.redis.service.RedisService redisService;
   @Autowired MockMvc mvc;
 
   @Autowired PlatformTransactionManager manager;
@@ -88,9 +92,328 @@ class EventReplicaReadTests {
   @MockitoSpyBean EventRepository events;
   @MockitoSpyBean CancellationRepository requests;
 
+  @Test
+  void expiresPayloadsWithoutRefreshingHits() throws Exception {
+    createPublishedEvent("Cache expiry");
+    awaitReplay();
+    ReflectionTestUtils.setField(publicCacheService, "homeTtl", java.time.Duration.ofMillis(1000));
+    publicCacheService.homeDiscovery();
+    String prefix = (String) ReflectionTestUtils.getField(publicCacheService, "keyPrefix");
+    String key =
+        prefix + "data:" + redisTemplate.opsForValue().get(prefix + "generation") + ":home";
+    Long firstTtl = redisTemplate.getExpire(key, java.util.concurrent.TimeUnit.MILLISECONDS);
+    Thread.sleep(100);
+    clearInvocations(events);
+    publicCacheService.homeDiscovery();
+    verify(events, never()).homeDiscovery();
+    assertThat(redisTemplate.getExpire(key, java.util.concurrent.TimeUnit.MILLISECONDS))
+        .isLessThan(firstTtl);
+    long deadline = System.nanoTime() + java.time.Duration.ofSeconds(4).toNanos();
+    while (Boolean.TRUE.equals(redisTemplate.hasKey(key)) && System.nanoTime() < deadline)
+      Thread.sleep(25);
+    assertThat(redisTemplate.hasKey(key)).isFalse();
+    publicCacheService.homeDiscovery();
+    verify(events).homeDiscovery();
+  }
+
+  @Test
+  void invalidatesPublishAndCancellationOnlyAfterSuccessfulCommit() throws Exception {
+    String prefix = (String) ReflectionTestUtils.getField(publicCacheService, "keyPrefix");
+    publicCacheService.categories();
+    String initial = redisTemplate.opsForValue().get(prefix + "generation");
+    var transaction = new TransactionTemplate(manager);
+    transaction.executeWithoutResult(
+        status -> {
+          createPublishedEvent("Rollback publication");
+          assertThat(redisTemplate.opsForValue().get(prefix + "generation")).isEqualTo(initial);
+          status.setRollbackOnly();
+        });
+    assertThat(redisTemplate.opsForValue().get(prefix + "generation")).isEqualTo(initial);
+    UUID id =
+        transaction.execute(
+            status -> {
+              UUID publishedId = createPublishedEvent("Committed publication");
+              assertThat(redisTemplate.opsForValue().get(prefix + "generation")).isEqualTo(initial);
+              return publishedId;
+            });
+    String publishedGeneration = redisTemplate.opsForValue().get(prefix + "generation");
+    assertThat(publishedGeneration).isNotEqualTo(initial);
+    var published = service.readAdmin(id);
+    service.publish(id, "owner-a", published.rowVersion());
+    assertThat(redisTemplate.opsForValue().get(prefix + "generation"))
+        .isEqualTo(publishedGeneration);
+    transaction.executeWithoutResult(
+        status -> {
+          cancellations.cancel(id, "admin", published.rowVersion(), false);
+          assertThat(redisTemplate.opsForValue().get(prefix + "generation"))
+              .isEqualTo(publishedGeneration);
+          status.setRollbackOnly();
+        });
+    assertThat(service.readAdmin(id).status()).isEqualTo("PUBLISHED");
+    cancellations.cancel(id, "admin", published.rowVersion(), false);
+    String cancelledGeneration = redisTemplate.opsForValue().get(prefix + "generation");
+    assertThat(cancelledGeneration).isNotEqualTo(publishedGeneration);
+    cancellations.cancel(id, "admin", service.readAdmin(id).rowVersion(), false);
+    assertThat(redisTemplate.opsForValue().get(prefix + "generation"))
+        .isEqualTo(cancelledGeneration);
+    UUID ownerId = createPublishedEvent("Organizer cancellation");
+    String beforeOwnerCancel = redisTemplate.opsForValue().get(prefix + "generation");
+    cancellations.cancel(
+        ownerId, "owner-a", service.readAdmin(ownerId).rowVersion(), true, java.time.Instant.now());
+    assertThat(redisTemplate.opsForValue().get(prefix + "generation"))
+        .isNotEqualTo(beforeOwnerCancel);
+    UUID reviewId = createPublishedEvent("Cancellation approval");
+    var requested =
+        cancellations.request(
+            reviewId,
+            "owner-a",
+            new CancellationCommands.Request(
+                service.readAdmin(reviewId).rowVersion(), "Fixture cancellation"),
+            java.time.Instant.now());
+    String beforeReview = redisTemplate.opsForValue().get(prefix + "generation");
+    cancellations.review(
+        requested.requestId(), "admin", service.readAdmin(reviewId).rowVersion(), true, null);
+    assertThat(redisTemplate.opsForValue().get(prefix + "generation")).isNotEqualTo(beforeReview);
+    assertThat(service.readAdmin(reviewId).status()).isEqualTo("CANCELLED");
+  }
+
+  @Test
+  void invalidatesVenueChangesAfterAutocommitWithoutWrappingUploads() throws Exception {
+    UUID id = createPublishedEvent("Venue cache");
+    awaitReplay();
+    publicCacheService.readPublic(id);
+    publicCacheService.listPublic(null, null, null, null, null, null, false, 20, null, false, true);
+    publicCacheService.homeDiscovery();
+    publicCacheService.venues();
+    String prefix = (String) ReflectionTestUtils.getField(publicCacheService, "keyPrefix");
+    String previous = redisTemplate.opsForValue().get(prefix + "generation");
+    doAnswer(
+            invocation -> {
+              assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+              try (var connection =
+                      DriverManager.getConnection(
+                          primary.getJdbcUrl(), "bootstrap", "isolated-bootstrap");
+                  var statement = connection.createStatement();
+                  var row =
+                      statement.executeQuery(
+                          "SELECT name FROM event_schema.tbl_venues WHERE id='" + VENUE + "'")) {
+                assertThat(row.next()).isTrue();
+                assertThat(row.getString(1)).isEqualTo("Updated cache venue");
+              }
+              return invocation.callRealMethod();
+            })
+        .when(redisService)
+        .set(eq(prefix + "generation"), anyString());
+    venues.update(VENUE, "Updated cache venue", null, null, null, null);
+    assertThat(redisTemplate.opsForValue().get(prefix + "generation")).isNotEqualTo(previous);
+    reset(redisService);
+    awaitReplay();
+    clearInvocations(events);
+    assertThat(publicCacheService.readPublic(id).venueName()).isEqualTo("Updated cache venue");
+    publicCacheService.listPublic(null, null, null, null, null, null, false, 20, null, false, true);
+    publicCacheService.homeDiscovery();
+    publicCacheService.venues();
+    verify(events).find(id, false);
+    verify(events).homeDiscovery();
+    verify(events).venues();
+    String beforeFailure = redisTemplate.opsForValue().get(prefix + "generation");
+    assertThatThrownBy(() -> venues.update(UUID.randomUUID(), "Missing", null, null, null, null))
+        .isInstanceOf(EventProblem.class);
+    assertThat(redisTemplate.opsForValue().get(prefix + "generation")).isEqualTo(beforeFailure);
+    var file = new MockMultipartFile("image", "venue.png", "image/png", new byte[] {1});
+    when(imageStorage.uploadVenue(any(), any()))
+        .thenAnswer(
+            invocation -> {
+              assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+              throw new EventProblem(503, "FIXTURE_UPLOAD_FAILURE", "image");
+            });
+    assertThatThrownBy(() -> venues.create("Failed upload", "Address", null, null, file))
+        .isInstanceOf(EventProblem.class);
+    assertThat(redisTemplate.opsForValue().get(prefix + "generation")).isEqualTo(beforeFailure);
+    venues.create("Created venue", "Address", null, null, null);
+    assertThat(redisTemplate.opsForValue().get(prefix + "generation")).isNotEqualTo(beforeFailure);
+  }
+
+  @Test
+  void preservesDatabaseRoutingAndDoesNotOpenDatabaseTransactionsOnHits() throws Exception {
+    UUID id = createPublishedEvent("Cache routing");
+    awaitReplay();
+    doAnswer(
+            invocation -> {
+              assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+              return invocation.callRealMethod();
+            })
+        .when(redisService)
+        .get(anyString());
+    assertPhysicalRole(true, () -> publicCacheService.readPublic(id));
+    clearInvocations(events, jdbc);
+    publicCacheService.readPublic(id);
+    verifyNoInteractions(events, jdbc);
+    assertPhysicalRole(false, () -> service.readAdmin(id));
+  }
+
+  @Test
+  void allowsMutationSuccessWhenRedisInvalidationFails() throws Exception {
+    String prefix = (String) ReflectionTestUtils.getField(publicCacheService, "keyPrefix");
+    doThrow(
+            new org.springframework.dao.DataAccessResourceFailureException(
+                "Fixture Redis unavailable"))
+        .when(redisService)
+        .set(eq(prefix + "generation"), anyString());
+    try {
+      UUID id = createPublishedEvent("Redis failed publish");
+      assertThat(service.readAdmin(id).status()).isEqualTo("PUBLISHED");
+      assertThat(
+              jdbc.queryForObject(
+                  "SELECT COUNT(*) FROM event_schema.tbl_outbox_messages", Long.class))
+          .isEqualTo(3);
+      cancellations.cancel(id, "admin", service.readAdmin(id).rowVersion(), false);
+      assertThat(service.readAdmin(id).status()).isEqualTo("CANCELLED");
+      assertThat(
+              jdbc.queryForObject(
+                  "SELECT COUNT(*) FROM event_schema.tbl_outbox_messages", Long.class))
+          .isEqualTo(4);
+      assertThat(venues.create("Redis failed venue", "Address", null, null, null).name())
+          .isEqualTo("Redis failed venue");
+    } finally {
+      doCallRealMethod().when(redisService).set(eq(prefix + "generation"), anyString());
+    }
+  }
+
+  @Test
+  void ignoresInvalidationEventsOutsideTransactions() {
+    publicCacheService.categories();
+    String prefix = (String) ReflectionTestUtils.getField(publicCacheService, "keyPrefix");
+    String generation = redisTemplate.opsForValue().get(prefix + "generation");
+    context.publishEvent(
+        new com.flashticket.event_service.application.event.PublicEventDataChangedEvent());
+    assertThat(redisTemplate.opsForValue().get(prefix + "generation")).isEqualTo(generation);
+  }
+
+  @Test
+  void recordsPublicCacheLatencyAndDatabaseLoadSamples() throws Exception {
+    UUID id = createPublishedEvent("Performance fixture");
+    awaitReplay();
+    List<java.util.function.Supplier<?>> operations =
+        List.of(
+            () ->
+                publicCacheService.listPublic(
+                    null, null, null, null, null, null, false, 20, null, false, true),
+            () -> publicCacheService.readPublic(id),
+            publicCacheService::homeDiscovery,
+            publicCacheService::categories,
+            publicCacheService::venues);
+    List<String> apiNames = List.of("list", "detail", "home", "categories", "venues");
+    // Fixture có 1 event: list/detail 7 SELECT, home 8 SELECT, mỗi lookup 1 SELECT.
+    List<Integer> queriesPerLoad = List.of(7, 7, 8, 1, 1);
+    for (int api = 0; api < operations.size(); api++) {
+      var operation = operations.get(api);
+      for (String mode : List.of("bypass", "miss", "hit")) {
+        ReflectionTestUtils.setField(publicCacheService, "enabled", !mode.equals("bypass"));
+        for (int warmup = 0; warmup < 20; warmup++) {
+          if (mode.equals("miss")) publicCacheService.invalidatePublicCache();
+          operation.get();
+        }
+        Object expected = operation.get();
+        var memoryBefore =
+            redisTemplate.execute(
+                (org.springframework.data.redis.core.RedisCallback<java.util.Properties>)
+                    connection -> connection.serverCommands().info("memory"));
+        var statsBefore =
+            redisTemplate.execute(
+                (org.springframework.data.redis.core.RedisCallback<java.util.Properties>)
+                    connection -> connection.serverCommands().info("stats"));
+        var keysBefore =
+            redisTemplate.execute(
+                (org.springframework.data.redis.core.RedisCallback<Long>)
+                    connection -> connection.serverCommands().dbSize());
+        clearInvocations(events, jdbc);
+        long[] timings = new long[100];
+        long groupStarted = System.nanoTime();
+        for (int sample = 0; sample < timings.length; sample++) {
+          if (mode.equals("miss")) publicCacheService.invalidatePublicCache();
+          long started = System.nanoTime();
+          Object actual = operation.get();
+          timings[sample] = System.nanoTime() - started;
+          assertThat(actual).isEqualTo(expected);
+        }
+        long loaderCalls =
+            mockingDetails(events).getInvocations().stream()
+                .filter(
+                    i ->
+                        Set.of("list", "find", "homeDiscovery", "categories", "venues")
+                            .contains(i.getMethod().getName()))
+                .count();
+        // NamedParameterJdbcTemplate gọi qua nhiều overload; chỉ đếm terminal query
+        // gọi executeQuery, không lọc caller location hoặc đếm lặp delegation.
+        long jdbcQueries =
+            mockingDetails(jdbc).getInvocations().stream()
+                .filter(
+                    i ->
+                        i.getMethod().getName().equals("query")
+                            && Arrays.equals(
+                                i.getMethod().getParameterTypes(),
+                                new Class<?>[] {
+                                  org.springframework.jdbc.core.PreparedStatementCreator.class,
+                                  org.springframework.jdbc.core.PreparedStatementSetter.class,
+                                  org.springframework.jdbc.core.ResultSetExtractor.class
+                                }))
+                .count();
+        if (mode.equals("hit")) {
+          assertThat(java.time.Duration.ofNanos(System.nanoTime() - groupStarted))
+              .isLessThan(java.time.Duration.ofSeconds(30));
+          assertThat(loaderCalls).isZero();
+          assertThat(jdbcQueries).isZero();
+        } else {
+          // Đối chứng dương: bộ đếm hỏng trả toàn 0 không được làm benchmark xanh.
+          assertThat(loaderCalls).as("%s/%s loader", apiNames.get(api), mode).isEqualTo(100);
+          assertThat(jdbcQueries)
+              .as("%s/%s terminal JDBC queries", apiNames.get(api), mode)
+              .isEqualTo(100L * queriesPerLoad.get(api));
+        }
+        var memoryAfter =
+            redisTemplate.execute(
+                (org.springframework.data.redis.core.RedisCallback<java.util.Properties>)
+                    connection -> connection.serverCommands().info("memory"));
+        var statsAfter =
+            redisTemplate.execute(
+                (org.springframework.data.redis.core.RedisCallback<java.util.Properties>)
+                    connection -> connection.serverCommands().info("stats"));
+        var keysAfter =
+            redisTemplate.execute(
+                (org.springframework.data.redis.core.RedisCallback<Long>)
+                    connection -> connection.serverCommands().dbSize());
+        Arrays.sort(timings);
+        System.out.printf(
+            "EVENT_CACHE_SAMPLE api=%s mode=%s samples=100 p50_us=%d p95_us=%d loader_calls=%d jdbc_terminal_queries=%d%n",
+            apiNames.get(api),
+            mode,
+            timings[49] / 1000,
+            timings[94] / 1000,
+            loaderCalls,
+            jdbcQueries);
+        System.out.printf(
+            "EVENT_CACHE_MEMORY api=%s mode=%s used_memory_before=%s used_memory_after=%s evicted_keys_before=%s evicted_keys_after=%s fixture_keys_before=%s fixture_keys_after=%s%n",
+            apiNames.get(api),
+            mode,
+            memoryBefore.getProperty("used_memory"),
+            memoryAfter.getProperty("used_memory"),
+            statsBefore.getProperty("evicted_keys"),
+            statsAfter.getProperty("evicted_keys"),
+            keysBefore,
+            keysAfter);
+      }
+    }
+  }
+
   @DynamicPropertySource
   static void properties(DynamicPropertyRegistry registry) throws Exception {
     startPostgresPair();
+    registry.add("spring.data.redis.host", redis::getHost);
+    registry.add("spring.data.redis.port", () -> redis.getMappedPort(6379));
+    registry.add("spring.data.redis.timeout", () -> "500ms");
+    registry.add("spring.data.redis.connect-timeout", () -> "500ms");
+    registry.add("event.public-cache.enabled", () -> "true");
     for (String pool : List.of("write", "read")) {
       String prefix = "app.db." + pool + ".";
       registry.add(
@@ -177,6 +500,10 @@ class EventReplicaReadTests {
                   Wait.forLogMessage(
                       ".*database system is ready to accept read-only connections.*\\n", 1));
       standby.start();
+      redis =
+          new org.testcontainers.containers.GenericContainer<>("redis:7.4-alpine")
+              .withExposedPorts(6379);
+      redis.start();
     } catch (Exception | AssertionError failure) {
       stopPostgresPair();
       throw failure;
@@ -185,6 +512,7 @@ class EventReplicaReadTests {
 
   @AfterAll
   static void stopPostgresPair() {
+    if (redis != null) redis.stop();
     if (standby != null) standby.stop();
     if (primary != null) primary.stop();
     if (network != null) network.close();
@@ -193,8 +521,12 @@ class EventReplicaReadTests {
 
   @BeforeEach
   void resetFixture() throws Exception {
-    reset(events, requests, maps);
-    ReflectionTestUtils.setField(service, "homeDiscoveryCache", null);
+    reset(events, requests, maps, redisService, jdbc);
+    ReflectionTestUtils.setField(publicCacheService, "enabled", true);
+    ReflectionTestUtils.setField(
+        publicCacheService, "keyPrefix", "fixture:event:" + UUID.randomUUID() + ":");
+    for (String field : List.of("listTtl", "detailTtl", "homeTtl", "categoriesTtl", "venuesTtl"))
+      ReflectionTestUtils.setField(publicCacheService, field, java.time.Duration.ofSeconds(30));
     try (var connection =
             DriverManager.getConnection(standby.getJdbcUrl(), "bootstrap", "isolated-bootstrap");
         var statement = connection.createStatement()) {
@@ -665,12 +997,12 @@ class EventReplicaReadTests {
         assertThat(service.readAdmin(id).status()).isEqualTo("CANCELLED");
         assertPhysicalRole(
             true, () -> mvc.perform(get("/api/v1/events/" + id)).andExpect(status().isOk()));
-        var stale = service.homeDiscovery();
+        var stale = publicCacheService.homeDiscovery();
         assertThat(stale.totalLiveEvents()).isEqualTo(1);
         var cachedObservations =
             inspectRead(
                 () -> {
-                  assertThat(service.homeDiscovery()).isEqualTo(stale);
+                  assertThat(publicCacheService.homeDiscovery()).isEqualTo(stale);
                   return null;
                 });
         assertThat(cachedObservations).isEmpty();
@@ -678,7 +1010,7 @@ class EventReplicaReadTests {
         assertPhysicalRole(
             true,
             () -> {
-              assertThat(service.homeDiscovery().totalLiveEvents()).isEqualTo(1);
+              assertThat(publicCacheService.homeDiscovery().totalLiveEvents()).isEqualTo(1);
               return null;
             });
       } finally {

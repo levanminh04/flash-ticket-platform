@@ -20,7 +20,7 @@ import org.junit.jupiter.api.Test;
 
 class HomeDiscoveryTests {
 
-  private static EventViews.HomeDiscovery sampleDiscovery(long total) {
+  static EventViews.HomeDiscovery sampleDiscovery(long total) {
     var catId = UUID.randomUUID();
     var card =
         new EventViews.HomeCard(
@@ -84,8 +84,36 @@ class HomeDiscoveryTests {
     var second = sampleDiscovery(11);
     when(repo.homeDiscovery()).thenReturn(first, second);
 
-    var service = new EventService(repo, outbox, audit);
-    var controller = new EventController(service);
+    var publisher = mock(org.springframework.context.ApplicationEventPublisher.class);
+    var service = new EventService(repo, outbox, audit, publisher);
+    var redis = mock(com.flashticket.event_service.redis.service.RedisService.class);
+    var store = new java.util.HashMap<String, String>();
+    when(redis.get(anyString())).thenAnswer(i -> store.get(i.getArgument(0, String.class)));
+    when(redis.setIfAbsent(anyString(), anyString()))
+        .thenAnswer(i -> store.putIfAbsent(i.getArgument(0), i.getArgument(1)) == null);
+    doAnswer(
+            i -> {
+              store.put(i.getArgument(0), i.getArgument(1));
+              return null;
+            })
+        .when(redis)
+        .set(anyString(), anyString());
+    doAnswer(
+            i -> {
+              store.put(i.getArgument(0), i.getArgument(1));
+              return null;
+            })
+        .when(redis)
+        .set(anyString(), anyString(), any(java.time.Duration.class));
+    var cache =
+        new com.flashticket.event_service.application.EventPublicCacheService(
+            service, redis, new tools.jackson.databind.json.JsonMapper());
+    org.springframework.test.util.ReflectionTestUtils.setField(cache, "enabled", true);
+    org.springframework.test.util.ReflectionTestUtils.setField(
+        cache, "keyPrefix", "fixture:event:");
+    org.springframework.test.util.ReflectionTestUtils.setField(
+        cache, "homeTtl", java.time.Duration.ofSeconds(30));
+    var controller = new EventController(service, cache);
 
     assertThat(controller.homeDiscovery()).isEqualTo(first);
     assertThat(controller.homeDiscovery()).isEqualTo(first);
@@ -126,6 +154,11 @@ class HomeDiscoveryTests {
 
     service.publish(id, "org-1", "2");
     verify(outbox, times(3)).append(any(), any(), any());
+    verify(publisher)
+        .publishEvent(
+            any(com.flashticket.event_service.application.event.PublicEventDataChangedEvent.class));
+    // Unit kiểm namespace, không thay kiểm AFTER_COMMIT bằng transaction thật.
+    cache.invalidatePublicCache();
 
     assertThat(controller.homeDiscovery()).isEqualTo(second);
     verify(repo, times(2)).homeDiscovery();

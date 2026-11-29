@@ -20,5 +20,12 @@ eureka:
     enabled: false
 
 event:
+  public-cache:
+    enabled: false
   outbox:
     enabled: false
+
+management:
+  health:
+    redis:
+      enabled: false
