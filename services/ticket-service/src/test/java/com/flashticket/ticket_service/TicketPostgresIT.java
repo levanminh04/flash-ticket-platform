@@ -37,6 +37,7 @@ class TicketPostgresIT {
     if (url == null
         || !url.matches("jdbc:postgresql://127\\.0\\.0\\.1:[0-9]+/ticket_test_[a-f0-9]+"))
       throw new IllegalStateException("Dedicated test DB required");
+    if (pool != null && !pool.isClosed()) return;
     var ds = new com.zaxxer.hikari.HikariDataSource();
     pool = ds;
     ds.setJdbcUrl(url);

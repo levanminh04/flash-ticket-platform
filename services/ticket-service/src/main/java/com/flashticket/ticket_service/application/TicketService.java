@@ -393,6 +393,9 @@ public class TicketService implements TicketOperations {
   }
 
   @Override
+  @org.springframework.transaction.annotation.Transactional(
+      readOnly = true,
+      isolation = org.springframework.transaction.annotation.Isolation.REPEATABLE_READ)
   public TicketList listTickets(UUID order, String actor) {
     return tx(
         () -> {

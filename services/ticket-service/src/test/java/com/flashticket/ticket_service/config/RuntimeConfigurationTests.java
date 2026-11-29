@@ -118,8 +118,11 @@ class RuntimeConfigurationTests {
   void persistenceJwtAndMailBindExternalValues() {
     configuredRunner()
         .withPropertyValues(
-            "TICKET_DB_URL=jdbc:postgresql://127.0.0.1:15432/ticket_db?currentSchema=ticket_schema",
-            "TICKET_DB_PASSWORD=test-only",
+            "PG_RW_HOST=writer.fixture",
+            "PG_RO_HOST=reader.fixture",
+            "PG_DB=ticket_test_c1",
+            "PG_USER=fixture",
+            "PG_PASSWORD=test-only",
             "TICKET_KEYCLOAK_ISSUER_URI=https://issuer.example.test/realms/ticket",
             "TICKET_KEYCLOAK_JWK_SET_URI=https://issuer.example.test/realms/ticket/certs",
             "TICKET_KEYCLOAK_AUDIENCE=flash-ticket-api",
@@ -130,17 +133,17 @@ class RuntimeConfigurationTests {
         .run(
             context -> {
               var env = context.getEnvironment();
-              assertThat(env.getProperty("spring.datasource.url"))
-                  .contains("ticket_db?currentSchema=ticket_schema");
-              assertThat(env.getProperty("spring.datasource.username")).isEqualTo("ticket_admin");
-              assertThat(env.getProperty("spring.datasource.password")).isEqualTo("test-only");
-              assertThat(env.getProperty("spring.datasource.hikari.connection-init-sql"))
+              assertThat(env.getProperty("app.db.write.jdbc-url"))
+                  .isEqualTo("jdbc:postgresql://writer.fixture:5432/ticket_test_c1");
+              assertThat(env.getProperty("app.db.read.jdbc-url"))
+                  .isEqualTo("jdbc:postgresql://reader.fixture:5432/ticket_test_c1");
+              assertThat(env.getProperty("app.db.write.username")).isEqualTo("fixture");
+              assertThat(env.getProperty("app.db.write.password")).isEqualTo("test-only");
+              assertThat(env.getProperty("app.db.write.connection-init-sql"))
                   .isEqualTo("SET ROLE ticket_owner");
-              assertThat(
-                      env.getProperty("spring.datasource.hikari.maximum-pool-size", Integer.class))
+              assertThat(env.getProperty("app.db.write.maximum-pool-size", Integer.class))
                   .isEqualTo(5);
-              assertThat(env.getProperty("spring.datasource.hikari.minimum-idle", Integer.class))
-                  .isEqualTo(1);
+              assertThat(env.getProperty("app.db.write.minimum-idle", Integer.class)).isEqualTo(1);
               assertThat(env.getProperty("spring.jpa.open-in-view", Boolean.class)).isFalse();
               assertThat(env.getProperty("spring.jpa.hibernate.ddl-auto")).isEqualTo("none");
               assertThat(env.getProperty("spring.jpa.properties.hibernate.default_schema"))

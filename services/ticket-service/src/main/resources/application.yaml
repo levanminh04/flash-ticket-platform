@@ -1,18 +1,43 @@
 server:
   port: ${TICKET_SERVICE_PORT:8084}
 
+app:
+  db:
+    write:
+      jdbc-url: jdbc:postgresql://${PG_RW_HOST}:5432/${PG_DB}
+      username: ${PG_USER}
+      password: ${PG_PASSWORD}
+      maximum-pool-size: ${PG_WRITE_POOL_SIZE:5}
+      minimum-idle: 1
+      connection-timeout: 5000
+      auto-commit: true
+      transaction-isolation: TRANSACTION_READ_COMMITTED
+      schema: ticket_schema
+      connection-init-sql: SET ROLE ticket_owner
+      data-source-properties:
+        sslmode: require
+        targetServerType: primary
+    read:
+      jdbc-url: jdbc:postgresql://${PG_RO_HOST}:5432/${PG_DB}
+      username: ${PG_USER}
+      password: ${PG_PASSWORD}
+      maximum-pool-size: ${PG_READ_POOL_SIZE:2}
+      minimum-idle: 0
+      read-only: true
+      connection-timeout: 5000
+      auto-commit: true
+      transaction-isolation: TRANSACTION_READ_COMMITTED
+      schema: ticket_schema
+      connection-init-sql: SET ROLE ticket_owner
+      data-source-properties:
+        sslmode: require
+        targetServerType: secondary
+        connectTimeout: 5
+        socketTimeout: 5
+
 spring:
   application:
     name: ticket-service
-  datasource:
-    url: ${TICKET_DB_URL}
-    username: ${TICKET_DB_USERNAME:ticket_admin}
-    password: ${TICKET_DB_PASSWORD}
-    hikari:
-      connection-init-sql: SET ROLE ticket_owner
-      maximum-pool-size: 5
-      minimum-idle: 1
-      connection-timeout: 5000
   sql:
     init:
       mode: never
@@ -71,23 +96,6 @@ spring:
             - ${TICKET_KEYCLOAK_AUDIENCE:${KEYCLOAK_AUDIENCE:flash-ticket-api}}
 
 ticket:
-  list-replica:
-    enabled: ${TICKET_LIST_REPLICA_ENABLED:false}
-    probe-interval: ${TICKET_LIST_REPLICA_PROBE_INTERVAL:PT1S}
-    probe-query-timeout: ${TICKET_LIST_REPLICA_PROBE_QUERY_TIMEOUT:1}
-    max-sample-age: ${TICKET_LIST_REPLICA_MAX_SAMPLE_AGE:PT2S}
-    reader-transaction-timeout: ${TICKET_LIST_REPLICA_READER_TRANSACTION_TIMEOUT:5}
-    datasource:
-      jdbc-url: ${TICKET_LIST_REPLICA_JDBC_URL:}
-      username: ${TICKET_LIST_REPLICA_USERNAME:}
-      password: ${TICKET_LIST_REPLICA_PASSWORD:}
-      maximum-pool-size: 2
-      minimum-idle: 0
-      read-only: true
-      connection-timeout: 5000
-      data-source-properties:
-        connectTimeout: 5
-        socketTimeout: 5
   features:
     business-enabled: ${TICKET_BUSINESS_ENABLED:false}
     listeners-enabled: ${TICKET_LISTENERS_ENABLED:false}

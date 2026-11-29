@@ -1,5 +1,137 @@
 # Booking Service tests
 
+## Transaction read/write routing — local verification complete, 2026-11-28
+
+Current source replaces the historical reader whitelist/WAL admission mechanism
+with two Hikari pools and one lazy transaction router. A read-only transaction
+selects `readDs`; ordinary transactions and SQL outside a transaction select
+`writeDs`. An outer REQUIRED write transaction keeps nested reads on the writer.
+Five declared worker scan queries explicitly open ordinary transactions; a whole
+worker batch is not made transactional.
+
+The current cache policy supersedes the historical defaults below: availability
+2 seconds with `availability:v3:`, buyer orders 10 seconds with `buyer-orders:v3:`,
+reports 30 seconds. Hits do not extend payload expiry. Existing generation
+invalidation runs AFTER_COMMIT, but cannot prevent stale refill from a lagging
+replica. Neither TTL nor REPEATABLE_READ promises read-your-writes or bounds
+replica replay lag. Old deployment/image evidence below remains historical.
+
+Run with JDK21 and Docker, from the repository root, keeping Enforcer enabled:
+
+```powershell
+.\services\booking-service\mvnw.cmd -f services/booking-service/pom.xml -B -P integration verify
+```
+
+Focused selections (same JDK21, no Enforcer/test skips):
+
+```powershell
+.\services\booking-service\mvnw.cmd -f services/booking-service/pom.xml -B -Dtest=BookingDataSourceConfigTests,RuntimeConfigurationTests test
+```
+
+```powershell
+.\services\booking-service\mvnw.cmd -f services/booking-service/pom.xml -B -Dtest=AvailabilityCacheServiceTests,BuyerOrdersCacheServiceTests,SalesStatisticsCacheServiceTests,SalesSummaryCacheServiceTests,OrderControllerTests test
+```
+
+```powershell
+.\services\booking-service\mvnw.cmd -f services/booking-service/pom.xml -B -P integration -Dit.test=BookingChartReplicaRoutingIT verify
+```
+
+```powershell
+.\services\booking-service\mvnw.cmd -f services/booking-service/pom.xml -B -P integration -Dit.test=BookingCacheExpiryIT verify
+```
+
+The integration profile is required: bare verify does not run Failsafe.
+`BookingChartReplicaRoutingIT` uses a physical PostgreSQL16.15 primary/standby;
+its witness reads recovery status, backend PID and snapshot from the same bound
+JPA connection as business SQL. Raw fixture psql and a mocked routing datasource
+are not physical routing evidence. It covers read scopes, primary mutations and
+worker scans, nested transactions, paused replay and reader failures without
+writer retry. `BookingPersistenceIT` keeps real PostgreSQL17/RabbitMQ business,
+commit, lock and acknowledgement regressions; both pools point to its primary,
+so that suite alone cannot prove standby routing. `BookingCacheExpiryIT` uses
+real Redis7.4.11 PTTL and bounded expiry waits; service boundaries are mocked.
+
+Latest completed test run: `target/booking-schema-plan-final-verify.log`, **457
+unit/MVC + 177 integration tests passed**, zero failures/errors/skips. This
+includes all 161 persistence tests, 14 physical routing tests and two Redis expiry
+tests. D2 named deep-stub pool mocks fix the bootstrap smoke without removing its
+real Rabbit connection. The schema-upgrade fixture now evicts initialized pools
+on both read/write sides after DROP/ADD columns and during cleanup, preventing
+obsolete prepared plans; a not-yet-started pool needs no eviction. The focused
+schema test also passed independently (`booking-schema-plan-focused-retry.log`).
+
+That lifecycle still exited1 at Spotless: the original scoped formatter used an
+incorrect file filter and changed nothing. The corrected regex filter formatted
+only the 17 task files; whole-module `spotless:check` then passed (161 Java files).
+Fresh full lifecycle on formatted source completed successfully:
+`target/booking-routing-formatted-final-verify.log` records **457 unit/MVC +177 IT,
+zero failures/errors/skips, Spotless PASS, SpotBugs0, BUILD SUCCESS (exit0)**.
+No deployment, production freshness or capacity claim is made.
+
+### Release/config compatibility checks
+
+The Booking fixture invokes the real deploy script/embedded validator, plus the
+actual Booking pre-env guard and env-write block extracted from the workflow.
+Fake SSH executes only disposable local paths. The initial new-PG forward case
+failed against the old guard (`MISSING_SECRET_KEYS BOOKING_DB_PASSWORD`); it now
+passes. Cases cover five mandatory PG keys, optional pool5/2 defaults/budgets,
+cache2/10/30/v3, competing relaxed/JSON/JVM/CLI configuration, one-Pod/PDB policy,
+recreate marker/image/source mismatches, old/new digests, failure restore and
+immutable historical snapshot/baseline bytes. This harness uses a fake API and
+flock shim, so does not establish real lock contention, capacity or continuity.
+
+From the repository root:
+
+```powershell
+python -I .github/scripts/test-k8s-deploy.py --booking-only
+```
+
+```powershell
+python -I .github/scripts/test-k8s-deploy.py
+```
+
+```powershell
+bash .github/scripts/test-k8s-deploy-routing.sh
+```
+
+```powershell
+python -I .github/scripts/test-k8s-discovery.py
+```
+
+```powershell
+python -I .github/scripts/test-k8s-rollout-hooks.py
+```
+
+```powershell
+bash -n deploy/scripts/deploy-k8s-service.sh
+```
+
+Local Windows Git Bash lacks jq. Routing regression was run with the existing
+Ubuntu WSL bash/git/jq, without installing anything or modifying application
+configuration. It passed; discovery17 and all rollout hooks passed. Booking-only
+deploy fixture passed, including expanded sourceSha/SSH-order/infra assertions.
+The final full suite completed **exit0, seven of seven groups passed** (generic,
+Frontend, Assistant, Booking, Event, Ticket, Payment), recorded in
+`target/booking-full-deploy-reviewed.log`. Release source fingerprints remained
+unchanged after completion (`target/booking-release-tested-source.json`).
+Release evidence: `target/booking-deploy-{red,green-retry,review-final,routing}.log`,
+`target/booking-{discovery,rollout-hooks,full-deploy-final,full-deploy-reviewed}.log`.
+
+All four implementation-plan tasks are complete within their local scope.
+Whole-change review was a self-review (no subagent tool), weaker than an
+independent review. No new dependency, endpoint, runtime env/Secret, port,
+production schema/ACL/HBA or datastore topology change was made by this task;
+preexisting dirty business/DDL work is not attributed to this refactor. No
+Booking commit/push/PR/deployment was performed. Production connectivity,
+permissions/TLS, capacity and load/freshness acceptance remain outside this scope.
+
+CI runs `-P integration verify` only for Booking; Ticket's existing physical
+fixture preparation, three IT selection, cleanup and port mapping are preserved.
+First migration must build/publish the verified JAR and deploy its exact digest;
+recreate cannot migrate a legacy image by overwriting its env-file. Rollback
+restores exact saved image/config/Secret/HPA/PDB, including old cache/routing
+semantics; contract metadata is not independent OCI attestation.
+
 ## Availability Redis cache — 2026-11-04
 
 Implemented the approved spec v0.4 / plan v0.1 on branch

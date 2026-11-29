@@ -43,7 +43,9 @@ class TicketInfrastructureTests {
                   RabbitAutoConfiguration.class,
                   JacksonAutoConfiguration.class,
                   DataSourceAutoConfiguration.class))
-          .withUserConfiguration(MessagingScan.class)
+          .withUserConfiguration(
+              MessagingScan.class,
+              com.flashticket.ticket_service.config.TicketDataSourceConfig.class)
           .withInitializer(
               context -> {
                 var sources = context.getEnvironment().getPropertySources();
@@ -51,11 +53,11 @@ class TicketInfrastructureTests {
                     new MapPropertySource(
                         "isolated-endpoints",
                         Map.ofEntries(
-                            Map.entry(
-                                "TICKET_DB_URL",
-                                "jdbc:postgresql://127.0.0.1:1/ticket_db?currentSchema=ticket_schema"),
-                            Map.entry("TICKET_DB_USERNAME", "ticket_admin"),
-                            Map.entry("TICKET_DB_PASSWORD", "test-only-password"),
+                            Map.entry("PG_RW_HOST", "writer.fixture"),
+                            Map.entry("PG_RO_HOST", "reader.fixture"),
+                            Map.entry("PG_DB", "ticket_test_c1"),
+                            Map.entry("PG_USER", "fixture"),
+                            Map.entry("PG_PASSWORD", "test-only-password"),
                             Map.entry("RABBITMQ_HOST", "127.0.0.1"),
                             Map.entry("RABBITMQ_PORT", "1"),
                             Map.entry("RABBITMQ_USERNAME", "test-only-user"),
@@ -98,11 +100,14 @@ class TicketInfrastructureTests {
   }
 
   @Test
-  void databasePoolUsesExistingOwnerWithoutOpeningAConnection() {
+  void databasePoolsUseExistingOwnerWithoutOpeningConnections() {
     runner.run(
         context -> {
           assertThat(context).hasNotFailed();
-          var pool = context.getBean(HikariDataSource.class);
+          var pool = context.getBean("writeDs", HikariDataSource.class);
+          var reader = context.getBean("readDs", HikariDataSource.class);
+          assertThat(reader.getMaximumPoolSize()).isEqualTo(2);
+          assertThat(reader.isRunning()).isFalse();
           assertThat(pool.getConnectionInitSql()).isEqualTo("SET ROLE ticket_owner");
           assertThat(pool.getMaximumPoolSize()).isEqualTo(5);
           assertThat(pool.getMinimumIdle()).isEqualTo(1);

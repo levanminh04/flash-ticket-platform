@@ -1,37 +1,39 @@
 server:
   port: ${BOOKING_SERVICE_PORT:8082}
 
+app:
+  db:
+    write:
+      jdbc-url: jdbc:postgresql://${PG_RW_HOST}:5432/${PG_DB}?sslmode=require&targetServerType=primary
+      username: ${PG_USER}
+      password: ${PG_PASSWORD}
+      connection-init-sql: SET ROLE booking_owner
+      maximum-pool-size: ${PG_WRITE_POOL_SIZE:5}
+      minimum-idle: 1
+      connection-timeout: 30000
+    read:
+      jdbc-url: jdbc:postgresql://${PG_RO_HOST}:5432/${PG_DB}?sslmode=require&targetServerType=secondary
+      username: ${PG_USER}
+      password: ${PG_PASSWORD}
+      connection-init-sql: SET ROLE booking_owner
+      maximum-pool-size: ${PG_READ_POOL_SIZE:2}
+      minimum-idle: 0
+      connection-timeout: 5000
+      read-only: true
+
 booking:
   availability-cache:
-    ttl: ${BOOKING_AVAILABILITY_CACHE_TTL:PT15M}
-    key-prefix: ${BOOKING_AVAILABILITY_CACHE_KEY_PREFIX:flash-ticket:dev:booking:availability:v2:}
+    ttl: ${BOOKING_AVAILABILITY_CACHE_TTL:PT2S}
+    key-prefix: ${BOOKING_AVAILABILITY_CACHE_KEY_PREFIX:flash-ticket:dev:booking:availability:v3:}
   sales-summary-cache:
     ttl: ${BOOKING_SALES_SUMMARY_CACHE_TTL:PT30S}
     key-prefix: ${BOOKING_SALES_SUMMARY_CACHE_KEY_PREFIX:flash-ticket:dev:booking:sales-summary:v1:}
   sales-statistics-cache:
     ttl: ${BOOKING_SALES_STATISTICS_CACHE_TTL:PT30S}
     key-prefix: ${BOOKING_SALES_STATISTICS_CACHE_KEY_PREFIX:flash-ticket:dev:booking:sales-statistics:v1:}
-  sales-organizer-report-replica:
-    enabled: ${BOOKING_SALES_ORGANIZER_REPORT_REPLICA_ENABLED:false}
-  sales-event-report-replica:
-    enabled: ${BOOKING_SALES_EVENT_REPORT_REPLICA_ENABLED:false}
-  sales-chart-replica:
-    enabled: ${BOOKING_SALES_CHART_REPLICA_ENABLED:false}
-    probe-interval: ${BOOKING_SALES_CHART_REPLICA_PROBE_INTERVAL}
-    probe-query-timeout: ${BOOKING_SALES_CHART_REPLICA_PROBE_QUERY_TIMEOUT}
-    max-sample-age: ${BOOKING_SALES_CHART_REPLICA_MAX_SAMPLE_AGE}
-    reader-transaction-timeout: ${BOOKING_SALES_CHART_REPLICA_READER_TRANSACTION_TIMEOUT}
-    datasource:
-      jdbc-url: ${BOOKING_SALES_CHART_REPLICA_JDBC_URL}
-      username: ${BOOKING_SALES_CHART_REPLICA_USERNAME}
-      password: ${BOOKING_SALES_CHART_REPLICA_PASSWORD}
-      read-only: true
-      minimum-idle: 0
-      maximum-pool-size: 2
-      connection-timeout: 5000
   buyer-orders-cache:
-    ttl: ${BOOKING_BUYER_ORDERS_CACHE_TTL:PT24H}
-    key-prefix: ${BOOKING_BUYER_ORDERS_CACHE_KEY_PREFIX:flash-ticket:dev:booking:buyer-orders:v2:}
+    ttl: ${BOOKING_BUYER_ORDERS_CACHE_TTL:PT10S}
+    key-prefix: ${BOOKING_BUYER_ORDERS_CACHE_KEY_PREFIX:flash-ticket:dev:booking:buyer-orders:v3:}
   event-cancellation:
     enabled: true
     poll-interval: PT5S
@@ -57,14 +59,6 @@ spring:
     scheduling:
       pool:
         size: 2
-  datasource:
-    url: ${BOOKING_DB_URL}
-    username: ${BOOKING_DB_USERNAME:booking_admin}
-    password: ${BOOKING_DB_PASSWORD}
-    hikari:
-      connection-init-sql: SET ROLE booking_owner
-      maximum-pool-size: 5
-      minimum-idle: 1
   jpa:
     open-in-view: false
     hibernate:

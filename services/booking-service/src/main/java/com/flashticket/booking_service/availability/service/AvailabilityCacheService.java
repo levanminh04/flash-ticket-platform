@@ -23,10 +23,10 @@ public class AvailabilityCacheService {
   private final RedisService redisService;
   private final JsonMapper jsonMapper;
 
-  @Value("${booking.availability-cache.ttl:PT15M}")
+  @Value("${booking.availability-cache.ttl:PT2S}")
   private Duration cacheTtl;
 
-  @Value("${booking.availability-cache.key-prefix:flash-ticket:dev:booking:availability:v2:}")
+  @Value("${booking.availability-cache.key-prefix:flash-ticket:dev:booking:availability:v3:}")
   private String keyPrefix;
 
   public Availability getAvailability(UUID eventId) {

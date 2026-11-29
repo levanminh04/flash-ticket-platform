@@ -41,6 +41,7 @@ public interface OrderRepository extends JpaRepository<Order, UUID> {
                                  com.flashticket.booking_service.enums.OrderState.CANCELLED)
       order by r.eventId asc, r.order.id asc
       """)
+  @org.springframework.transaction.annotation.Transactional
   List<EventCancellationCandidate> findEventCancellationCandidates(Pageable pageable);
 
   @Query(
@@ -60,6 +61,7 @@ public interface OrderRepository extends JpaRepository<Order, UUID> {
         and (r.eventId > :afterEventId or r.order.id > :afterOrderId)
       order by r.eventId asc, r.order.id asc
       """)
+  @org.springframework.transaction.annotation.Transactional
   List<EventCancellationCandidate> findEventCancellationCandidatesAfter(
       @Param("afterEventId") UUID afterEventId,
       @Param("afterOrderId") UUID afterOrderId,
@@ -72,6 +74,7 @@ public interface OrderRepository extends JpaRepository<Order, UUID> {
       where o.lifecycleState = :state and o.expiresAt <= :cutoff
       order by o.expiresAt asc, o.id asc
       """)
+  @org.springframework.transaction.annotation.Transactional
   List<ExpiredOrderCandidate> findExpiredOrderCandidates(
       @Param("state") OrderState state, @Param("cutoff") Instant cutoff, Pageable pageable);
 
@@ -84,6 +87,7 @@ public interface OrderRepository extends JpaRepository<Order, UUID> {
         and (o.expiresAt > :afterExpiresAt or o.id > :afterOrderId)
       order by o.expiresAt asc, o.id asc
       """)
+  @org.springframework.transaction.annotation.Transactional
   List<ExpiredOrderCandidate> findExpiredOrderCandidatesAfter(
       @Param("state") OrderState state,
       @Param("cutoff") Instant cutoff,

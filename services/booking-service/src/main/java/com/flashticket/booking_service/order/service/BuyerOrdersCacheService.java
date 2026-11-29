@@ -26,10 +26,10 @@ public class BuyerOrdersCacheService {
   private final RedisService redisService;
   private final JsonMapper jsonMapper;
 
-  @Value("${booking.buyer-orders-cache.ttl:PT24H}")
+  @Value("${booking.buyer-orders-cache.ttl:PT10S}")
   private Duration cacheTtl;
 
-  @Value("${booking.buyer-orders-cache.key-prefix:flash-ticket:dev:booking:buyer-orders:v2:}")
+  @Value("${booking.buyer-orders-cache.key-prefix:flash-ticket:dev:booking:buyer-orders:v3:}")
   private String keyPrefix;
 
   public OrderPage getOrders(String buyerSubject, OrderState state, int page, int size) {

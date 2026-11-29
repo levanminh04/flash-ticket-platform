@@ -199,11 +199,38 @@ jobs:
           esac
           [[ $image =~ ^[a-z0-9./-]+@sha256:[a-f0-9]{64}$ ]]
 
+          # BOOKING_DATABASE_PRE_ENV_BEGIN
+          if [[ $SERVICE == booking-service && $RUNTIME == k8s && $MODE == recreate ]]; then
+            # TrÆ°á»›c khi overwrite env-file: legacy image pháº£i build láº¡i, khÃ´ng Ä‘Æ°á»£c recreate báº±ng PG_*.
+            # shellcheck disable=SC2029
+            ssh "${opts[@]}" "$dest" "python3 - '$APP_ROOT' '$image'" <<'PY_BOOKING'
+          import json, pathlib, re, sys
+          try:
+              root = pathlib.Path(sys.argv[1]) / 'state/k8s'
+              image = sys.argv[2]
+              current = (root / 'booking-service/current').read_text().strip()
+              assert re.fullmatch('[0-9]+-[a-f0-9]{12}-[0-9]+', current)
+              snapshot = root / 'booking-service' / current
+              saved = json.loads((snapshot / 'booking-database-contract.json').read_text())
+              deployment = json.loads((snapshot / 'deployment.json').read_text())
+              secret = json.loads((snapshot / 'secret-env.json').read_text())['data']
+              assert saved.get('format') == 'booking-tx-ro-v1'
+              assert re.fullmatch('[a-f0-9]{40}', saved.get('sourceSha', ''))
+              assert saved.get('image') == image == (root / 'booking-service.current').read_text().strip() == (snapshot / 'image').read_text().strip()
+              assert deployment['spec']['template']['spec']['containers'][0]['image'] == image
+              assert deployment['spec']['template']['metadata']['annotations']['flash-ticket/release'] == current
+              assert all(secret.get(key) for key in ('PG_RW_HOST', 'PG_RO_HOST', 'PG_DB', 'PG_USER', 'PG_PASSWORD'))
+          except (OSError, ValueError, KeyError, TypeError, AssertionError):
+              sys.exit('BOOKING_DATABASE_REBUILD_REQUIRED')
+          PY_BOOKING
+          fi
+
           if [[ $KIND == maven && ( $MODE == build-and-deploy || $MODE == recreate ) ]]; then
             [[ -n $ENV_SECRET ]] || { echo "DEPLOY_REJECTED MISSING_ENV_SECRET $SERVICE"; exit 1; }
             # shellcheck disable=SC2029
             printf '%s\n' "$ENV_SECRET" | ssh "${opts[@]}" "$dest" "umask 077; mkdir -p '$APP_ROOT/env' && cat > '$APP_ROOT/env/$SERVICE.env.tmp' && chmod 600 '$APP_ROOT/env/$SERVICE.env.tmp' && mv -f '$APP_ROOT/env/$SERVICE.env.tmp' '$APP_ROOT/env/$SERVICE.env'"
           fi
+          # BOOKING_DATABASE_ENV_END
 
           if [[ $RUNTIME == k8s ]]; then
             release="$APP_ROOT/releases/$GITHUB_SHA"

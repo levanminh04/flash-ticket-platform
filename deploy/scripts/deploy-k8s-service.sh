@@ -195,7 +195,7 @@ PY
       # HPA có thể đổi trong lúc rollout; final gate không dùng snapshot live cũ.
       kubectl -n "$namespace" get hpa "$service" -o json > "$revision/ticket-live-hpa.json" || return 1
     fi
-    if [[ $service == payment-service && -f $revision/pdb.json ]]; then
+    if [[ ( $service == booking-service || $service == payment-service ) && -f $revision/pdb.json ]]; then
       # Đọc lại cuối vòng: HPA/PDB có thể đổi trong lúc đợi rollout/registry.
       kubectl -n "$namespace" get hpa "$service" -o json > "$revision/hpa-live.json" || return 1
       kubectl -n "$namespace" get pdb "$service" -o json > "$revision/pdb-live.json" || return 1
@@ -342,6 +342,22 @@ for line in pathlib.Path(env_file).read_text(encoding='utf-8-sig').splitlines():
         continue
     key, separator, value = line.removeprefix('export ').partition('=')
     key = key.strip()
+    if separator and service == 'ticket-service':
+        normalized = re.sub('[^a-z0-9]', '', key.lower())
+        if normalized.startswith('ticketlistreplica') or normalized in ('ticketdburl', 'ticketdbusername', 'ticketdbpassword', 'ticketdockerdburl'):
+            sys.exit('RETIRED_TICKET_DB_KEYS')
+        if normalized.startswith(('appdb', 'springdatasource', 'springconfig', 'springprofiles', 'springapplicationjson')) or normalized in ('javatooloptions', 'javaoptions', 'jdkjavaoptions', 'javaopts', 'ticketjavaoptions'):
+            sys.exit('INVALID_TICKET_DB_SOURCE')
+    if separator and service == 'booking-service':
+        normal = re.sub('[^a-z0-9]', '', key.lower())
+        if normal.startswith(('bookingdb', 'bookingdockerdb', 'bookingsaleschartreplica', 'bookingsalesorganizerreportreplica', 'bookingsaleseventreportreplica')):
+            sys.exit('RETIRED_BOOKING_DB_KEYS')
+        if (normal.startswith(('appdb', 'springdatasource', 'springconfig', 'springprofiles', 'springapplicationjson', 'springjpa', 'springjackson'))
+                or normal in ('javatooloptions', 'javaoptions', 'jdkjavaoptions', 'javaopts', 'bookingjavaoptions', 'bookingddlauto')
+                or (normal.startswith('pg') and normal in {re.sub('[^a-z0-9]', '', name.lower()) for name in ('PG_RW_HOST', 'PG_RO_HOST', 'PG_DB', 'PG_USER', 'PG_PASSWORD', 'PG_WRITE_POOL_SIZE', 'PG_READ_POOL_SIZE')} and key not in allowed)):
+            sys.exit('INVALID_BOOKING_DB_SOURCE')
+        if normal.startswith(('bookingavailabilitycache', 'bookingbuyerorderscache', 'bookingsalesstatisticscache', 'bookingsalessummarycache')) and key not in allowed:
+            sys.exit('INVALID_BOOKING_CACHE_POLICY')
     if separator and service == 'payment-service' and (key.startswith('PAYMENT_REPORT_REPLICA_') or key in ('PAYMENT_DB_URL', 'PAYMENT_DB_USERNAME', 'PAYMENT_DB_PASSWORD', 'PAYMENT_DOCKER_DB_URL', 'SPRING_DATASOURCE_URL')):
         sys.exit('RETIRED_PAYMENT_DB_KEYS')
     if separator and service == 'event-service' and (key.startswith('EVENT_READ_REPLICA_') or key in ('EVENT_DB_URL', 'EVENT_DB_USERNAME', 'EVENT_DB_PASSWORD', 'SPRING_DATASOURCE_URL')):
@@ -350,11 +366,6 @@ for line in pathlib.Path(env_file).read_text(encoding='utf-8-sig').splitlines():
         value = value.strip()
         if value[:1] in ('"', "'") and value[-1:] == value[:1]:
             value = value[1:-1]
-        if service == 'booking-service' and key in (
-                'BOOKING_SALES_CHART_REPLICA_ENABLED',
-                'BOOKING_SALES_ORGANIZER_REPORT_REPLICA_ENABLED',
-                'BOOKING_SALES_EVENT_REPORT_REPLICA_ENABLED') and value not in ('true', 'false'):
-            sys.exit('INVALID_BOOKING_READER_FLAG')
         if service == 'ticket-service' and key == 'TICKET_LIST_REPLICA_ENABLED' and value not in ('true', 'false'):
             sys.exit('INVALID_TICKET_READER_FLAG')
         if value:
@@ -399,139 +410,157 @@ PY
 fi
 target="$revision_root/$revision"
 if [[ $service == booking-service ]]; then
-  python3 - "$target" "$previous" "$mode" <<'PY'
-import base64, binascii, json, pathlib, re, sys, urllib.parse
+  # Contract kiá»ƒm láº¡i dÆ°á»›i global lock; khÃ´ng dÃ¹ng env-file má»›i Ä‘á»ƒ restore snapshot cÅ©.
+  python3 - "$target" "$previous" "$mode" "$image" "$sha" <<'PY'
+import base64, binascii, json, pathlib, re, sys
 
 target = pathlib.Path(sys.argv[1])
-current, mode = sys.argv[2:]
-prefix = 'BOOKING_SALES_CHART_REPLICA_'
-flag = prefix + 'ENABLED'
-flags = (flag, 'BOOKING_SALES_ORGANIZER_REPORT_REPLICA_ENABLED', 'BOOKING_SALES_EVENT_REPORT_REPLICA_ENABLED')
+current, mode, requested_image, source_sha = sys.argv[2:]
+pg_keys = {'PG_RW_HOST', 'PG_RO_HOST', 'PG_DB', 'PG_USER', 'PG_PASSWORD', 'PG_WRITE_POOL_SIZE', 'PG_READ_POOL_SIZE'}
+cache_policy = {
+    'BOOKING_AVAILABILITY_CACHE_TTL': 'PT2S', 'BOOKING_BUYER_ORDERS_CACHE_TTL': 'PT10S',
+    'BOOKING_SALES_STATISTICS_CACHE_TTL': 'PT30S', 'BOOKING_SALES_SUMMARY_CACHE_TTL': 'PT30S',
+}
 
 
-def load(revision, file):
-    return json.loads((revision / file).read_text(encoding='utf-8'))
+def load(root, name):
+    return json.loads((root / name).read_text(encoding='utf-8'))
 
 
-def enabled(secret, key=flag):
-    value = secret.get(key, 'ZmFsc2U=')  # base64 of false
-    setting = base64.b64decode(value, validate=True)
-    if setting not in (b'true', b'false'):
-        sys.exit('INVALID_BOOKING_READER_FLAG')
-    return setting == b'true'
+def normalized(value):
+    return re.sub('[^a-z0-9]', '', value.lower())
 
 
-def writer_revision(revision, pilot):
-    expected = ('image', 'deployment.json', 'service.json', 'configmap.json', 'secret-env.json', 'hpa.json', 'pdb.json')
-    if not all((revision / file).is_file() and (pilot / file).is_file() for file in expected):
-        return False
-    deployment = load(revision, 'deployment.json')['spec']['template']
-    config = load(revision, 'configmap.json')
-    pilot_pod = load(pilot, 'deployment.json')['spec']['template']['spec']
-    image = (revision / 'image').read_text().strip()
-    return (not any(enabled(load(revision, 'secret-env.json')['data'], key) for key in flags)
-            and not any(key in config.get('data', {}) for key in flags)
-            and not any(v.get('name') in flags for v in deployment['spec']['containers'][0].get('env', []))
-            and deployment['metadata']['annotations'].get('flash-ticket/release') == revision.name
-            and deployment['spec']['containers'][0]['image'] == image == pilot_pod['containers'][0]['image']
-            and image == (pilot / 'image').read_text().strip()
-            and deployment['spec'].get('affinity') == pilot_pod.get('affinity')
-            and deployment['spec'].get('nodeName') == pilot_pod.get('nodeName')
-            and deployment['spec'].get('nodeSelector') == pilot_pod.get('nodeSelector')
-            and load(revision, 'hpa.json')['spec'].get('minReplicas') == 2
-            and load(revision, 'hpa.json')['spec'].get('maxReplicas') == 2
-            and load(revision, 'hpa.json')['spec'] == load(pilot, 'hpa.json')['spec']
-            and load(revision, 'pdb.json')['spec'] == load(pilot, 'pdb.json')['spec']
-            and all(load(revision, resource)['metadata'].get(key) == load(pilot, resource)['metadata'].get(key)
-                    for resource in ('hpa.json', 'pdb.json') for key in ('name', 'namespace')))
+def contract(root, image):
+    saved = load(root, 'booking-database-contract.json')
+    deployment = load(root, 'deployment.json')
+    if (saved.get('format') != 'booking-tx-ro-v1' or saved.get('image') != image
+            or not re.fullmatch('[a-f0-9]{40}', saved.get('sourceSha', ''))
+            or (root / 'image').read_text().strip() != image
+            or deployment['spec']['template']['spec']['containers'][0]['image'] != image
+            or deployment['spec']['template']['metadata']['annotations'].get('flash-ticket/release') != root.name
+            or not {'PG_RW_HOST', 'PG_RO_HOST', 'PG_DB', 'PG_USER', 'PG_PASSWORD'}.issubset(load(root, 'secret-env.json')['data'])):
+        sys.exit('BOOKING_DATABASE_REBUILD_REQUIRED')
+    return saved
 
 
 try:
+    required_files = ('image', 'deployment.json', 'configmap.json', 'secret-env.json', 'service.json')
+    if any(not (target / name).is_file() for name in required_files):
+        sys.exit('INVALID_BOOKING_DB_CONFIG')
+    deployment = load(target, 'deployment.json')
+    pod = deployment['spec']['template']['spec']
+    container = pod['containers'][0]
+    image = (target / 'image').read_text().strip()
+    if (image != requested_image or container.get('image') != image
+            or deployment['spec']['template']['metadata'].get('annotations', {}).get('flash-ticket/release') != target.name):
+        sys.exit('INVALID_BOOKING_DB_CONFIG')
+    config = load(target, 'configmap.json').get('data', {})
     secret = load(target, 'secret-env.json')['data']
-    use_reader = enabled(secret)
-    config = load(target, 'configmap.json')
-    pod = load(target, 'deployment.json')['spec']['template']['spec']
-    # Ba flag chỉ được lấy từ Secret revision, không bị override bởi nguồn khác.
-    settings = {key: enabled(secret, key) for key in flags}
-    if any(settings[key] for key in flags[1:]) and not use_reader:
-        sys.exit('BOOKING_READER_BASE_REQUIRED')
-    if any(key in config.get('data', {}) for key in flags) or any(v.get('name') in flags for v in pod['containers'][0].get('env', [])):
-        sys.exit('INVALID_BOOKING_READER_FLAG_SOURCE')
-    hpa = load(target, 'hpa.json')['spec'] if (target / 'hpa.json').is_file() else {}
-    affinity = pod.get('affinity', {})
+    new_format = mode != 'rollback' or bool(pg_keys.intersection(secret)) or (target / 'booking-database-contract.json').exists()
+    if new_format:
+        values = {key: base64.b64decode(value, validate=True).decode('utf-8') for key, value in secret.items()}
+        if any(not values.get(key) for key in ('PG_RW_HOST', 'PG_RO_HOST', 'PG_DB', 'PG_USER', 'PG_PASSWORD')):
+            sys.exit('MISSING_SECRET_KEYS BOOKING_DATABASE')
+        for key in values:
+            key_normal = normalized(key)
+            if key_normal.startswith(('bookingdb', 'bookingdockerdb', 'bookingsaleschartreplica', 'bookingsalesorganizerreportreplica', 'bookingsaleseventreportreplica')):
+                sys.exit('RETIRED_BOOKING_DB_KEYS')
+        for key, ceiling in (('PG_WRITE_POOL_SIZE', 5), ('PG_READ_POOL_SIZE', 2)):
+            value = values.get(key, str(ceiling))
+            if not re.fullmatch('[1-9][0-9]*', value) or int(value) > ceiling:
+                sys.exit('INVALID_BOOKING_DB_POOL')
+        if (any(len(values[key]) > 253 or any(not re.fullmatch(r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?', label)
+                for label in values[key].split('.')) for key in ('PG_RW_HOST', 'PG_RO_HOST'))
+                or values['PG_RW_HOST'].lower() == values['PG_RO_HOST'].lower()
+                or not re.fullmatch('[A-Za-z_][A-Za-z0-9_]*', values['PG_DB'])
+                or not values['PG_USER'].strip() or re.search(r'[\s\x00-\x1f]', values['PG_USER'])):
+            sys.exit('INVALID_BOOKING_DB_ENDPOINT')
+        for key, expected in cache_policy.items():
+            if key in values and values[key] != expected:
+                sys.exit('INVALID_BOOKING_CACHE_POLICY')
+        for key, suffix in (('BOOKING_AVAILABILITY_CACHE_KEY_PREFIX', ':availability:v3:'), ('BOOKING_BUYER_ORDERS_CACHE_KEY_PREFIX', ':buyer-orders:v3:')):
+            if key in values and (not values[key].endswith(suffix) or re.search(r'[\s\x00-\x1f]', values[key])):
+                sys.exit('INVALID_BOOKING_CACHE_POLICY')
+        expected_sources = [{'configMapRef': {'name': 'booking-service-config'}}, {'secretRef': {'name': 'booking-service-secret'}}]
+        if container.get('envFrom') != expected_sources:
+            sys.exit('INVALID_BOOKING_DB_SOURCE')
+        forbidden = ('appdb', 'springdatasource', 'springconfig', 'springprofiles', 'springjpa', 'springjackson',
+                     'bookingdb', 'bookingdockerdb', 'bookingsaleschartreplica', 'bookingsalesorganizerreportreplica',
+                     'bookingsaleseventreportreplica', 'bookingavailabilitycache', 'bookingbuyerorderscache',
+                     'bookingsalesstatisticscache', 'bookingsalessummarycache', 'bookingddlauto')
+        protected = {normalized(key) for key in pg_keys}
+        jvm_keys = {'javatooloptions', 'javaoptions', 'jdkjavaoptions', 'javaopts', 'bookingjavaoptions'}
+        entries = [*config.items(), *((v.get('name', ''), v.get('value', '')) for v in container.get('env', [])),
+                   *((key, value) for key, value in values.items() if key not in pg_keys and key not in cache_policy and not key.endswith('_CACHE_KEY_PREFIX'))]
+        for key, value in entries:
+            normal = normalized(key)
+            if key == 'BOOKING_DDL_AUTO' and value == 'none':
+                continue
+            if normal in protected or normal.startswith(forbidden):
+                sys.exit('INVALID_BOOKING_DB_SOURCE')
+            if normal == 'springapplicationjson':
+                pending = [('', json.loads(value))]
+                while pending:
+                    parent, node = pending.pop()
+                    if isinstance(node, dict):
+                        for name, child in node.items():
+                            joined = parent + normalized(name)
+                            if joined in protected or joined.startswith(forbidden):
+                                sys.exit('INVALID_BOOKING_DB_SOURCE')
+                            pending.append((joined, child))
+                    elif isinstance(node, list):
+                        pending.extend((parent, child) for child in node)
+            if normal in jvm_keys and any(token in normalized(value) for token in (*forbidden, *protected, 'springapplicationjson')):
+                sys.exit('INVALID_BOOKING_DB_SOURCE')
+        if any(token in normalized(value) for value in [*container.get('command', []), *container.get('args', [])]
+               for token in (*forbidden, *protected, 'springapplicationjson')):
+            sys.exit('INVALID_BOOKING_DB_SOURCE')
+        if mode == 'rollback':
+            contract(target, image)
+        elif mode == 'recreate':
+            try:
+                if not re.fullmatch('[0-9]+-[a-f0-9]{12}-[0-9]+', current):
+                    sys.exit('BOOKING_DATABASE_REBUILD_REQUIRED')
+                saved = contract(target.parent / current, image)
+                if (target.parent.parent / 'booking-service.current').read_text().strip() != image:
+                    sys.exit('BOOKING_DATABASE_REBUILD_REQUIRED')
+            except (OSError, ValueError, KeyError, TypeError):
+                sys.exit('BOOKING_DATABASE_REBUILD_REQUIRED')
+            source_sha = saved['sourceSha']
+        # Forward revisions need canonical one-Pod/PDB profile. Legacy rollback keeps its own profile.
+    else:
+        if not secret.get('BOOKING_DB_PASSWORD') or not config.get('BOOKING_DB_URL') or not config.get('BOOKING_DB_USERNAME'):
+            sys.exit('INVALID_BOOKING_LEGACY_SNAPSHOT')
+        for key, value in secret.items():
+            if key.endswith('_REPLICA_ENABLED') and base64.b64decode(value, validate=True) not in (b'true', b'false'):
+                sys.exit('INVALID_BOOKING_LEGACY_SNAPSHOT')
     has_pdb = (target / 'pdb.json').is_file()
-    if has_pdb or 'podAntiAffinity' in affinity or hpa.get('minReplicas') == 2 or use_reader:
-        # Một Pod chỉ là chế độ writer-only tạm; reader vẫn cần baseline HA2.
-        if (not has_pdb or hpa.get('minReplicas') not in (1, 2)
-                or hpa.get('maxReplicas') != hpa.get('minReplicas')
-                or (any(settings.values()) and hpa.get('minReplicas') != 2)):
-            sys.exit('INVALID_BOOKING_POD_HA')
-        pdb = load(target, 'pdb.json')
+    hpa = load(target, 'hpa.json') if (target / 'hpa.json').exists() else {}
+    profile = hpa.get('spec', {})
+    if new_format or has_pdb:
+        desired = profile.get('minReplicas')
         selector = {'matchLabels': {'app.kubernetes.io/name': 'booking-service'}}
-        rules = affinity.get('podAntiAffinity', {}).get('requiredDuringSchedulingIgnoredDuringExecution', [])
-        if (pdb.get('apiVersion') != 'policy/v1' or pdb.get('kind') != 'PodDisruptionBudget'
-                or pdb['metadata'].get('name') != 'booking-service' or pdb['metadata'].get('namespace') != 'flash-ticket'
-                or pdb['spec'].get('minAvailable') != 1 or 'maxUnavailable' in pdb['spec']
-                or pdb['spec'].get('selector') != selector or pod.get('nodeName') or pod.get('nodeSelector')
-                or 'nodeAffinity' in affinity
-                or hpa.get('scaleTargetRef', {}).get('name') != 'booking-service'
-                or hpa.get('scaleTargetRef', {}).get('kind') != 'Deployment'
-                or not any(r.get('topologyKey') == 'kubernetes.io/hostname' and r.get('labelSelector') == selector
-                           and r.get('namespaces', ['flash-ticket']) == ['flash-ticket']
-                           and not r.get('matchLabelKeys') and not r.get('namespaceSelector') for r in rules)):
+        pdb = load(target, 'pdb.json') if has_pdb else {}
+        rule = {'labelSelector': selector, 'namespaces': ['flash-ticket'], 'topologyKey': 'kubernetes.io/hostname'}
+        if (not has_pdb or desired not in ((1,) if new_format else (1, 2)) or profile.get('maxReplicas') != desired
+                or hpa.get('apiVersion') != 'autoscaling/v2' or hpa.get('kind') != 'HorizontalPodAutoscaler'
+                or hpa.get('metadata', {}).get('name') != 'booking-service' or hpa['metadata'].get('namespace') != 'flash-ticket'
+                or profile.get('scaleTargetRef') != {'apiVersion': 'apps/v1', 'kind': 'Deployment', 'name': 'booking-service'}
+                or pdb.get('apiVersion') != 'policy/v1' or pdb.get('kind') != 'PodDisruptionBudget'
+                or pdb.get('metadata', {}).get('name') != 'booking-service' or pdb['metadata'].get('namespace') != 'flash-ticket'
+                or pdb.get('spec') != {'minAvailable': 1, 'selector': selector}
+                or pod.get('nodeName') or pod.get('nodeSelector') or pod.get('affinity', {}).get('nodeAffinity')
+                or pod.get('affinity', {}).get('podAntiAffinity', {}).get('requiredDuringSchedulingIgnoredDuringExecution') != [rule]):
             sys.exit('INVALID_BOOKING_POD_HA')
-    if mode == 'rollback':
-        if use_reader:
-            sys.exit('BOOKING_ROLLBACK_REQUIRES_WRITER_REVISION')
-    elif use_reader:
-        keys = ('JDBC_URL', 'USERNAME', 'PASSWORD', 'PROBE_INTERVAL', 'PROBE_QUERY_TIMEOUT',
-                'MAX_SAMPLE_AGE', 'READER_TRANSACTION_TIMEOUT')
-        missing = [prefix + key for key in keys if not secret.get(prefix + key)]
-        if missing:
-            sys.exit('MISSING_BOOKING_READER_KEYS ' + ','.join(missing))
-        jdbc = base64.b64decode(secret[prefix + 'JDBC_URL'], validate=True).decode('utf-8')
-        try:
-            url = urllib.parse.urlsplit(jdbc.removeprefix('jdbc:'))
-            params = urllib.parse.parse_qsl(url.query, strict_parsing=True, keep_blank_values=True)
-            required = {'sslmode': 'require', 'targetServerType': 'secondary'}
-            if (not jdbc.startswith('jdbc:postgresql://') or re.search(r'[\s\x00-\x1f#]', jdbc)
-                    or not re.fullmatch(r'[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?:5432', url.netloc)
-                    or url.path != '/booking_db' or len(params) != len(required) or dict(params) != required):
-                raise ValueError
-        except ValueError:
-            sys.exit('INVALID_BOOKING_READER_URL')
-        if not current:
-            sys.exit('BOOKING_WRITER_REVISION_REQUIRED')
-        active = target.parent / current
-        baseline = current
-        if enabled(load(active, 'secret-env.json')['data']):
-            if not (active / 'writer-baseline').is_file():
-                sys.exit('BOOKING_WRITER_REVISION_REQUIRED')
-            baseline = (active / 'writer-baseline').read_text().strip()
-        if not re.fullmatch(r'[0-9]+-[a-f0-9]{12}-[0-9]+', baseline) or not writer_revision(target.parent / baseline, target):
-            sys.exit('BOOKING_WRITER_REVISION_REQUIRED')
-        (target / 'writer-baseline').write_text(baseline + '\n')
-    # Tắt reader/rollback vẫn giữ cùng image và profile HA; không trỏ previous về active cũ.
-    if current and not use_reader:
-        active = target.parent / current
-        if enabled(load(active, 'secret-env.json')['data']):
-            if not writer_revision(target, active):
-                sys.exit('BOOKING_WRITER_REVISION_REQUIRED')
-            if mode == 'rollback':
-                baseline = target.name
-            else:
-                baseline = (active / 'writer-baseline').read_text().strip()
-            if not re.fullmatch(r'[0-9]+-[a-f0-9]{12}-[0-9]+', baseline) or not writer_revision(target.parent / baseline, target):
-                sys.exit('BOOKING_WRITER_REVISION_REQUIRED')
-            (target / 'writer-baseline').write_text(baseline + '\n')
-    if (target / 'writer-baseline').is_file():
-        baseline = (target / 'writer-baseline').read_text().strip()
-        if not re.fullmatch(r'[0-9]+-[a-f0-9]{12}-[0-9]+', baseline) or not writer_revision(target.parent / baseline, target):
-            sys.exit('BOOKING_WRITER_REVISION_REQUIRED')
+    elif (profile and (profile.get('minReplicas') not in (1, 2) or profile.get('maxReplicas') not in (1, 2)
+                      or profile['minReplicas'] > profile['maxReplicas'])):
+        sys.exit('INVALID_BOOKING_LEGACY_SNAPSHOT')
+    if new_format and mode != 'rollback':
+        (target / 'booking-database-contract.json').write_text(json.dumps({'format': 'booking-tx-ro-v1', 'image': image, 'sourceSha': source_sha}))
 except (OSError, ValueError, KeyError, TypeError, binascii.Error):
-    sys.exit('INVALID_BOOKING_READER_CONFIG')
+    sys.exit('BOOKING_DATABASE_REBUILD_REQUIRED' if mode in ('rollback', 'recreate') else 'INVALID_BOOKING_DB_CONFIG')
 PY
-  if [[ -f $target/writer-baseline ]]; then previous=$(cat "$target/writer-baseline"); fi
 fi
 if [[ $service == event-service ]]; then
   # Chỉ quan sát drift trước apply; không tự xóa pinning/PDB ngoài quản lý.
@@ -774,6 +803,61 @@ try:
     deployment = ticket_load(target, 'deployment.json')
     pod = deployment['spec']['template']['spec']
     container = pod['containers'][0]
+    pg_keys = {'PG_RW_HOST', 'PG_RO_HOST', 'PG_DB', 'PG_USER', 'PG_PASSWORD', 'PG_WRITE_POOL_SIZE', 'PG_READ_POOL_SIZE'}
+    new_format = mode != 'rollback' or bool(pg_keys.intersection(secret))
+    if new_format:
+        # Format mới độc lập reader baseline; policy recovery-1/no-PDB vẫn bắt buộc.
+        if (target / 'pdb.json').exists() or (target / 'ticket-pdb-live.json').read_text().strip():
+            sys.exit('TICKET_UNMANAGED_PDB_PRESENT')
+        if any(key.startswith(prefix) or key in ('TICKET_DB_URL', 'TICKET_DB_USERNAME', 'TICKET_DB_PASSWORD') for key in secret):
+            sys.exit('RETIRED_TICKET_DB_KEYS')
+        if any(not secret.get(key) for key in ('PG_RW_HOST', 'PG_RO_HOST', 'PG_DB', 'PG_USER', 'PG_PASSWORD')):
+            sys.exit('MISSING_SECRET_KEYS TICKET_DATABASE')
+        values = {key: base64.b64decode(secret[key], validate=True).decode('utf-8') for key in pg_keys if key in secret}
+        for key, ceiling in (('PG_WRITE_POOL_SIZE', 5), ('PG_READ_POOL_SIZE', 2)):
+            value = values.get(key, str(ceiling))
+            if not re.fullmatch('[1-9][0-9]*', value) or int(value) > ceiling:
+                sys.exit('INVALID_TICKET_DB_POOL')
+        if (any(len(values[key]) > 253 or any(not re.fullmatch(r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?', label) for label in values[key].split('.')) for key in ('PG_RW_HOST', 'PG_RO_HOST'))
+                or values['PG_RW_HOST'].lower() == values['PG_RO_HOST'].lower()
+                or not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', values['PG_DB'])
+                or not values['PG_USER'].strip() or re.search(r'[\s\x00-\x1f]', values['PG_USER'])):
+            sys.exit('INVALID_TICKET_DB_ENDPOINT')
+        if container.get('envFrom') != [{'configMapRef': {'name': 'ticket-service-config'}}, {'secretRef': {'name': 'ticket-service-secret'}}]:
+            sys.exit('INVALID_TICKET_DB_SOURCE')
+        forbidden = ('appdb', 'springdatasource', 'ticketlistreplica', 'ticketdb', 'springconfig', 'springprofiles')
+        normalized_pg = {re.sub('[^a-z0-9]', '', key.lower()) for key in pg_keys}
+        decoded = {key: base64.b64decode(value, validate=True).decode('utf-8') for key, value in secret.items()}
+        entries = [*config.items(), *((entry.get('name', ''), entry.get('value', '')) for entry in container.get('env', [])),
+                   *((key, value) for key, value in decoded.items() if key not in pg_keys)]
+        for key, value in entries:
+            normalized = re.sub('[^a-z0-9]', '', key.lower())
+            if normalized in normalized_pg or normalized.startswith(forbidden):
+                sys.exit('INVALID_TICKET_DB_SOURCE')
+            if normalized == 'springapplicationjson':
+                pending = [('', json.loads(value))]
+                while pending:
+                    parent, node = pending.pop()
+                    if isinstance(node, dict):
+                        for name, child in node.items():
+                            joined = parent + re.sub('[^a-z0-9]', '', name.lower())
+                            if joined in normalized_pg or joined.startswith(forbidden):
+                                sys.exit('INVALID_TICKET_DB_SOURCE')
+                            pending.append((joined, child))
+                    elif isinstance(node, list):
+                        pending.extend((parent, child) for child in node)
+            if key in ('JAVA_TOOL_OPTIONS', '_JAVA_OPTIONS', 'JDK_JAVA_OPTIONS', 'JAVA_OPTS', 'TICKET_JAVA_OPTIONS'):
+                setting = re.sub('[^a-z0-9]', '', value.lower())
+                if any(token in setting for token in (*forbidden, *normalized_pg)):
+                    sys.exit('INVALID_TICKET_DB_SOURCE')
+        if any(token in re.sub('[^a-z0-9]', '', value.lower()) for value in [*container.get('command', []), *container.get('args', [])] for token in (*forbidden, *normalized_pg)):
+            sys.exit('INVALID_TICKET_DB_SOURCE')
+        if not ticket_profile(target):
+            sys.exit('INVALID_TICKET_RECOVERY_PROFILE')
+        sys.exit(0)
+    # Chỉ rollback snapshot cũ mới dùng reader flag/baseline bên dưới; không sửa snapshot.
+    if not secret.get('TICKET_DB_PASSWORD') or not config.get('TICKET_DB_URL') or not config.get('TICKET_DB_USERNAME'):
+        sys.exit('INVALID_TICKET_LEGACY_SNAPSHOT')
     # Relaxed Spring binding/JSON/JVM không được mở nguồn reader thứ hai.
     entries = [*config.items(), *((v.get('name', ''), v.get('value', '')) for v in container.get('env', [])), *secret.items()]
     for key, value in entries:
@@ -813,9 +897,11 @@ try:
     if mode == 'rollback' and use_reader:
         sys.exit('TICKET_ROLLBACK_REQUIRES_WRITER_REVISION')
     if use_reader:
-        if any(not secret.get(key) for key in reader_keys):
+        if any(not secret.get(prefix + key) for key in ('ENABLED', 'JDBC_URL', 'USERNAME', 'PASSWORD')):
             sys.exit('MISSING_TICKET_READER_KEYS')
-        values = {k.removeprefix(prefix): base64.b64decode(secret[k], validate=True).decode('utf-8') for k in reader_keys}
+        # Cùng defaults application.yaml; override có mặt vẫn phải qua timing guard bên dưới.
+        values = {'PROBE_INTERVAL': 'PT1S', 'PROBE_QUERY_TIMEOUT': '1', 'MAX_SAMPLE_AGE': 'PT2S', 'READER_TRANSACTION_TIMEOUT': '5'}
+        values.update({k.removeprefix(prefix): base64.b64decode(secret[k], validate=True).decode('utf-8') for k in reader_keys if k in secret})
         if values['USERNAME'] != 'ticket_reader':
             sys.exit('INVALID_TICKET_READER_ROLE')
         if config.get('TICKET_BUSINESS_ENABLED') != 'true':
