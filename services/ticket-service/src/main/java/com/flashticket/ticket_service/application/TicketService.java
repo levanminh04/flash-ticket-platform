@@ -1,5 +1,6 @@
 package com.flashticket.ticket_service.application;
 
+import com.flashticket.ticket_service.application.event.BuyerTicketsChangedEvent;
 import com.flashticket.ticket_service.contract.TicketContracts;
 import com.flashticket.ticket_service.contract.TicketContracts.*;
 import com.flashticket.ticket_service.contract.TicketSagaMessages;
@@ -13,6 +14,7 @@ import java.time.Instant;
 import java.util.*;
 import java.util.function.Supplier;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -28,6 +30,7 @@ public class TicketService implements TicketOperations {
   private final TransactionTemplate transactions;
   private final QrTokens qr;
   private final TicketSagaMessages saga;
+  private final ApplicationEventPublisher applicationEventPublisher;
 
   @edu.umd.cs.findbugs.annotations.SuppressFBWarnings(
       value = "EI_EXPOSE_REP2",
@@ -37,12 +40,14 @@ public class TicketService implements TicketOperations {
       JsonMapper json,
       PlatformTransactionManager manager,
       QrTokens qr,
-      TicketSagaMessages saga) {
+      TicketSagaMessages saga,
+      ApplicationEventPublisher applicationEventPublisher) {
     this.jdbc = jdbc;
     this.json = json;
     this.transactions = new TransactionTemplate(manager);
     this.qr = qr;
     this.saga = saga;
+    this.applicationEventPublisher = applicationEventPublisher;
   }
 
   private <T> T tx(Supplier<T> work) {
@@ -284,6 +289,8 @@ public class TicketService implements TicketOperations {
                       issuance.count(),
                       null);
             }
+            // Listener chỉ đổi generation sau khi toàn bộ issuance/inbox/outbox commit.
+            applicationEventPublisher.publishEvent(new BuyerTicketsChangedEvent(issuance.buyer()));
           } else if (issuance.state().equals("COMPLETED")) {
             verifyCounts(issuance);
             result =
@@ -587,6 +594,11 @@ public class TicketService implements TicketOperations {
                               actor,
                               ticket.id());
                       result = changed == 1 ? "SUCCESS" : "ALREADY_USED";
+                      // Buyer giữ vé mới là scope cache, không phải organizer đang check-in.
+                      if (changed == 1) {
+                        applicationEventPublisher.publishEvent(
+                            new BuyerTicketsChangedEvent(ticket.holder()));
+                      }
                     }
                   }
                 }
@@ -654,10 +666,18 @@ public class TicketService implements TicketOperations {
 
   public int voidCancelled(int batch) {
     return tx(
-        () ->
-            jdbc.update(
-                "UPDATE ticket_schema.tbl_tickets SET state='VOID',row_version=row_version+1 WHERE id IN (SELECT t.id FROM ticket_schema.tbl_tickets t JOIN ticket_schema.tbl_event_access_snapshots e ON e.event_id=t.event_id WHERE e.event_status='CANCELLED' AND t.state='VALID' ORDER BY t.id FOR UPDATE OF t SKIP LOCKED LIMIT ?)",
-                batch));
+        () -> {
+          var changedHolders =
+              jdbc.query(
+                  "UPDATE ticket_schema.tbl_tickets SET state='VOID',row_version=row_version+1 WHERE id IN (SELECT t.id FROM ticket_schema.tbl_tickets t JOIN ticket_schema.tbl_event_access_snapshots e ON e.event_id=t.event_id WHERE e.event_status='CANCELLED' AND t.state='VALID' ORDER BY t.id FOR UPDATE OF t SKIP LOCKED LIMIT ?) RETURNING holder_subject",
+                  (rs, rowNum) -> rs.getString("holder_subject"),
+                  batch);
+          // Giữ số vé đã đổi; chỉ gom buyer để tránh invalidate lặp trong cùng batch.
+          for (String buyerSubject : new HashSet<>(changedHolders)) {
+            applicationEventPublisher.publishEvent(new BuyerTicketsChangedEvent(buyerSubject));
+          }
+          return changedHolders.size();
+        });
   }
 
   @Override

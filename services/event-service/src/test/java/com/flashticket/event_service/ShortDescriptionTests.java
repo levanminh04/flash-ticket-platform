@@ -76,7 +76,9 @@ class ShortDescriptionTests {
     var repo = mock(EventRepository.class);
     var outbox = mock(OutboxStore.class);
     var audit = mock(EventAudit.class);
-    var service = new EventService(repo, outbox, audit);
+    var service =
+        new EventService(
+            repo, outbox, audit, mock(org.springframework.context.ApplicationEventPublisher.class));
 
     UUID id = UUID.randomUUID();
     var emptyDraft = draftEvent(id, "");

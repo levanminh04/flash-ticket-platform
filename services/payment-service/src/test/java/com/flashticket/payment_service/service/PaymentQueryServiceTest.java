@@ -39,7 +39,8 @@ class PaymentServiceTest {
           mock(com.flashticket.payment_service.client.BookingPurchaseClient.class),
           mock(org.springframework.transaction.support.TransactionTemplate.class),
           mock(OrderPaymentSnapshotMapper.class),
-          mock(PaymentSagaService.class));
+          mock(PaymentSagaService.class),
+          mock(org.springframework.context.ApplicationEventPublisher.class));
   final UUID order = UUID.randomUUID();
 
   @AfterAll

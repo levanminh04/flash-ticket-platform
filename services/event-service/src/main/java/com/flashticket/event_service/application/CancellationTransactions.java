@@ -19,6 +19,7 @@ public class CancellationTransactions {
   private final OutboxStore outbox;
   private final EventAudit audit;
   private final EventReadProperties properties;
+  private final org.springframework.context.ApplicationEventPublisher eventPublisher;
 
   @edu.umd.cs.findbugs.annotations.SuppressFBWarnings(
       value = "EI_EXPOSE_REP2",
@@ -29,12 +30,14 @@ public class CancellationTransactions {
       CancellationRepository requests,
       OutboxStore outbox,
       EventAudit audit,
-      EventReadProperties properties) {
+      EventReadProperties properties,
+      org.springframework.context.ApplicationEventPublisher eventPublisher) {
     this.events = events;
     this.requests = requests;
     this.outbox = outbox;
     this.audit = audit;
     this.properties = properties;
+    this.eventPublisher = eventPublisher;
   }
 
   @Transactional
@@ -128,6 +131,8 @@ public class CancellationTransactions {
             EventSnapshots.sales(next),
             EventSnapshots.access(next)));
     audit.committed("cancel-event", event.status(), next, actor);
+    eventPublisher.publishEvent(
+        new com.flashticket.event_service.application.event.PublicEventDataChangedEvent());
   }
 
   private EventData load(UUID id, String actor, boolean owner) {

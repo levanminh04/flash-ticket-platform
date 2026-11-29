@@ -4,6 +4,15 @@ server:
 spring:
   application:
     name: payment-service
+  data:
+    redis:
+      host: ${REDIS_HOST}
+      port: ${REDIS_PORT:6379}
+      username: ${REDIS_USERNAME:}
+      password: ${REDIS_PASSWORD}
+      database: ${REDIS_DATABASE:0}
+      connect-timeout: ${PAYMENT_REDIS_CONNECT_TIMEOUT:PT0.2S}
+      timeout: ${PAYMENT_REDIS_COMMAND_TIMEOUT:PT0.2S}
   sql:
     init:
       mode: never
@@ -80,6 +89,12 @@ app:
         socketTimeout: 5
 
 payment:
+  read-cache:
+    key-prefix: ${PAYMENT_READ_CACHE_KEY_PREFIX:flash-ticket:dev:payment:client-read:v1:}
+    payment-status-ttl: ${PAYMENT_STATUS_CACHE_TTL:PT2S}
+    refund-list-ttl: ${PAYMENT_REFUND_LIST_CACHE_TTL:PT10S}
+    refund-progress-ttl: ${PAYMENT_REFUND_PROGRESS_CACHE_TTL:PT5S}
+    reconciliation-ttl: ${PAYMENT_RECONCILIATION_CACHE_TTL:PT30S}
   booking:
     discovery-enabled: ${PAYMENT_BOOKING_DISCOVERY_ENABLED:false}
     base-url: ${BOOKING_SERVICE_URL:http://localhost:8082}
@@ -144,6 +159,9 @@ eureka:
       enabled: true
 
 management:
+  health:
+    redis:
+      enabled: false
   endpoints:
     web:
       exposure:

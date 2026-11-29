@@ -1,0 +1,86 @@
+name: flash-ticket-postgresql-standby
+
+services:
+  postgres-standby:
+    image: postgres@sha256:f9a7b9ebf6f56201f949db745e47bc423c0f0f8294bafe991cc10bf74b029657
+    restart: unless-stopped
+    network_mode: host
+    cpus: 0.5
+    mem_limit: 384m
+    shm_size: 128m
+    stop_grace_period: 60s
+    environment:
+      PGDATA: /var/lib/postgresql/data/standby
+    entrypoint:
+      - /bin/sh
+      - -eu
+      - -c
+      - |
+        # Volume chưa seed hoặc không còn ở chế độ standby => không khởi động PostgreSQL.
+        if [ ! -f "$$PGDATA/PG_VERSION" ] || [ "$$(cat "$$PGDATA/PG_VERSION")" != 16 ] || [ ! -f "$$PGDATA/standby.signal" ]; then
+          printf '%s\n' 'standby: expected a seeded PostgreSQL 16 volume with standby.signal' >&2
+          exit 1
+        fi
+        exec docker-entrypoint.sh "$$@"
+      - standby-entrypoint
+    command:
+      - postgres
+      - -c
+      - hot_standby=on
+      - -c
+      - listen_addresses=10.80.1.147
+      - -c
+      - ssl=on
+      - -c
+      - ssl_cert_file=/run/postgres-reader-tls/server.crt
+      - -c
+      - ssl_key_file=/run/postgres-reader-tls/server.key
+      - -c
+      - hba_file=/run/postgres-reader-tls/pg_hba.conf
+      - -c
+      - archive_mode=off
+      - -c
+      - archive_command=
+      - -c
+      - restore_command=
+      - -c
+      - max_connections=100
+      - -c
+      - max_wal_senders=10
+      - -c
+      - max_worker_processes=8
+      - -c
+      - max_prepared_transactions=0
+      - -c
+      - max_locks_per_transaction=64
+      - -c
+      - shared_buffers=64MB
+      - -c
+      - work_mem=2MB
+      - -c
+      - maintenance_work_mem=32MB
+    volumes:
+      - standby-data:/var/lib/postgresql/data
+      # Trên ft176: CA/passfile và listener TLS nằm ngoài Git, thuộc UID postgres.
+      - type: bind
+        source: ./postgres-standby-secrets
+        target: /run/postgres-standby
+        read_only: true
+        bind:
+          create_host_path: false
+
+      - type: bind
+        source: ./postgres-standby-secrets/pg_service.conf
+        target: /var/lib/postgresql/.pg_service.conf
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./listener
+        target: /run/postgres-reader-tls
+        read_only: true
+        bind:
+          create_host_path: false
+
+volumes:
+  standby-data:

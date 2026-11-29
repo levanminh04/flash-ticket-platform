@@ -12,6 +12,15 @@ spring:
     multipart:
       max-file-size: ${EVENT_IMAGES_MAX_BYTES:5242880}B
       max-request-size: ${EVENT_IMAGES_MAX_REQUEST_BYTES:6291456}B
+  data:
+    redis:
+      host: ${EVENT_REDIS_HOST:${REDIS_HOST:localhost}}
+      port: ${EVENT_REDIS_PORT:${REDIS_PORT:6379}}
+      username: ${EVENT_REDIS_USERNAME:${REDIS_USERNAME:}}
+      password: ${EVENT_REDIS_PASSWORD:${REDIS_PASSWORD:}}
+      database: ${EVENT_REDIS_DATABASE:0}
+      connect-timeout: ${EVENT_REDIS_CONNECT_TIMEOUT:500ms}
+      timeout: ${EVENT_REDIS_TIMEOUT:500ms}
   jpa:
     open-in-view: false
     hibernate:
@@ -84,6 +93,14 @@ app:
         socketTimeout: 5
 
 event:
+  public-cache:
+    enabled: ${EVENT_PUBLIC_CACHE_ENABLED:true}
+    key-prefix: ${EVENT_PUBLIC_CACHE_KEY_PREFIX:flash-ticket:dev:event:public:v1:}
+    list-ttl: ${EVENT_PUBLIC_LIST_CACHE_TTL:PT30S}
+    detail-ttl: ${EVENT_PUBLIC_DETAIL_CACHE_TTL:PT30S}
+    home-ttl: ${EVENT_HOME_DISCOVERY_CACHE_TTL:PT30S}
+    categories-ttl: ${EVENT_CATEGORIES_CACHE_TTL:PT5M}
+    venues-ttl: ${EVENT_VENUES_CACHE_TTL:PT5M}
   images:
     cloud-name: ${EVENT_IMAGES_CLOUD_NAME:}
     api-key: ${EVENT_IMAGES_API_KEY:}
@@ -128,6 +145,10 @@ eureka:
       enabled: true
 
 management:
+  health:
+    redis:
+      # Cache là tùy chọn; Redis lỗi không làm health của service DOWN.
+      enabled: false
   endpoints:
     web:
       exposure:

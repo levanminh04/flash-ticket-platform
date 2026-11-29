@@ -13,14 +13,19 @@ import org.springframework.web.multipart.MultipartFile;
 public class VenueService {
   private final EventRepository repository;
   private final EventImageStorage storage;
+  private final EventPublicCacheService publicCacheService;
 
   @edu.umd.cs.findbugs.annotations.SuppressFBWarnings(
       value = "EI_EXPOSE_REP2",
       justification =
           "Intentionally shares Spring-managed infrastructure; no dependency accessor is exposed.")
-  public VenueService(EventRepository repository, EventImageStorage storage) {
+  public VenueService(
+      EventRepository repository,
+      EventImageStorage storage,
+      EventPublicCacheService publicCacheService) {
     this.repository = repository;
     this.storage = storage;
+    this.publicCacheService = publicCacheService;
   }
 
   public EventViews.Venue create(
@@ -30,8 +35,12 @@ public class VenueService {
     String cleanAddress = requiredText(address, 500, "address");
     String cleanDescription = text(description, 2000, "description");
     String cleanMapsUrl = mapsUrl(googleMapsUrl);
-    return repository.createVenue(
-        id, cleanName, cleanAddress, cleanDescription, cleanMapsUrl, upload(id, image));
+    var createdVenue =
+        repository.createVenue(
+            id, cleanName, cleanAddress, cleanDescription, cleanMapsUrl, upload(id, image));
+    // JDBC đã autocommit; không giữ transaction trong lúc upload hoặc gọi Redis.
+    publicCacheService.invalidatePublicCache();
+    return createdVenue;
   }
 
   public EventViews.Venue update(
@@ -46,9 +55,13 @@ public class VenueService {
     String cleanDescription = text(description, 2000, "description");
     String cleanMapsUrl = mapsUrl(googleMapsUrl);
     if (image != null && !repository.venueExists(id)) throw missing();
-    return repository
-        .updateVenue(id, cleanName, cleanAddress, cleanDescription, cleanMapsUrl, upload(id, image))
-        .orElseThrow(VenueService::missing);
+    var updatedVenue =
+        repository
+            .updateVenue(
+                id, cleanName, cleanAddress, cleanDescription, cleanMapsUrl, upload(id, image))
+            .orElseThrow(VenueService::missing);
+    publicCacheService.invalidatePublicCache();
+    return updatedVenue;
   }
 
   private String upload(UUID id, MultipartFile image) {

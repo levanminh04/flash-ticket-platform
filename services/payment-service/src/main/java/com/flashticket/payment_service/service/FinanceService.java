@@ -14,6 +14,8 @@ public interface FinanceService {
 
   EventReconciliationView getReconciliation(UUID eventId, String actorSubject, boolean admin);
 
+  void checkReconciliationAccess(UUID eventId, String actorSubject, boolean admin);
+
   EventReconciliationView confirmReconciliation(
       UUID eventId, ReconciliationRequest request, String adminSubject);
 

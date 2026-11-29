@@ -3,6 +3,7 @@ package com.flashticket.payment_service.controller;
 import com.flashticket.payment_service.dto.request.ReconciliationRequest;
 import com.flashticket.payment_service.dto.response.*;
 import com.flashticket.payment_service.service.FinanceService;
+import com.flashticket.payment_service.service.PaymentReadCacheService;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.Parameter;
 import io.swagger.v3.oas.annotations.security.SecurityRequirement;
@@ -26,6 +27,7 @@ import org.springframework.web.bind.annotation.*;
 @Tag(name = "Finance", description = "Tóm tắt tài chính, đối soát và chi trả sự kiện")
 public class FinanceController {
   FinanceService financeService;
+  PaymentReadCacheService paymentReadCacheService;
 
   @Operation(
       summary = "Tóm tắt tài chính sự kiện",
@@ -53,7 +55,7 @@ public class FinanceController {
         authentication.getAuthorities().stream()
             .anyMatch(a -> "ROLE_ADMIN".equals(a.getAuthority()));
     return ApiResponse.success(
-        financeService.getReconciliation(eventId, jwt.getSubject(), admin),
+        paymentReadCacheService.getReconciliation(eventId, jwt.getSubject(), admin),
         "Lấy báo cáo đối soát thành công");
   }
 

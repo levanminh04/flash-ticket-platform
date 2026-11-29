@@ -21,13 +21,32 @@ load_fixture() {
   [[ "$TICKET_TEST_READER_DB_URL" == "jdbc:postgresql://127.0.0.1:25433/${TICKET_TEST_DB_URL##*/}" ]] || fail INVALID_READER_ENDPOINT
   [[ "$TICKET_TEST_RABBIT_VHOST" == "ticket_test_$FIXTURE_ID" ]] || fail INVALID_VHOST
 }
+# Chỉ nạp file env test đã cấp, không source/eval hoặc dùng endpoint runtime làm fallback.
+load_cache_fixture() {
+  local input="$1" key value
+  [[ -f "$input" ]] || fail INVALID_CACHE_FIXTURE_FILE
+  unset TICKET_TEST_REDIS_HOST TICKET_TEST_REDIS_PORT TICKET_TEST_REDIS_PASSWORD TICKET_TEST_REDIS_OWNED TICKET_TEST_REDIS_UNAVAILABLE_PORT
+  while IFS='=' read -r key value || [[ -n "$key" ]]; do
+    [[ -z "$key" || "$key" == \#* ]] && continue
+    [[ "$key" =~ ^TICKET_TEST_REDIS_(HOST|PORT|PASSWORD|OWNED|UNAVAILABLE_PORT)$ ]] || fail INVALID_CACHE_FIXTURE_KEY
+    [[ "$value" != *$'\r'* && "$value" != *$'\n'* ]] || fail INVALID_CACHE_FIXTURE_VALUE
+    export "$key=$value"
+  done < "$input"
+  [[ "${TICKET_TEST_REDIS_HOST:-}" == 127.0.0.1 && "${TICKET_TEST_REDIS_OWNED:-}" == true && "${TICKET_TEST_REDIS_PASSWORD+x}" == x ]] || fail CACHE_FIXTURE_NOT_OWNED
+  for value in "${TICKET_TEST_REDIS_PORT:-}" "${TICKET_TEST_REDIS_UNAVAILABLE_PORT:-}"; do
+    [[ "$value" =~ ^[1-9][0-9]{0,4}$ ]] || fail INVALID_CACHE_FIXTURE_PORT
+    ((10#$value <= 65535)) || fail INVALID_CACHE_FIXTURE_PORT
+  done
+  [[ "$TICKET_TEST_REDIS_PORT" != "$TICKET_TEST_REDIS_UNAVAILABLE_PORT" ]] || fail CACHE_FIXTURE_PORTS_MUST_DIFFER
+}
 owned() {
   [[ "$(dk inspect --format "{{index .Config.Labels \"$LABEL\"}}" "$1" 2>/dev/null)" == "$FIXTURE_ID" ]]
 }
 wait_db() {
   local container="$1" user="$2" db="$3" attempt
   for ((attempt=0;attempt<90;attempt++)); do
-    if dk exec "$container" pg_isready -U "$user" -d "$db" >/dev/null 2>&1; then return; fi
+    # initdb chạy server tạm chỉ có Unix socket; chỉ nhận server cuối đã mở TCP.
+    if dk exec "$container" pg_isready -h 127.0.0.1 -U "$user" -d "$db" >/dev/null 2>&1; then return; fi
     sleep 1
   done
   fail FIXTURE_DATABASE_NOT_READY
@@ -140,6 +159,17 @@ run)
   cd "$ROOT/services/ticket-service"
   mvn -B -ntp "$@"
   ;;
+run-cache)
+  (($# >= 4)) || fail 'Usage: run-cache generated-replica.env redis-cache-test.env [Maven test selectors] test|verify'
+  load_fixture "$2"
+  owned "$FIXTURE_READER" || fail READER_OWNERSHIP_MISMATCH
+  load_cache_fixture "$3"; shift 3
+  for argument in "$@"; do
+    [[ "$argument" == test || "$argument" == verify || "$argument" =~ ^-Dtest=[A-Za-z0-9_,#+*]+$ ]] || fail INVALID_MAVEN_SELECTION
+  done
+  cd "$ROOT/services/ticket-service"
+  mvn -B -ntp "$@"
+  ;;
 cleanup)
   (($# == 2)) || fail 'Usage: cleanup generated-replica.env'
   load_fixture "$2"
@@ -158,5 +188,5 @@ cleanup)
   rm -f "$(dirname "$2")/writer.env" "$(dirname "$2")/rabbit.env" "$(dirname "$2")/pgpass" "$(dirname "$2")/key-ring.json" "$2"
   printf 'Fixture cleaned: %s\n' "$FIXTURE_ID"
   ;;
-*) fail 'Usage: prepare [--primary CI_ID] [--rabbit CI_ID] | run ENV ... | cleanup ENV';;
+*) fail 'Usage: prepare [--primary CI_ID] [--rabbit CI_ID] | run ENV ... | run-cache ENV CACHE_ENV ... | cleanup ENV';;
 esac

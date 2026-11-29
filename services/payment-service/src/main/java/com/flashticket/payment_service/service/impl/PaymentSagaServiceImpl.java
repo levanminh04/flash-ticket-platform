@@ -33,6 +33,7 @@ public class PaymentSagaServiceImpl implements PaymentSagaService {
   private final RefundService refunds;
   private final ContractCodec codec;
   private final PurchaseSnapshotValidator purchases;
+  private final org.springframework.context.ApplicationEventPublisher applicationEventPublisher;
 
   @Override
   @Transactional(propagation = Propagation.MANDATORY)
@@ -100,6 +101,9 @@ public class PaymentSagaServiceImpl implements PaymentSagaService {
       var purchase = codec.fromTree(snapshot.getPurchaseSnapshot(), PurchaseSnapshot.class);
       purchases.validate(purchase);
       confirmations.save(PaymentConfirmation.accepted(charge, decision.decisionAt()));
+      applicationEventPublisher.publishEvent(
+          new com.flashticket.payment_service.event.PaymentChangedEvent(
+              snapshot.getOrderId(), snapshot.getEventId()));
       UUID commandId = UUID.randomUUID();
       saga.setState(PaymentSagaState.WAITING_TICKETS);
       saga.setCommandId(commandId);

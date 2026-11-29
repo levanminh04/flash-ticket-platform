@@ -7,6 +7,93 @@ Thống kê có adapter đọc với contract đề xuất, mặc định chưa 
 không tải URL do client gửi. Venue/category chỉ
 tra cứu dữ liệu có sẵn, chưa có API quản trị hai danh mục này.
 
+## Redis cache cho API public
+
+- Cache JSON tại `EventPublicCacheService` cho GET `/api/v1/events`, `/events/{id}`,
+  `/events/home-discovery` (TTL30s), `/categories` và `/venues` (TTL5m).
+- Cache hit không gọi service DB; miss đi qua proxy `EventService` giữ transaction/routing
+  hiện có. Không còn cache RAM riêng cho home-discovery. Không cache lỗi/404/null;
+  cache response rỗng hợp lệ. Hit không gia hạn TTL.
+- Publish/hủy đổi generation chung qua Spring listener AFTER_COMMIT. Venue create/update
+  invalidate sau JDBC autocommit; không bọc HTTP upload trong transaction.
+- Redis/JSON lỗi thì đọc DB, không nuốt lỗi DB/nghiệp vụ. Invalidation Redis lỗi không
+  rollback mutation đã commit. Không SCAN/KEYS/FLUSHDB; payload cũ tự hết TTL.
+- Cấu hình: `EVENT_PUBLIC_CACHE_ENABLED`, `EVENT_PUBLIC_CACHE_KEY_PREFIX`,
+  `EVENT_PUBLIC_LIST_CACHE_TTL`, `EVENT_PUBLIC_DETAIL_CACHE_TTL`,
+  `EVENT_HOME_DISCOVERY_CACHE_TTL`, `EVENT_CATEGORIES_CACHE_TTL`, `EVENT_VENUES_CACHE_TTL`.
+  Redis endpoint/credentials lấy từ `EVENT_REDIS_HOST/PORT/USERNAME/PASSWORD`,
+  fallback biến shared `REDIS_*`; database dùng `EVENT_REDIS_DATABASE`. Timeout và
+  connect timeout mặc định500ms (`EVENT_REDIS_TIMEOUT`, `EVENT_REDIS_CONNECT_TIMEOUT`).
+  Chỉ điền env thật bằng cơ chế nạp env của môi trường, không ghi secret vào Git.
+- Mỗi môi trường phải có prefix riêng. Bật lại cache sau một đợt bypass phải đổi
+  prefix/version. Default localhost không phải endpoint production đã cấu hình.
+  K8s đã envFrom ConfigMap/Secret nhưng host/credentials Redis thật chưa được task này cấp.
+- TTL chỉ giới hạn tuổi payload sau SET; replica lag/snapshot duration vẫn cộng thêm.
+  Generation chống reader cũ ghi namespace mới, không bảo đảm read-your-writes hoặc
+  phản ánh hủy tức thời. List/home còn có thay đổi theo thời gian. Không single-flight;
+  cold miss/outage có thể tăng tải DB, key2048B/TTL không chặn tổng search cardinality.
+- Redis health bị loại riêng vì cache là tùy chọn; không thay readiness DB hoặc security.
+- Kiểm chứng local ngày2026-11-29: dùng trực tiếp Temurin21.0.13 khởi chạy Maven3.9.16,
+  không đổi JAVA_HOME/env ứng dụng, không bypass Enforcer. Full `spotless:check verify`
+  BUILD SUCCESS trong6phút06giây:197tests,0failures,0errors,0skips; riêng
+  EventReplicaReadTests18/18; Spotless sạch, SpotBugs0bug/0error. Nhóm chọn lọc20/20 cũng đạt.
+  Tổng197 lấy từ log lần chạy, không cộng XML cũ còn trong target/surefire-reports.
+  Đã sửa bộ đếm theo terminal query overload thay vì Mockito caller location; benchmark
+  chọn lọc sau sửa PASS1test. Full verify sau sửa bộ đếm BUILD SUCCESS trong4phút21giây:
+  197tests,0failures/errors/skips; replica+Redis18/18; Spotless sạch, SpotBugs0bug/0error.
+  Lần full suite tiếp theo vẫn có đúng query counts nhưng latency dao động: categories hit
+  p95=20.267ms so bypass10.764ms; venues hit4.146ms so bypass8.308ms. Vì vậy không suy
+  tỷ lệ tăng tốc cố định từ một lần chạy; bảng bên dưới giữ riêng mẫu chọn lọc ban đầu.
+  Không coi latency này là HTTP E2E hoặc SLA production.
+  Khi môi trường Maven dùng JDK21, chạy test bằng wrapper Event:
+
+```powershell
+& .\mvnw.cmd "-Dtest=RedisServiceTests,EventPublicCacheServiceTests,HomeDiscoveryTests,SeatMapOptimizationTests,ShortDescriptionTests,ServiceLocalConfigurationTests" test
+```
+
+```powershell
+& .\mvnw.cmd "-Dtest=EventReplicaReadTests" test
+```
+
+```powershell
+& .\mvnw.cmd verify
+```
+
+`EventReplicaReadTests` dùng PostgreSQL primary/physical standby và Redis container
+riêng, namespace UUID mỗi test; không test vào Redis/DB production. Mẫu đo U01
+là latency service entry point local (không phải HTTP E2E), ghi loader/terminal JDBC query
+invocations và Redis memory/eviction. Đếm overload `query(PreparedStatementCreator,
+PreparedStatementSetter, ResultSetExtractor)` gọi `executeQuery`, không đếm lặp các overload
+ủy quyền. Không bao gồm transaction-control SQL, network round-trips hoặc PostgreSQL server stats.
+
+### Mẫu đo sau sửa bộ đếm — 2026-11-29
+
+Fixture:1event PUBLISHED có1ticket type/1image,1category,1venue; không seat-map data.
+JDK21/PostgreSQL16.15 primary+physical standby/Redis7.4 container local;20warmup mỗi mode,
+100samples mỗi nhóm. Invalidate trước mỗi miss ngoài timer; snapshot Redis ngoài timer.
+Latency bao gồm chi phí Spring/Mockito/JaCoCo của test, không phải benchmark tải production.
+
+| API | Bypass p50/p95 (ms) | Miss p50/p95 (ms) | Hit p50/p95 (ms) | JDBC queries bypass/miss/hit (100requests) |
+|---|---:|---:|---:|---:|
+| List | 42.764 / 77.423 | 28.246 / 46.348 | 6.554 / 8.248 | 700 / 700 / 0 |
+| Detail | 22.902 / 39.966 | 35.826 / 59.250 | 6.119 / 11.295 | 700 / 700 / 0 |
+| Home | 20.767 / 37.590 | 22.154 / 34.683 | 4.726 / 6.223 | 800 / 800 / 0 |
+| Categories | 4.796 / 9.705 | 9.071 / 16.676 | 2.345 / 2.873 | 100 / 100 / 0 |
+| Venues | 2.511 / 3.961 | 6.697 / 9.828 | 2.992 / 4.655 | 100 / 100 / 0 |
+
+Bypass/miss đều100loader calls; hit0. Assertion đối chứng yêu cầu sốquery đúng7/7/8/1/1
+mỗi load, không chấp nhận counter toàn0. List miss nhanh hơn bypass trong lần này không
+chứng minh miss có lợi hơn DB: thứ tự/JIT/container scheduling có thể ảnh hưởng, không chạy
+ngẫu nhiên hay nhiều fork. Venues hit chậm hơn bypass trên fixture nhỏ dù loại bỏ query DB.
+
+Redis `used_memory` trước/sau nhóm miss lần lượt list1142176→1245088,
+detail1268000→1366176,home1399392→1546016,categories1551456→1577632,
+venues1585376→1627168bytes; mỗi nhóm miss tăng100keys. Các nhóm hit không tăng key-count;
+evicted_keys trước/sau mọi nhóm đều0. Cold-miss cưỡng bức tạo nhiều namespace generation,
+key cũ chờ TTL; sốkeys này không đại diện steady-state production. Memory bao gồm Redis
+allocator/server overhead, không chỉ payload. Toàn bộ30snapshot trước/sau15nhóm được in
+trong stdout Surefire của method `recordsPublicCacheLatencyAndDatabaseLoadSamples`.
+
 ## Căn cứ và phạm vi
 
 - [B7 §4.1](../../docs/domain/B7-aggregates-and-invariants.md): trạng thái, thời gian,
