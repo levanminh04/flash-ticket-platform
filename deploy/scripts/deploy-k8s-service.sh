@@ -342,6 +342,12 @@ for line in pathlib.Path(env_file).read_text(encoding='utf-8-sig').splitlines():
         continue
     key, separator, value = line.removeprefix('export ').partition('=')
     key = key.strip()
+    if separator and service == 'ticket-service':
+        normalized = re.sub('[^a-z0-9]', '', key.lower())
+        if normalized.startswith('ticketlistreplica') or normalized in ('ticketdburl', 'ticketdbusername', 'ticketdbpassword', 'ticketdockerdburl'):
+            sys.exit('RETIRED_TICKET_DB_KEYS')
+        if normalized.startswith(('appdb', 'springdatasource', 'springconfig', 'springprofiles', 'springapplicationjson')) or normalized in ('javatooloptions', 'javaoptions', 'jdkjavaoptions', 'javaopts', 'ticketjavaoptions'):
+            sys.exit('INVALID_TICKET_DB_SOURCE')
     if separator and service == 'payment-service' and (key.startswith('PAYMENT_REPORT_REPLICA_') or key in ('PAYMENT_DB_URL', 'PAYMENT_DB_USERNAME', 'PAYMENT_DB_PASSWORD', 'PAYMENT_DOCKER_DB_URL', 'SPRING_DATASOURCE_URL')):
         sys.exit('RETIRED_PAYMENT_DB_KEYS')
     if separator and service == 'event-service' and (key.startswith('EVENT_READ_REPLICA_') or key in ('EVENT_DB_URL', 'EVENT_DB_USERNAME', 'EVENT_DB_PASSWORD', 'SPRING_DATASOURCE_URL')):
@@ -774,6 +780,61 @@ try:
     deployment = ticket_load(target, 'deployment.json')
     pod = deployment['spec']['template']['spec']
     container = pod['containers'][0]
+    pg_keys = {'PG_RW_HOST', 'PG_RO_HOST', 'PG_DB', 'PG_USER', 'PG_PASSWORD', 'PG_WRITE_POOL_SIZE', 'PG_READ_POOL_SIZE'}
+    new_format = mode != 'rollback' or bool(pg_keys.intersection(secret))
+    if new_format:
+        # Format mới độc lập reader baseline; policy recovery-1/no-PDB vẫn bắt buộc.
+        if (target / 'pdb.json').exists() or (target / 'ticket-pdb-live.json').read_text().strip():
+            sys.exit('TICKET_UNMANAGED_PDB_PRESENT')
+        if any(key.startswith(prefix) or key in ('TICKET_DB_URL', 'TICKET_DB_USERNAME', 'TICKET_DB_PASSWORD') for key in secret):
+            sys.exit('RETIRED_TICKET_DB_KEYS')
+        if any(not secret.get(key) for key in ('PG_RW_HOST', 'PG_RO_HOST', 'PG_DB', 'PG_USER', 'PG_PASSWORD')):
+            sys.exit('MISSING_SECRET_KEYS TICKET_DATABASE')
+        values = {key: base64.b64decode(secret[key], validate=True).decode('utf-8') for key in pg_keys if key in secret}
+        for key, ceiling in (('PG_WRITE_POOL_SIZE', 5), ('PG_READ_POOL_SIZE', 2)):
+            value = values.get(key, str(ceiling))
+            if not re.fullmatch('[1-9][0-9]*', value) or int(value) > ceiling:
+                sys.exit('INVALID_TICKET_DB_POOL')
+        if (any(len(values[key]) > 253 or any(not re.fullmatch(r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?', label) for label in values[key].split('.')) for key in ('PG_RW_HOST', 'PG_RO_HOST'))
+                or values['PG_RW_HOST'].lower() == values['PG_RO_HOST'].lower()
+                or not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', values['PG_DB'])
+                or not values['PG_USER'].strip() or re.search(r'[\s\x00-\x1f]', values['PG_USER'])):
+            sys.exit('INVALID_TICKET_DB_ENDPOINT')
+        if container.get('envFrom') != [{'configMapRef': {'name': 'ticket-service-config'}}, {'secretRef': {'name': 'ticket-service-secret'}}]:
+            sys.exit('INVALID_TICKET_DB_SOURCE')
+        forbidden = ('appdb', 'springdatasource', 'ticketlistreplica', 'ticketdb', 'springconfig', 'springprofiles')
+        normalized_pg = {re.sub('[^a-z0-9]', '', key.lower()) for key in pg_keys}
+        decoded = {key: base64.b64decode(value, validate=True).decode('utf-8') for key, value in secret.items()}
+        entries = [*config.items(), *((entry.get('name', ''), entry.get('value', '')) for entry in container.get('env', [])),
+                   *((key, value) for key, value in decoded.items() if key not in pg_keys)]
+        for key, value in entries:
+            normalized = re.sub('[^a-z0-9]', '', key.lower())
+            if normalized in normalized_pg or normalized.startswith(forbidden):
+                sys.exit('INVALID_TICKET_DB_SOURCE')
+            if normalized == 'springapplicationjson':
+                pending = [('', json.loads(value))]
+                while pending:
+                    parent, node = pending.pop()
+                    if isinstance(node, dict):
+                        for name, child in node.items():
+                            joined = parent + re.sub('[^a-z0-9]', '', name.lower())
+                            if joined in normalized_pg or joined.startswith(forbidden):
+                                sys.exit('INVALID_TICKET_DB_SOURCE')
+                            pending.append((joined, child))
+                    elif isinstance(node, list):
+                        pending.extend((parent, child) for child in node)
+            if key in ('JAVA_TOOL_OPTIONS', '_JAVA_OPTIONS', 'JDK_JAVA_OPTIONS', 'JAVA_OPTS', 'TICKET_JAVA_OPTIONS'):
+                setting = re.sub('[^a-z0-9]', '', value.lower())
+                if any(token in setting for token in (*forbidden, *normalized_pg)):
+                    sys.exit('INVALID_TICKET_DB_SOURCE')
+        if any(token in re.sub('[^a-z0-9]', '', value.lower()) for value in [*container.get('command', []), *container.get('args', [])] for token in (*forbidden, *normalized_pg)):
+            sys.exit('INVALID_TICKET_DB_SOURCE')
+        if not ticket_profile(target):
+            sys.exit('INVALID_TICKET_RECOVERY_PROFILE')
+        sys.exit(0)
+    # Chỉ rollback snapshot cũ mới dùng reader flag/baseline bên dưới; không sửa snapshot.
+    if not secret.get('TICKET_DB_PASSWORD') or not config.get('TICKET_DB_URL') or not config.get('TICKET_DB_USERNAME'):
+        sys.exit('INVALID_TICKET_LEGACY_SNAPSHOT')
     # Relaxed Spring binding/JSON/JVM không được mở nguồn reader thứ hai.
     entries = [*config.items(), *((v.get('name', ''), v.get('value', '')) for v in container.get('env', [])), *secret.items()]
     for key, value in entries:
@@ -813,9 +874,11 @@ try:
     if mode == 'rollback' and use_reader:
         sys.exit('TICKET_ROLLBACK_REQUIRES_WRITER_REVISION')
     if use_reader:
-        if any(not secret.get(key) for key in reader_keys):
+        if any(not secret.get(prefix + key) for key in ('ENABLED', 'JDBC_URL', 'USERNAME', 'PASSWORD')):
             sys.exit('MISSING_TICKET_READER_KEYS')
-        values = {k.removeprefix(prefix): base64.b64decode(secret[k], validate=True).decode('utf-8') for k in reader_keys}
+        # Cùng defaults application.yaml; override có mặt vẫn phải qua timing guard bên dưới.
+        values = {'PROBE_INTERVAL': 'PT1S', 'PROBE_QUERY_TIMEOUT': '1', 'MAX_SAMPLE_AGE': 'PT2S', 'READER_TRANSACTION_TIMEOUT': '5'}
+        values.update({k.removeprefix(prefix): base64.b64decode(secret[k], validate=True).decode('utf-8') for k in reader_keys if k in secret})
         if values['USERNAME'] != 'ticket_reader':
             sys.exit('INVALID_TICKET_READER_ROLE')
         if config.get('TICKET_BUSINESS_ENABLED') != 'true':

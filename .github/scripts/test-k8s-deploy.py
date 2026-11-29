@@ -1271,7 +1271,7 @@ def event_fixture(root, bash, env, scripts, deployment, config):
 
 
 def ticket_fixture(root, bash, env, scripts):
-    """Use the real Ticket manifests and embedded deploy validators, never a second validator."""
+    """Run the real deploy script for PG source validation and complete snapshot restores."""
     import yaml
     env = dict(env, APP_ROOT=root.as_posix())
     for name in ('state/k8s', 'api', 'env', 'secrets/ticket-qr'):
@@ -1292,35 +1292,35 @@ def ticket_fixture(root, bash, env, scripts):
     examples.mkdir()
     shutil.copyfile(SCRIPT.parents[1] / 'k8s/examples/ticket-service.secret.env.example', examples / 'ticket-service.secret.env.example')
     for name in ('deployment', 'configmap', 'hpa'):
-        doc = yaml.safe_load((SCRIPT.parents[1] / 'k8s/ticket-service' / (name + '.yaml')).read_text(encoding='utf-8'))
-        (app / (name + '.yaml')).write_text(json.dumps(doc))
+        document = yaml.safe_load((SCRIPT.parents[1] / 'k8s/ticket-service' / (name + '.yaml')).read_text(encoding='utf-8'))
+        (app / (name + '.yaml')).write_text(json.dumps(document))
     ring = root / 'secrets/ticket-qr/key-ring.json'
     ring.write_text(json.dumps({'keys': {'v1': base64.b64encode(bytes(32)).decode()}}))
     state = root / 'state/k8s/ticket-service'
     env_file = root / 'env/ticket-service.env'
-    prefix = 'TICKET_LIST_REPLICA_'
-    writer_env = 'TICKET_DB_PASSWORD=fixture-ticket-writer\nRABBITMQ_PASSWORD=fixture-ticket-broker\nMAIL_USERNAME=fixture@example.test\nMAIL_PASSWORD=fixture-ticket-mail\nTICKET_MAIL_FROM=fixture@example.test\n'
-    jdbc = 'jdbc:postgresql://reader.fixture:5432/ticket_db?sslmode=require&targetServerType=secondary'
-    pilot = {'ENABLED': 'true', 'JDBC_URL': jdbc, 'USERNAME': 'ticket_reader', 'PASSWORD': 'fixture-ticket-reader',
-             'PROBE_INTERVAL': 'PT1S', 'MAX_SAMPLE_AGE': 'PT2S', 'PROBE_QUERY_TIMEOUT': '1', 'READER_TRANSACTION_TIMEOUT': '5'}
+    business = {'RABBITMQ_PASSWORD': 'fixture-ticket-broker', 'MAIL_USERNAME': 'fixture@example.test',
+                'MAIL_PASSWORD': 'fixture-ticket-mail', 'TICKET_MAIL_FROM': 'fixture@example.test'}
+    database = {'PG_RW_HOST': 'writer.fixture', 'PG_RO_HOST': 'reader.fixture', 'PG_DB': 'ticket_db',
+                'PG_USER': 'fixture_ticket', 'PG_PASSWORD': 'fixture-ticket-db',
+                'PG_WRITE_POOL_SIZE': '3', 'PG_READ_POOL_SIZE': '1'}
     command = [bash, SCRIPT.as_posix(), 'ticket-service', REPOSITORY.replace('payment-service', 'ticket-service') + 'c' * 64, SHA]
 
     def run(values, mode='deploy'):
-        env_file.write_text(writer_env + ''.join(f'{prefix + k}={v}\n' for k, v in values.items()), encoding='utf-8')
+        env_file.write_text(''.join(f'{key}={value}\n' for key, value in {**business, **database, **values}.items()), encoding='utf-8')
         result = subprocess.run([*command, mode], env=env, capture_output=True, text=True, timeout=90)
-        assert not any(v in result.stdout + result.stderr for v in (jdbc, 'fixture-ticket-reader', 'fixture-ticket-writer', 'fixture-ticket-mail'))
+        assert not any(value in result.stdout + result.stderr for value in ('fixture-ticket-db', 'fixture-ticket-broker', 'fixture-ticket-mail', 'legacy-ticket-password'))
         return result
 
     def live(kind):
         return json.loads((root / 'api' / (kind + '.json')).read_text())
 
     def reject(values, marker):
-        before = {p.name: p.read_bytes() for p in (root / 'api').glob('*.json')}
-        pointers = {p.name: p.read_bytes() for p in state.glob('*') if p.is_file()} if state.exists() else {}
+        before = {path.name: path.read_bytes() for path in (root / 'api').glob('*.json')}
+        pointers = {path.name: path.read_bytes() for path in state.glob('*') if path.is_file()} if state.exists() else {}
         result = run(values)
-        assert result.returncode and marker in result.stderr, result.stdout + result.stderr
-        assert before == {p.name: p.read_bytes() for p in (root / 'api').glob('*.json')}
-        assert pointers == {p.name: p.read_bytes() for p in state.glob('*') if p.is_file()}
+        assert result.returncode and marker in result.stderr, 'Expected ' + marker + ': ' + result.stdout + result.stderr
+        assert before == {path.name: path.read_bytes() for path in (root / 'api').glob('*.json')}
+        assert pointers == {path.name: path.read_bytes() for path in state.glob('*') if path.is_file()}
 
     with http.server.ThreadingHTTPServer(('127.0.0.1', 0), Registry) as server:
         server.fixture_root = root
@@ -1328,39 +1328,58 @@ def ticket_fixture(root, bash, env, scripts):
         (root / 'port').write_text(str(server.server_port))
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
-            reject(pilot, 'TICKET_WRITER_REVISION_REQUIRED')
             result = run({})
-            assert result.returncode == 0, result.stdout + result.stderr
-            writer = (state / 'current').read_text().strip()
+            assert result.returncode == 0, 'TICKET_PG_FORMAT_REJECTED: ' + result.stdout + result.stderr
+            first = (state / 'current').read_text().strip()
+            stored = {key: base64.b64decode(value).decode() for key, value in live('Secret-ticket-service-secret')['data'].items()}
+            assert all(stored.get(key) == value for key, value in database.items()), 'TICKET_PG_KEYS_NOT_RENDERED'
+            assert not (state / first / 'writer-baseline').exists()
             assert live('HorizontalPodAutoscaler')['spec']['minReplicas'] == live('HorizontalPodAutoscaler')['spec']['maxReplicas'] == 1
             assert not (root / 'api/PodDisruptionBudget.json').exists()
-            assert not (state / writer / 'service.json').exists(), 'Ticket Service must remain optional'
+            assert not (state / first / 'service.json').exists()
             original_qr = live('Secret-ticket-qr-key-ring')['data']
-            # HPA có thể drift sau precheck; final gate phải đọc lại trước DEPLOY_OK.
-            (root / 'ticket-hpa-drift-after-rollout').touch()
+            for key in ('PG_RW_HOST', 'PG_RO_HOST', 'PG_DB', 'PG_USER', 'PG_PASSWORD'):
+                reject({key: ''}, 'MISSING_SECRET_KEYS')
+            for key, excessive in (('PG_WRITE_POOL_SIZE', '6'), ('PG_READ_POOL_SIZE', '3')):
+                for value in ('0', '-1', 'invalid', excessive):
+                    reject({key: value}, 'INVALID_TICKET_DB_POOL')
+            for values in ({'PG_RO_HOST': 'writer.fixture'}, {'PG_RO_HOST': 'reader.fixture,writer.fixture'},
+                           {'PG_RW_HOST': 'jdbc:postgresql://writer.fixture'}, {'PG_RO_HOST': 'reader.fixture:5432'},
+                           {'PG_RO_HOST': 'user@reader.fixture'}, {'PG_RO_HOST': 'reader.fixture/path'},
+                           {'PG_RO_HOST': 'reader..fixture'}, {'PG_RW_HOST': 'writer.-fixture'},
+                           {'PG_DB': 'ticket_db?sslmode=disable'}, {'PG_USER': '   '}):
+                reject(values, 'INVALID_TICKET_DB_ENDPOINT' if 'PG_USER' not in values else 'MISSING_SECRET_KEYS')
+            for key in ('TICKET_DB_URL', 'TICKET_DB_USERNAME', 'TICKET_DB_PASSWORD', 'TICKET_LIST_REPLICA_ENABLED',
+                        'TICKET_LIST_REPLICA_PASSWORD', 'TICKET_LIST_REPLICA_MAX_SAMPLE_AGE'):
+                reject({key: 'retired'}, 'RETIRED_TICKET_DB_KEYS')
+            for key in ('PG_WRITE_POOL_SIZE', 'PG_READ_POOL_SIZE'):
+                database.pop(key)
             result = run({})
             assert result.returncode == 0, result.stdout + result.stderr
-            assert live('HorizontalPodAutoscaler')['spec']['maxReplicas'] == 1, 'TICKET_FINAL_HPA_NOT_RECHECKED'
-            writer = (state / 'current').read_text().strip()
+            stored = live('Secret-ticket-service-secret')['data']
+            assert 'PG_WRITE_POOL_SIZE' not in stored and 'PG_READ_POOL_SIZE' not in stored
+            database.update(PG_WRITE_POOL_SIZE='5', PG_READ_POOL_SIZE='2')
             mutations = [
-                ('hpa', lambda d: d['spec'].update(minReplicas=2, maxReplicas=2), 'INVALID_TICKET_RECOVERY_PROFILE'),
-                ('hpa', lambda d: d['spec'].update(maxReplicas=2), 'INVALID_TICKET_RECOVERY_PROFILE'),
-                ('deployment', lambda d: d['spec'].update(strategy={'type': 'Recreate'}), 'INVALID_TICKET_RECOVERY_PROFILE'),
-                ('deployment', lambda d: d['spec']['strategy']['rollingUpdate'].update(maxUnavailable=1), 'INVALID_TICKET_RECOVERY_PROFILE'),
-                ('deployment', lambda d: d['spec']['template']['spec'].update(nodeName='fixed'), 'INVALID_TICKET_RECOVERY_PROFILE'),
-                ('deployment', lambda d: d['spec']['template']['spec']['affinity']['podAntiAffinity']['requiredDuringSchedulingIgnoredDuringExecution'][0]['labelSelector']['matchLabels'].update({'app.kubernetes.io/name': 'other'}), 'INVALID_TICKET_RECOVERY_PROFILE'),
-                ('deployment', lambda d: d['spec']['template']['spec']['affinity']['podAntiAffinity']['requiredDuringSchedulingIgnoredDuringExecution'][0].update(namespaces=['other']), 'INVALID_TICKET_RECOVERY_PROFILE'),
-                ('deployment', lambda d: d['spec']['template']['spec']['affinity']['podAntiAffinity']['requiredDuringSchedulingIgnoredDuringExecution'][0].update(matchLabelKeys=['pod-template-hash']), 'INVALID_TICKET_RECOVERY_PROFILE'),
-                ('configmap', lambda d: d['data'].update(SPRING_APPLICATION_JSON='{"management":{"endpoint":{"health":{"group":{"readiness":{"include":["readinessState","reader"]},"liveness":{"include":["livenessState"]}}}}}}'), 'INVALID_TICKET_RECOVERY_PROFILE'),
-                ('configmap', lambda d: d['data'].update({prefix + 'ENABLED': 'false'}), 'INVALID_TICKET_READER_FLAG_SOURCE'),
-                ('configmap', lambda d: d['data'].update(SPRING_CONFIG_IMPORT='file:/fixture-only.yaml'), 'INVALID_TICKET_READER_FLAG_SOURCE'),
-                ('deployment', lambda d: d['spec']['template']['spec']['containers'][0].setdefault('env', []).append({'name': 'JAVA_TOOL_OPTIONS', 'value': '-Dspring.config.location=file:/fixture-only.yaml'}), 'INVALID_TICKET_READER_FLAG_SOURCE'),
-                ('configmap', lambda d: d['data'].update(SPRING_APPLICATION_JSON='{"ticket":{"features":{"business-enabled":false}}}'), 'TICKET_READER_REQUIRES_BUSINESS'),
-                ('configmap', lambda d: d['data'].update(SPRING_APPLICATION_JSON='{"ticket":{"list-replica":{"enabled":false}}}'), 'INVALID_TICKET_READER_FLAG_SOURCE'),
-                ('configmap', lambda d: d['data'].update({'spring.application.json': '{"ticket.list-replica.enabled":false}'}), 'INVALID_TICKET_READER_FLAG_SOURCE'),
-                ('deployment', lambda d: d['spec']['template']['spec']['containers'][0].setdefault('env', []).append({'name': prefix + 'ENABLED', 'value': 'true'}), 'INVALID_TICKET_READER_FLAG_SOURCE'),
-                ('deployment', lambda d: d['spec']['template']['spec']['containers'][0].update(args=['--ticket.list-replica.enabled=true']), 'INVALID_TICKET_READER_FLAG_SOURCE'),
+                ('hpa', lambda doc: doc['spec'].update(minReplicas=2, maxReplicas=2), 'INVALID_TICKET_RECOVERY_PROFILE'),
+                ('hpa', lambda doc: doc['spec'].update(maxReplicas=2), 'INVALID_TICKET_RECOVERY_PROFILE'),
+                ('deployment', lambda doc: doc['spec'].update(strategy={'type': 'Recreate'}), 'INVALID_TICKET_RECOVERY_PROFILE'),
+                ('deployment', lambda doc: doc['spec']['strategy']['rollingUpdate'].update(maxUnavailable=1), 'INVALID_TICKET_RECOVERY_PROFILE'),
+                ('deployment', lambda doc: doc['spec']['template']['spec'].update(nodeName='fixed'), 'INVALID_TICKET_RECOVERY_PROFILE'),
+                ('deployment', lambda doc: doc['spec']['template']['spec']['affinity']['podAntiAffinity']['requiredDuringSchedulingIgnoredDuringExecution'][0].update(namespaces=['other']), 'INVALID_TICKET_RECOVERY_PROFILE'),
+                ('deployment', lambda doc: doc['spec']['template']['spec']['affinity']['podAntiAffinity']['requiredDuringSchedulingIgnoredDuringExecution'][0].update(matchLabelKeys=['pod-template-hash']), 'INVALID_TICKET_RECOVERY_PROFILE'),
+                ('configmap', lambda doc: doc['data'].update(SPRING_APPLICATION_JSON='{"management":{"endpoint":{"health":{"group":{"readiness":{"include":["readinessState","reader"]}}}}}}'), 'INVALID_TICKET_RECOVERY_PROFILE'),
             ]
+            for extra in ({'PG_RO_HOST': 'override.fixture'}, {'TICKET_DB_URL': 'jdbc:postgresql://legacy.fixture/ticket_db'},
+                          {'SPRING_CONFIG_IMPORT': 'file:/fixture-only.yaml'}, {'SPRING_PROFILES_ACTIVE': 'override'},
+                          {'SPRING_APPLICATION_JSON': '{"app":{"db":{"read":{"jdbc-url":"override"}}}}'},
+                          {'spring.application.json': '{"spring.datasource.url":"override"}'},
+                          {'SPRING_APPLICATION_JSON': '{"ticket":{"list-replica":{"enabled":false}}}'},
+                          {'JAVA_TOOL_OPTIONS': '-Dapp.db.read.jdbc-url=override'}):
+                mutations.append(('configmap', lambda doc, extra=extra: doc['data'].update(extra), 'INVALID_TICKET_DB_SOURCE'))
+            for extra in ({'name': 'PG_RO_HOST', 'value': 'override.fixture'},
+                          {'name': 'JAVA_TOOL_OPTIONS', 'value': '-Dspring.datasource.url=override'}):
+                mutations.append(('deployment', lambda doc, extra=extra: doc['spec']['template']['spec']['containers'][0].setdefault('env', []).append(extra), 'INVALID_TICKET_DB_SOURCE'))
+            mutations.append(('deployment', lambda doc: doc['spec']['template']['spec']['containers'][0].update(args=['--app.db.read.jdbc-url=override']), 'INVALID_TICKET_DB_SOURCE'))
             for name, change, marker in mutations:
                 path = app / (name + '.yaml')
                 original = path.read_bytes()
@@ -1368,121 +1387,90 @@ def ticket_fixture(root, bash, env, scripts):
                 change(doc)
                 path.write_text(json.dumps(doc))
                 try:
-                    reject(pilot, marker)
+                    reject({}, marker)
                 finally:
                     path.write_bytes(original)
-            for values, marker in [(dict(pilot, ENABLED='yes'), 'INVALID_TICKET_READER_FLAG'),
-                                   (dict(pilot, PASSWORD=''), 'MISSING_TICKET_READER_KEYS'),
-                                   (dict(pilot, USERNAME='ticket_owner'), 'INVALID_TICKET_READER_ROLE'),
-                                   (dict(pilot, PROBE_INTERVAL='PT0S'), 'INVALID_TICKET_READER_TIMING'),
-                                   (dict(pilot, PROBE_QUERY_TIMEOUT='0'), 'INVALID_TICKET_READER_TIMING'),
-                                   (dict(pilot, MAX_SAMPLE_AGE='PT3S'), 'INVALID_TICKET_READER_TIMING'),
-                                   (dict(pilot, READER_TRANSACTION_TIMEOUT='6'), 'INVALID_TICKET_READER_TIMING')]:
-                reject(values, marker)
-            for url in [jdbc + '&sslmode=disable', jdbc.replace('/ticket_db', '/booking_db'),
-                        jdbc.replace('reader.fixture:5432', 'reader.fixture:5432,writer.fixture:5432'),
-                        jdbc.replace('reader.fixture:5432', '172.31.41.236:5432'),
-                        jdbc + '&user=ticket_owner', jdbc + '&options=-c%20role=ticket_owner']:
-                reject(dict(pilot, JDBC_URL=url), 'INVALID_TICKET_READER_URL')
-            pdb = app / 'pdb.yaml'
-            pdb.write_text('{"apiVersion":"policy/v1","kind":"PodDisruptionBudget","metadata":{"name":"ticket-service"}}')
-            try:
-                reject(pilot, 'TICKET_UNMANAGED_PDB_PRESENT')
-            finally:
-                pdb.unlink()
-            unmanaged = root / 'api/PodDisruptionBudget.json'
-            unmanaged.write_text('{"kind":"PodDisruptionBudget","metadata":{"name":"ticket-service"}}')
-            try:
-                reject(pilot, 'TICKET_UNMANAGED_PDB_PRESENT')
-            finally:
-                unmanaged.unlink()
-            # Full semantic baseline: QR, business secrets, readiness and resource limits must match.
-            baseline = state / writer
-            for name in ('secret-qr.json', 'secret-env.json', 'hpa.json', 'deployment.json', 'configmap.json', 'image'):
-                path = baseline / name
-                original = path.read_bytes()
-                path.unlink()
+            for path in (app / 'pdb.yaml', root / 'api/PodDisruptionBudget.json'):
+                path.write_text('{"apiVersion":"policy/v1","kind":"PodDisruptionBudget","metadata":{"name":"ticket-service"}}')
                 try:
-                    reject(pilot, 'TICKET_WRITER_REVISION_REQUIRED')
+                    reject({}, 'TICKET_UNMANAGED_PDB_PRESENT')
                 finally:
-                    path.write_bytes(original)
-            for name, change in [
-                ('secret-qr.json', lambda d: d['data'].update({'key-ring.json': base64.b64encode(b'{"keys":{}}').decode()})),
-                ('secret-env.json', lambda d: d['data'].update(MAIL_PASSWORD=base64.b64encode(b'changed').decode())),
-                ('deployment.json', lambda d: d['spec']['template']['spec']['containers'][0]['resources']['limits'].update(memory='1Gi')),
-                ('configmap.json', lambda d: d['data'].update(TICKET_WORKERS_ENABLED='false')),
-            ]:
-                path = baseline / name
-                original = path.read_bytes()
-                doc = json.loads(original)
-                change(doc)
-                path.write_text(json.dumps(doc))
-                try:
-                    reject(pilot, 'TICKET_WRITER_REVISION_REQUIRED')
-                finally:
-                    path.write_bytes(original)
-            # Live-only stale pinning must be explicitly cleared in the effective apply, not canonical snapshot.
+                    path.unlink()
+            (root / 'ticket-hpa-drift-after-rollout').touch()
+            assert run({}).returncode == 0
+            assert live('HorizontalPodAutoscaler')['spec']['maxReplicas'] == 1
             live_path = root / 'api/Deployment.json'
             doc = live('Deployment')
             doc['spec']['template']['spec']['affinity']['nodeAffinity'] = {'requiredDuringSchedulingIgnoredDuringExecution': {'nodeSelectorTerms': []}}
             live_path.write_text(json.dumps(doc))
-            result = run({})
-            assert result.returncode == 0, result.stdout + result.stderr
-            writer = (state / 'current').read_text().strip()
+            assert run({}, 'recreate').returncode == 0
             assert not live('Deployment')['spec']['template']['spec']['affinity'].get('nodeAffinity')
-            assert 'nodeAffinity' not in json.loads((state / writer / 'deployment.json').read_text())['spec']['template']['spec']['affinity']
-            result = run(pilot)
+            newest = (state / 'current').read_text().strip()
+            assert not (state / newest / 'writer-baseline').exists()
+            legacy = state / ('1700000000-' + SHA[:12] + '-778')
+            shutil.copytree(state / newest, legacy)
+            old_image = REPOSITORY.replace('payment-service', 'ticket-service') + 'e' * 64
+            (legacy / 'image').write_text(old_image + '\n')
+            doc = json.loads((legacy / 'deployment.json').read_text())
+            doc['spec']['template']['metadata']['annotations']['flash-ticket/release'] = legacy.name
+            doc['spec']['template']['spec']['containers'][0]['image'] = old_image
+            (legacy / 'deployment.json').write_text(json.dumps(doc))
+            old_config = json.loads((legacy / 'configmap.json').read_text())
+            old_config['data'].update(TICKET_DB_URL='jdbc:postgresql://writer.fixture:5432/ticket_db', TICKET_DB_USERNAME='legacy_ticket')
+            (legacy / 'configmap.json').write_text(json.dumps(old_config))
+            old_secret = json.loads((legacy / 'secret-env.json').read_text())
+            old_secret['data'] = {key: base64.b64encode(value.encode()).decode() for key, value in dict(business, TICKET_DB_PASSWORD='legacy-ticket-password', TICKET_LIST_REPLICA_ENABLED='false').items()}
+            (legacy / 'secret-env.json').write_text(json.dumps(old_secret))
+            preserved = {path.name: path.read_bytes() for path in legacy.iterdir() if path.is_file() and path.name in ('image', 'deployment.json', 'configmap.json', 'secret-env.json', 'secret-qr.json', 'hpa.json')}
+            new_image = command[3]
+            command[3] = old_image
+            (state / 'previous').write_text(legacy.name + '\n')
+            result = run({}, 'rollback')
             assert result.returncode == 0, result.stdout + result.stderr
-            active = state / (state / 'current').read_text().strip()
-            assert (active / 'writer-baseline').read_text().strip() == writer
-            for broken in (None, '../invalid'):
-                pointer = active / 'writer-baseline'
-                original = pointer.read_bytes()
-                if broken is None:
-                    pointer.unlink()
-                else:
-                    pointer.write_text(broken)
-                try:
-                    reject(pilot, 'TICKET_WRITER_REVISION_REQUIRED')
-                finally:
-                    pointer.write_bytes(original)
-            assert run(pilot).returncode == 0
-            assert (state / 'previous').read_text().strip() == writer
-            (root / 'fail-once').touch()  # Simulated Pending/rollout failure retains/restores old writer profile.
-            result = run(pilot)
-            assert result.returncode and 'RESTORED_PREVIOUS' in result.stderr
-            assert (state / 'current').read_text().strip() == writer
-            assert (state / 'previous').read_text().strip() == writer
-            assert (root / 'state/k8s/ticket-service.current').read_text().strip() == command[3]
-            assert prefix + 'ENABLED' not in live('Secret-ticket-service-secret')['data']
+            assert (state / 'current').read_text().strip() == legacy.name
+            assert live('Secret-ticket-service-secret') == old_secret
+            assert live('ConfigMap') == old_config
+            assert live('Deployment')['spec']['template']['spec']['containers'][0]['image'] == old_image
             assert live('Secret-ticket-qr-key-ring')['data'] == original_qr
-            assert run(pilot).returncode == 0
-            assert run({'ENABLED': 'false'}).returncode == 0
-            assert (state / 'previous').read_text().strip() == writer
-            writer = (state / 'current').read_text().strip()
-            assert run(pilot).returncode == 0
+            command[3] = new_image
+            (root / 'fail-once').touch()
+            result = run({})
+            assert result.returncode and 'RESTORED_PREVIOUS' in result.stderr, result.stdout + result.stderr
+            assert (state / 'current').read_text().strip() == (state / 'previous').read_text().strip() == legacy.name
+            assert live('Secret-ticket-service-secret') == old_secret and live('ConfigMap') == old_config
+            assert live('Deployment')['spec']['template']['spec']['containers'][0]['image'] == old_image
+            assert (root / 'state/k8s/ticket-service.current').read_text().strip() == old_image
+            assert run({}).returncode == 0
+            modern = (state / 'current').read_text().strip()
+            assert (state / 'previous').read_text().strip() == legacy.name
+            assert live('Secret-ticket-service-secret')['data']['PG_PASSWORD'] == base64.b64encode(database['PG_PASSWORD'].encode()).decode()
+            assert 'TICKET_DB_URL' not in live('ConfigMap')['data']
+            command[3] = old_image
+            assert run({}, 'rollback').returncode == 0
+            command[3] = new_image
             env_file.unlink()
             result = subprocess.run([*command, 'rollback'], env=env, capture_output=True, text=True, timeout=90)
             assert result.returncode == 0, result.stdout + result.stderr
-            assert (state / 'current').read_text().strip() == writer
-            assert live('Deployment')['spec']['replicas'] == 1
-            # Legacy infra rollback is separate and keeps its explicitly pinned HPA1/2 snapshot.
-            legacy = state / writer
-            doc = json.loads((legacy / 'hpa.json').read_text())
-            doc['spec']['maxReplicas'] = 2
-            (legacy / 'hpa.json').write_text(json.dumps(doc))
+            assert (state / 'current').read_text().strip() == modern
+            assert live('Deployment')['spec']['template']['spec']['containers'][0]['image'] == command[3]
+            assert 'PG_PASSWORD' in live('Secret-ticket-service-secret')['data']
+            assert preserved == {name: (legacy / name).read_bytes() for name in preserved}, 'LEGACY_TICKET_SNAPSHOT_MUTATED'
+            # Legacy HPA1/2 remains rollback-only, never an accepted new deployment profile.
+            old_hpa = json.loads((legacy / 'hpa.json').read_text())
+            old_hpa['spec']['maxReplicas'] = 2
+            (legacy / 'hpa.json').write_text(json.dumps(old_hpa))
             doc = json.loads((legacy / 'deployment.json').read_text())
             doc['spec']['template']['spec']['affinity'] = {'nodeAffinity': {'requiredDuringSchedulingIgnoredDuringExecution': {'nodeSelectorTerms': []}}}
             (legacy / 'deployment.json').write_text(json.dumps(doc))
-            (legacy / 'writer-baseline').unlink(missing_ok=True)
+            (state / 'previous').write_text(legacy.name + '\n')
+            command[3] = old_image
             result = subprocess.run([*command, 'rollback'], env=env, capture_output=True, text=True, timeout=90)
             assert result.returncode == 0, result.stdout + result.stderr
             assert live('HorizontalPodAutoscaler')['spec']['maxReplicas'] == 2
             assert 'nodeAffinity' in live('Deployment')['spec']['template']['spec']['affinity']
         finally:
             server.shutdown()
-    print('Ticket fixtures passed: recovery-1/no-PDB, strict reader guards, semantic QR baseline and restore pointers.')
-
+    print('Ticket fixtures passed: PG source/budget, recovery-1/no-PDB, old/new image-config rollback and failure restore.')
 
 if __name__ == '__main__':
     if sys.argv[1:2] == ['--kubectl']:

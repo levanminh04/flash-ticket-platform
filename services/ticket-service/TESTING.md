@@ -1,5 +1,15 @@
 # Kiểm tra Ticket
 
+## Routing mới — local execution 28/11/2026, chưa triển khai
+
+- Theo plan `docs/java-workflow/plans/2026-11-28-ticket-read-write-routing-plan.md`: hai pool `app.db.write/read`, lazy router theo transaction readOnly, một JpaTransactionManager cho JPA/JDBC. Chỉ list vé theo order mở readOnly/RR; QR, check-in, redelivery, probe và workers giữ primary.
+- Bỏ marker/WAL gate/facade/reader flags cũ. List chấp nhận eventual consistency, **không freshness15s hoặc fallback writer**; owner/counts/contract cũ giữ nguyên.
+- Final combined physical: **35 tests, 0 failures/errors/skips** — TicketPostgresIT22 + TicketReadWriteRoutingIT10 + TicketSagaBrokerIT3. Đã kiểm JPA/JDBC cùng physical connection/role/PID, A1replica/RR/owner, outerwriteprimary, primaryexceptions dưới lag, readeroutage khôngfallback, atomiccommit/rollback và một manager/EMF cả hai mode.
+- Full Maven verify chạy ngay sau physical: **234 tests, 0 failures/errors/skips**, Spotless119filesclean, SpotBugs0finding, BUILD SUCCESS. Targeted core46tests cũng đã đạt trước đó.
+- User duyệt đổi riêng fixture test: PostgreSQL host25432/25433, Rabbitlocal25434; CIsharedRabbit5672/containerports không đổi. Không sửa Windows reservation hoặc productionport. Broker probe nonroot/check_running tránh cookie/startuprace; Dockerlabel JSON và bounded replaypause giữ guardcleanup. Fixture cuối178ee2d75040 đã dọn theo user duyệt:3containers/2PGvolumes/network, exit0; list theo label xác nhận không còn. Giữ logs/generatedfiles trong ignoredtarget.
+- CI source đã thêm prepare/combined `TicketPostgresIT,TicketReadWriteRoutingIT,TicketSagaBrokerIT`/cleanup; chưa chạy CI. Maven `verify` thường không tự chạy `*IT` vì chưa có Failsafe.
+- Env examples/configmap và Ticket guard/fixture old↔new rollback đã tích hợp vào source chung. Actual targeted Ticket và **full deploy7/7nhóm PASS**, exit0: Generic/Frontend/Assistant/Booking/Event/Ticket/Payment; kiểm PG source/budget/hostname và restore nguyên image/config/QR/state. Discovery17tests và rollout hooks PASS. Routing shell cần jq: **SKIPPED theo yêu cầu user**, không tính PASS; lần trước exit127 vì thiếu jq. Giữ nguyên test. **Không deploy riêng config mới với image cũ.** Physical IT đã đạt local; không suy thành nghiệm thu production hoặc quyền commit/push/deploy.
+
 Từ `services/ticket-service`, Maven dùng Java **21** theo `pom.xml`, Enforcer yêu cầu
 `[21,22)`. Các report ngày 26/10 và resource 119 bên dưới là bằng chứng lịch sử,
 không chứng minh selective reader hoặc rollout một Pod hiện tại.
