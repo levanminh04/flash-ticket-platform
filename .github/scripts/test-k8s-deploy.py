@@ -1360,7 +1360,7 @@ def ticket_fixture(root, bash, env, scripts):
             assert all(stored.get(key) == value for key, value in database.items()), 'TICKET_PG_KEYS_NOT_RENDERED'
             assert stored.get('REDIS_PASSWORD') == business['REDIS_PASSWORD'], 'TICKET_REDIS_KEY_NOT_RENDERED'
             redis_config = live('ConfigMap')['data']
-            assert redis_config['REDIS_HOST'] == '172.31.41.236' and redis_config['REDIS_PORT'] == '6379'
+            assert redis_config['REDIS_HOST'] == '10.100.1.12' and redis_config['REDIS_PORT'] == '6379'
             assert redis_config['TICKET_BUYER_TICKETS_CACHE_TTL'] == 'PT10S'
             assert redis_config['TICKET_BUYER_TICKETS_CACHE_KEY_PREFIX'] == 'flash-ticket:prod:ticket:buyer-tickets:v1:'
             reject({'REDIS_PASSWORD': ''}, 'MISSING_SECRET_KEYS REDIS_PASSWORD')
