@@ -103,6 +103,8 @@ spring:
             - ${TICKET_KEYCLOAK_AUDIENCE:${KEYCLOAK_AUDIENCE:flash-ticket-api}}
 
 ticket:
+  listeners:
+    issuance-concurrency: ${TICKET_ISSUANCE_CONCURRENCY:1}
   buyer-tickets-cache:
     ttl: ${TICKET_BUYER_TICKETS_CACHE_TTL:PT10S}
     key-prefix: ${TICKET_BUYER_TICKETS_CACHE_KEY_PREFIX:flash-ticket:dev:ticket:buyer-tickets:v1:}
@@ -118,6 +120,8 @@ ticket:
     completed-result-routing-key: ${TICKET_COMPLETED_RESULT_ROUTING_KEY:ticket.issuance-result.v1}
     failed-result-routing-key: ${TICKET_FAILED_RESULT_ROUTING_KEY:ticket.issuance-result.v1}
   outbox:
+    batch-size: ${TICKET_OUTBOX_BATCH_SIZE:20}
+    poll-delay: ${TICKET_OUTBOX_POLL_DELAY:1s}
     confirm-timeout: ${TICKET_OUTBOX_CONFIRM_TIMEOUT:5s}
     claim-lease: ${TICKET_OUTBOX_CLAIM_LEASE:30s}
   delivery:

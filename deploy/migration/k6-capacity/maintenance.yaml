@@ -1,0 +1,137 @@
+# Template only: render with exact canonical issuer and verified current frontend digest.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: capacity-maintenance-config
+  namespace: flash-ticket
+data:
+  nginx.conf: |
+    worker_processes 1;
+    pid /tmp/nginx.pid;
+    error_log /dev/stderr warn;
+    events { worker_connections 256; }
+    http {
+      access_log off;
+      server_tokens off;
+      client_body_temp_path /tmp/client_temp;
+      proxy_temp_path /tmp/proxy_temp;
+      fastcgi_temp_path /tmp/fastcgi_temp;
+      uwsgi_temp_path /tmp/uwsgi_temp;
+      scgi_temp_path /tmp/scgi_temp;
+      server {
+        listen 5173;
+        location = /healthz { return 200; }
+        location / {
+          add_header Retry-After "120" always;
+          add_header Cache-Control "no-store" always;
+          return 503;
+        }
+      }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: capacity-maintenance
+  namespace: flash-ticket
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: capacity-maintenance
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: capacity-maintenance
+    spec:
+      automountServiceAccountToken: false
+      nodeSelector:
+        flash-ticket/role: application
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+      containers:
+        - name: maintenance
+          image: __FRONTEND_IMAGE__
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 5173
+          resources:
+            requests: {cpu: 25m, memory: 32Mi}
+            limits: {memory: 64Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          readinessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 2
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 10
+          volumeMounts:
+            - name: config
+              mountPath: /etc/nginx/nginx.conf
+              subPath: nginx.conf
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: config
+          configMap:
+            name: capacity-maintenance-config
+        - name: tmp
+          emptyDir: {medium: Memory, sizeLimit: 64Mi}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: capacity-maintenance
+  namespace: flash-ticket
+spec:
+  selector:
+    app.kubernetes.io/name: capacity-maintenance
+  ports:
+    - name: http
+      port: 5173
+      targetPort: http
+---
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: capacity-maintenance-path
+  namespace: flash-ticket
+spec:
+  # Public /healthz cũng trả503; kubelet gọi trực tiếp Pod /healthz vẫn200.
+  replacePath:
+    path: /__capacity_maintenance
+---
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  name: capacity-maintenance
+  namespace: flash-ticket
+spec:
+  entryPoints: [websecure]
+  routes:
+    - kind: Rule
+      match: 'Host(`__AUTH_HOST__`) && Method(`GET`) && (Path(`__DISCOVERY_PATH__`) || Path(`__CERTS_PATH__`))'
+      priority: 10001
+      services:
+        - name: keycloak
+          port: 8080
+    - kind: Rule
+      match: 'Host(`__WEB_HOST__`) || Host(`__AUTH_HOST__`)'
+      priority: 10000
+      middlewares:
+        - name: capacity-maintenance-path
+      services:
+        - name: capacity-maintenance
+          port: 5173
+  tls:
+    certResolver: letsencrypt

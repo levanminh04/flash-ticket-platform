@@ -4,6 +4,10 @@ server:
 spring:
   application:
     name: payment-service
+  task:
+    scheduling:
+      pool:
+        size: ${SPRING_TASK_SCHEDULING_POOL_SIZE:1}
   data:
     redis:
       host: ${REDIS_HOST}
@@ -89,6 +93,13 @@ app:
         socketTimeout: 5
 
 payment:
+  outbox:
+    publish-batch-size: ${PAYMENT_OUTBOX_PUBLISH_BATCH_SIZE:20}
+    batch-size: ${PAYMENT_WORKER_BATCH_SIZE:20}
+    poll-delay: ${PAYMENT_OUTBOX_POLL_DELAY:1000}
+  listeners:
+    decision-concurrency: ${PAYMENT_DECISION_CONCURRENCY:1}
+    issuance-concurrency: ${PAYMENT_ISSUANCE_CONCURRENCY:1}
   read-cache:
     key-prefix: ${PAYMENT_READ_CACHE_KEY_PREFIX:flash-ticket:dev:payment:client-read:v1:}
     payment-status-ttl: ${PAYMENT_STATUS_CACHE_TTL:PT2S}

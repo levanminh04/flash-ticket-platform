@@ -1,0 +1,58 @@
+# Restore only: copied cookie + full node database, no credential or topology hook.
+name: flash-ticket-rabbitmq-restore
+services:
+  rabbitmq:
+    image: ${RABBITMQ_IMAGE:?verified RabbitMQ image digest required}
+    hostname: rabbitmq
+    user: "${RABBITMQ_UID:?observed UID required}:${RABBITMQ_GID:?observed GID required}"
+    restart: "no"
+    mem_limit: 2g
+    stop_grace_period: 120s
+    environment:
+      RABBITMQ_NODENAME: rabbit@rabbitmq
+      RABBITMQ_CONFIG_FILE: /run/rabbitmq/rabbitmq
+    entrypoint:
+      - /bin/sh
+      - -eu
+      - -c
+      - |
+        test -s /var/lib/rabbitmq/.erlang.cookie
+        test -d /var/lib/rabbitmq/mnesia/rabbit@rabbitmq
+        # Không import definitions hoặc khởi tạo user trên node được restore.
+        if grep -Eq '^[[:space:]]*(definitions\.|management\.load_definitions)' /run/rabbitmq/rabbitmq.conf; then
+          printf '%s\n' 'RESTORE_REJECTED_IMPORT_CONFIG' >&2
+          exit 1
+        fi
+        exec rabbitmq-server
+    ports:
+      - target: 5672
+        published: "5672"
+        host_ip: ${RABBITMQ_PRIVATE_IP:?verified private IP required}
+      - target: 15672
+        published: "15672"
+        host_ip: ${RABBITMQ_PRIVATE_IP:?verified private IP required}
+    volumes:
+      - type: volume
+        source: rabbitmq-data
+        target: /var/lib/rabbitmq
+      - type: bind
+        source: ${RABBITMQ_CONFIG_DIR:?protected restore config without definition import required}
+        target: /run/rabbitmq
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${RABBITMQ_ENABLED_PLUGINS_FILE:?copied enabled_plugins file required}
+        target: /etc/rabbitmq/enabled_plugins
+        read_only: true
+        bind:
+          create_host_path: false
+    networks: [database]
+volumes:
+  rabbitmq-data:
+    external: true
+    name: ${RABBITMQ_DATA_VOLUME:?imported full RabbitMQ node data volume required}
+networks:
+  database:
+    external: true
+    name: ${RESTORE_NETWORK:?verified Docker bridge network required}

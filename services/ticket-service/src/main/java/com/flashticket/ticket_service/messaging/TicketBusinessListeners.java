@@ -54,6 +54,7 @@ public class TicketBusinessListeners {
   @RabbitListener(
       queues = "${ticket.messaging.issuance-queue}",
       ackMode = "MANUAL",
+      concurrency = "${ticket.listeners.issuance-concurrency:1}",
       messageConverter = "ticketRawMessageConverter")
   public void issue(Message message, Channel channel) throws IOException {
     consume(message, channel, IssueTickets.class, tickets::issue);

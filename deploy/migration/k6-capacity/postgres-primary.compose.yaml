@@ -1,0 +1,77 @@
+# Restore-only. Inventory must identify a verified digest and already-copied volumes.
+name: flash-ticket-primary-restore
+services:
+  postgres-primary:
+    image: ${PG_IMAGE:?verified postgres image digest required}
+    user: "${PG_UID:?observed UID required}:${PG_GID:?observed GID required}"
+    restart: "no"
+    mem_limit: 5g
+    shm_size: 1g
+    stop_grace_period: 120s
+    environment:
+      PGDATA: ${PGDATA_PATH:?observed absolute PGDATA path required}
+    entrypoint:
+      - /bin/sh
+      - -eu
+      - -c
+      - |
+        # Không init/chown dữ liệu; source phải clean-stop và copy đầy đủ trước start.
+        test -f "$$PGDATA/PG_VERSION"
+        test "$$(cat "$$PGDATA/PG_VERSION")" = 16
+        test ! -e "$$PGDATA/standby.signal"
+        test ! -e "$$PGDATA/recovery.signal"
+        test ! -e "$$PGDATA/postmaster.pid"
+        exec postgres "$$@"
+      - primary-restore
+    command:
+      - -c
+      - listen_addresses=*
+      - -c
+      - max_connections=150
+      - -c
+      - superuser_reserved_connections=3
+      - -c
+      - shared_buffers=1GB
+      - -c
+      - work_mem=4MB
+      - -c
+      - maintenance_work_mem=128MB
+      - -c
+      - fsync=on
+      - -c
+      - full_page_writes=on
+      - -c
+      - synchronous_commit=on
+      - -c
+      - synchronous_standby_names=ANY 1 (ft176_standby)
+      - -c
+      - ssl=on
+      - -c
+      - ssl_cert_file=/run/postgres-tls/server.crt
+      - -c
+      - ssl_key_file=/run/postgres-tls/server.key
+      - -c
+      - hba_file=/run/postgres-tls/pg_hba.conf
+    ports:
+      - target: 5432
+        published: "5432"
+        host_ip: ${PG_PRIMARY_PRIVATE_IP:?verified private IP required}
+    volumes:
+      - type: volume
+        source: primary-data
+        target: ${PG_VOLUME_TARGET:?observed PG data mount target required}
+      - type: bind
+        source: ${PG_PRIMARY_TLS_DIR:?protected copied TLS and HBA directory required}
+        target: /run/postgres-tls
+        read_only: true
+        bind:
+          create_host_path: false
+    networks: [database]
+volumes:
+  primary-data:
+    external: true
+    name: ${PG_PRIMARY_VOLUME:?imported primary data volume required}
+networks:
+  database:
+    external: true
+    name: ${RESTORE_NETWORK:?verified Docker bridge network required}

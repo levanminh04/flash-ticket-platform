@@ -1,0 +1,33 @@
+# Standalone only; stop for a replica-set source rather than changing topology.
+name: flash-ticket-mongodb-restore
+services:
+  mongodb:
+    image: ${MONGO_IMAGE:?verified MongoDB image digest required}
+    user: "${MONGO_UID:?observed UID required}:${MONGO_GID:?observed GID required}"
+    restart: "no"
+    mem_limit: 2g
+    stop_grace_period: 120s
+    entrypoint:
+      - /bin/sh
+      - -eu
+      - -c
+      - |
+        test -s /data/db/WiredTiger
+        exec mongod --auth --dbpath /data/db --wiredTigerCacheSizeGB 0.5 --bind_ip_all
+    ports:
+      - target: 27017
+        published: "27017"
+        host_ip: ${MONGO_PRIVATE_IP:?verified private IP required}
+    volumes:
+      - type: volume
+        source: mongo-data
+        target: /data/db
+    networks: [database]
+volumes:
+  mongo-data:
+    external: true
+    name: ${MONGO_DATA_VOLUME:?imported MongoDB data volume required}
+networks:
+  database:
+    external: true
+    name: ${RESTORE_NETWORK:?verified Docker bridge network required}

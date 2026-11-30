@@ -1,0 +1,28 @@
+{
+  "name": "k6-full-flow",
+  "version": 1,
+  "targets": {
+    "api-gateway": {"replicas": 4, "cpuMilli": 350, "memoryRequestMi": 512, "memoryLimitMi": 1024, "writerMax": 0, "readerMax": 0},
+    "event-service": {"replicas": 4, "cpuMilli": 350, "memoryRequestMi": 512, "memoryLimitMi": 1024, "writerMax": 2, "readerMax": 4},
+    "booking-service": {
+      "replicas": 4, "cpuMilli": 600, "memoryRequestMi": 768, "memoryLimitMi": 1536, "writerMax": 10, "readerMax": 4,
+      "environment": {"BOOKING_ACCEPT_PAYMENT_CONCURRENCY": "2", "BOOKING_OUTBOX_BATCH_SIZE": "100", "BOOKING_OUTBOX_POLL_INTERVAL": "PT0.02S"}
+    },
+    "payment-service": {
+      "replicas": 3, "cpuMilli": 400, "memoryRequestMi": 640, "memoryLimitMi": 1024, "writerMax": 8, "readerMax": 2,
+      "environment": {"PAYMENT_DECISION_CONCURRENCY": "2", "PAYMENT_ISSUANCE_CONCURRENCY": "2", "PAYMENT_OUTBOX_PUBLISH_BATCH_SIZE": "100", "PAYMENT_WORKER_BATCH_SIZE": "20", "PAYMENT_OUTBOX_POLL_DELAY": "20", "SPRING_TASK_SCHEDULING_POOL_SIZE": "2"}
+    },
+    "ticket-service": {
+      "replicas": 3, "cpuMilli": 400, "memoryRequestMi": 512, "memoryLimitMi": 1024, "writerMax": 6, "readerMax": 2,
+      "environment": {"TICKET_ISSUANCE_CONCURRENCY": "2", "TICKET_OUTBOX_BATCH_SIZE": "100", "TICKET_OUTBOX_POLL_DELAY": "20ms", "TICKET_WORKER_BATCH_SIZE": "20", "TICKET_WORKER_POLL_DELAY": "1s"}
+    },
+    "user-service": {"replicas": 1, "cpuMilli": 100, "memoryRequestMi": 384, "memoryLimitMi": 768, "writerMax": 0, "readerMax": 0},
+    "keycloak": {
+      "replicas": 1, "cpuMilli": 250, "memoryRequestMi": 512, "memoryLimitMi": 1024, "writerMax": 20, "readerMax": 0,
+      "environment": {"KC_DB_POOL_INITIAL_SIZE": "5", "KC_DB_POOL_MIN_SIZE": "5", "KC_DB_POOL_MAX_SIZE": "20"}
+    },
+    "discovery-server": {"replicas": 1, "cpuMilli": 50, "memoryRequestMi": 256, "memoryLimitMi": 384, "writerMax": 0, "readerMax": 0},
+    "frontend": {"replicas": 1, "cpuMilli": 25, "memoryRequestMi": 32, "memoryLimitMi": 64, "writerMax": 0, "readerMax": 0},
+    "assistant-service": {"replicas": 1, "cpuMilli": 200, "memoryRequestMi": 512, "memoryLimitMi": 768, "writerMax": 0, "readerMax": 0}
+  }
+}
