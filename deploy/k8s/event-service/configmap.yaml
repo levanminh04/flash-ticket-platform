@@ -12,13 +12,13 @@ data:
   EUREKA_CLIENT_ENABLED: 'true'
   KEYCLOAK_ISSUER_URI: https://auth.flashticket.sondimid.cloud/realms/flash-ticket
   EVENT_SERVICE_PORT: '8086'
-  RABBITMQ_HOST: 172.31.41.236
+  RABBITMQ_HOST: 10.100.1.13
   RABBITMQ_PORT: '5672'
   RABBITMQ_USERNAME: flash_ticket_app
   RABBITMQ_VHOST: /
   RABBITMQ_BUSINESS_EXCHANGE: business.ex
-  KEYCLOAK_TOKEN_URI: http://172.31.41.236:8080/realms/flash-ticket/protocol/openid-connect/token
-  KEYCLOAK_JWK_SET_URI: http://172.31.41.236:8080/realms/flash-ticket/protocol/openid-connect/certs
+  KEYCLOAK_TOKEN_URI: http://keycloak.flash-ticket.svc.cluster.local:8080/realms/flash-ticket/protocol/openid-connect/token
+  KEYCLOAK_JWK_SET_URI: http://keycloak.flash-ticket.svc.cluster.local:8080/realms/flash-ticket/protocol/openid-connect/certs
   KEYCLOAK_AUDIENCE: flash-ticket-api
   EVENT_READ_MODEL_ENABLED: 'true'
   EVENT_PAYMENT_BASE_URL: ''

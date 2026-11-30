@@ -10,6 +10,7 @@ services:
     stop_grace_period: 120s
     environment:
       PGDATA: ${PGDATA_PATH:?observed absolute PGDATA path required}
+      PGSERVICEFILE: /run/postgres-standby/pg_service.conf
     entrypoint:
       - /bin/sh
       - -eu
@@ -26,6 +27,9 @@ services:
       - listen_addresses=*
       - -c
       - hot_standby=on
+      - -c
+      # Không để host cũ trong postgresql.auto.conf thắng cấu hình migration.
+      - primary_conninfo=service=seed
       - -c
       - max_connections=150
       - -c

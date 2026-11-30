@@ -12,16 +12,16 @@ data:
   EUREKA_CLIENT_ENABLED: 'true'
   KEYCLOAK_ISSUER_URI: https://auth.flashticket.sondimid.cloud/realms/flash-ticket
   TICKET_SERVICE_PORT: '8084'
-  REDIS_HOST: 172.31.41.236
+  REDIS_HOST: 10.100.1.12
   REDIS_PORT: '6379'
   TICKET_BUYER_TICKETS_CACHE_TTL: PT10S
   TICKET_BUYER_TICKETS_CACHE_KEY_PREFIX: 'flash-ticket:prod:ticket:buyer-tickets:v1:'
-  RABBITMQ_HOST: 172.31.41.236
+  RABBITMQ_HOST: 10.100.1.13
   RABBITMQ_PORT: '5672'
   RABBITMQ_USERNAME: flash_ticket_app
   RABBITMQ_VHOST: /
   RABBITMQ_BUSINESS_EXCHANGE: business.ex
-  KEYCLOAK_JWK_SET_URI: http://172.31.41.236:8080/realms/flash-ticket/protocol/openid-connect/certs
+  KEYCLOAK_JWK_SET_URI: http://keycloak.flash-ticket.svc.cluster.local:8080/realms/flash-ticket/protocol/openid-connect/certs
   KEYCLOAK_AUDIENCE: flash-ticket-api
   TICKET_BUSINESS_ENABLED: 'true'
   TICKET_LISTENERS_ENABLED: 'true'

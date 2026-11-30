@@ -22,11 +22,17 @@ services:
       - type: volume
         source: mongo-data
         target: /data/db
+      - type: volume
+        source: mongo-config
+        target: /data/configdb
     networks: [database]
 volumes:
   mongo-data:
     external: true
     name: ${MONGO_DATA_VOLUME:?imported MongoDB data volume required}
+  mongo-config:
+    external: true
+    name: ${MONGO_CONFIG_VOLUME:?imported MongoDB config volume required}
 networks:
   database:
     external: true

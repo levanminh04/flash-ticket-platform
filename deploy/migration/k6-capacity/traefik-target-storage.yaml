@@ -1,0 +1,35 @@
+# Target-only storage; apply during the approved migration, not to the source claim.
+# ACME content must be cold-copied with Traefik stopped before mounting this claim.
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: traefik-acme-ft183
+spec:
+  capacity:
+    storage: 128Mi
+  volumeMode: Filesystem
+  accessModes: [ReadWriteOnce]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: ""
+  local:
+    path: /opt/flash-ticket-infra/traefik-acme
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: kubernetes.io/hostname
+              operator: In
+              values: [ft183]
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: traefik-acme-ft183
+  namespace: kube-system
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: ""
+  volumeName: traefik-acme-ft183
+  resources:
+    requests:
+      storage: 128Mi
