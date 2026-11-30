@@ -1,6 +1,8 @@
 import { Navigate, useParams, useSearchParams } from "react-router-dom";
 
-export default function OrganizerEventSeatingPage() {
+export default function OrganizerEventSeatingPage({
+  destinationStep,
+}: { destinationStep?: "media" | "sectors" | "tickets" } = {}) {
   const { eventId } = useParams<{ eventId: string }>();
   const [searchParams] = useSearchParams();
 
@@ -18,5 +20,14 @@ export default function OrganizerEventSeatingPage() {
       ? "review"
       : "sectors";
 
-  return <Navigate to={`/organizer/events/${eventId}/edit?step=${mappedStep}`} replace />;
+  const nextParams = destinationStep ? new URLSearchParams(searchParams) : new URLSearchParams();
+  if (destinationStep) {
+    // URL cũ chỉ chọn bước editor, không mang theo lệnh mở/tạo cấu hình cũ.
+    for (const key of ["setup", "setupMode", "mode", "create", "sector", "sectorId", "phase"]) {
+      nextParams.delete(key);
+    }
+  }
+  nextParams.set("step", destinationStep ?? mappedStep);
+
+  return <Navigate to={`/organizer/events/${eventId}/edit?${nextParams}`} replace />;
 }

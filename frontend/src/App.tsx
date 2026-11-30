@@ -31,9 +31,6 @@ const OrganizerProfilePage = lazy(() => import("./pages/Organizer/OrganizerProfi
 const OrganizerEventsPage = lazy(() => import("./pages/Organizer/OrganizerEventsPage"));
 const OrganizerEventSeatingPage = lazy(() => import("./pages/Organizer/OrganizerEventSeatingPage"));
 const OrganizerEventCreatePage = lazy(() => import("./pages/Organizer/OrganizerEventCreatePage"));
-const OrganizerTicketTypesPage = lazy(() => import("./pages/Organizer/OrganizerTicketTypesPage"));
-const OrganizerLayoutPage = lazy(() => import("./pages/Organizer/OrganizerLayoutPage"));
-const OrganizerSeatMapPage = lazy(() => import("./pages/Organizer/OrganizerSeatMapPage"));
 
 import { ReactKeycloakProvider, useKeycloak } from "@react-keycloak/web";
 import keycloak from "./lib/keycloak";
@@ -76,7 +73,7 @@ function OrganizerApplyRoute() {
   return <OrganizerApplyPage />;
 }
 
-function AppRoutes() {
+export function AppRoutes() {
   const location = useLocation();
   const isTicketSelectionPath = /^\/events\/[^/]+\/book$/.test(location.pathname);
   const usesStandaloneShell = standaloneShellPaths.some(
@@ -140,20 +137,20 @@ function AppRoutes() {
           />
           <Route
             path="/organizer/events/:eventId/media"
-            element={<OrganizerMediaPage />}
+            element={<OrganizerEventSeatingPage destinationStep="media" />}
           />
           <Route
             path="/organizer/events/:eventId/ticket-types"
-            element={<OrganizerTicketTypesPage />}
+            element={<OrganizerEventSeatingPage destinationStep="tickets" />}
           />
           <Route
             path="/organizer/events/:eventId/layout"
-            element={<OrganizerLayoutPage />}
+            element={<OrganizerEventSeatingPage destinationStep="sectors" />}
           />
           <Route path="/organizer/events/:eventId/configure-seating" element={<OrganizerEventSeatingPage />} />
           <Route
             path="/organizer/events/:eventId/seat-map"
-            element={<OrganizerSeatMapPage />}
+            element={<OrganizerEventSeatingPage destinationStep="sectors" />}
           />
           <Route
             path="/organizer/profile"
@@ -194,9 +191,7 @@ function App() {
     >
       <QueryClientProvider client={queryClient}>
         <AssistantConversationProvider>
-        <Router
-          future={{ v7_startTransition: true, v7_relativeSplatPath: true }}
-        >
+        <Router>
           <AppRoutes />
         </Router>
         </AssistantConversationProvider>
