@@ -99,9 +99,13 @@ public class EventErrors {
   ResponseEntity<ProblemResponses.Problem> database(
       DataAccessException error, HttpServletRequest request) {
     Throwable cause = error;
+    Throwable rootCause = error;
+    String sqlState = null;
     while (cause != null) {
+      rootCause = cause;
       if (cause instanceof java.sql.SQLException sql) {
         String state = sql.getSQLState();
+        if (state != null) sqlState = state;
         if ("23505".equals(state))
           return response(request, 409, "CONFIGURATION_CONFLICT", List.of());
         if ("23503".equals(state) || "23514".equals(state))
@@ -111,6 +115,16 @@ public class EventErrors {
       }
       cause = cause.getCause();
     }
+    org.slf4j.LoggerFactory.getLogger(EventErrors.class)
+        .atError()
+        .addKeyValue("eventName", "event.database-failed")
+        .addKeyValue("operation", "database")
+        .addKeyValue("outcome", "FAILED")
+        .addKeyValue("errorType", rootCause.getClass().getSimpleName())
+        .addKeyValue(
+            "errorCode",
+            sqlState == null || sqlState.isBlank() ? "SQLSTATE_UNKNOWN" : "SQLSTATE_" + sqlState)
+        .log("Event database request failed");
     return response(request, 503, "STORAGE_UNAVAILABLE", List.of());
   }
 
