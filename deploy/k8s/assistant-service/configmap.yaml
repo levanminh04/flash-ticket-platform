@@ -17,7 +17,7 @@ data:
   ASSISTANT_EVENT_BASE_URL: http://event-service:8086
   ASSISTANT_BOOKING_BASE_URL: http://booking-service:8082
   ASSISTANT_MODEL_BASE_URL: https://model.sondimid.cloud/v1
-  ASSISTANT_MODEL_NAME: gemini-3.8-flash-high
+  ASSISTANT_MODEL_NAME: gpt-6-luna
   SPRING_APPLICATION_JSON: >-
     {"server":{"shutdown":"graceful"},
     "spring":{"lifecycle":{"timeout-per-shutdown-phase":"60s"}},
