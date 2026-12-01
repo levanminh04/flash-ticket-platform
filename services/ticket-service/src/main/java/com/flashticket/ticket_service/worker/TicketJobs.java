@@ -18,6 +18,10 @@ public final class TicketJobs {
   private final TicketDeliveryWorker delivery;
   private final int batch;
 
+  // Chỉ relay dùng batch riêng; delivery/cancel giữ cấu hình worker cũ.
+  @Value("${ticket.outbox.batch-size:20}")
+  private int outboxBatchSize;
+
   @edu.umd.cs.findbugs.annotations.SuppressFBWarnings(
       value = "EI_EXPOSE_REP2",
       justification = "Shares Spring-managed infrastructure; no dependency accessor is exposed.")
@@ -33,9 +37,9 @@ public final class TicketJobs {
     this.batch = batch;
   }
 
-  @Scheduled(fixedDelayString = "${ticket.workers.poll-delay:1s}")
+  @Scheduled(fixedDelayString = "${ticket.outbox.poll-delay:1s}")
   public void publish() {
-    safely(() -> outbox.publishBatch(batch));
+    safely(() -> outbox.publishBatch(outboxBatchSize));
   }
 
   @Scheduled(fixedDelayString = "${ticket.workers.poll-delay:1s}")

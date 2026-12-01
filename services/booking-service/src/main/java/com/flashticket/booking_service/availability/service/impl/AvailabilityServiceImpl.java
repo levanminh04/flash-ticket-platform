@@ -9,6 +9,7 @@ import com.flashticket.booking_service.availability.repository.TicketTypeInvento
 import com.flashticket.booking_service.availability.service.AvailabilityService;
 import com.flashticket.booking_service.dto.message.Envelope;
 import com.flashticket.booking_service.dto.message.EventCancellation;
+import com.flashticket.booking_service.dto.projection.SeatStateProjection;
 import com.flashticket.booking_service.dto.response.Availability;
 import com.flashticket.booking_service.dto.snapshot.PromotionConfigurationSnapshot;
 import com.flashticket.booking_service.dto.snapshot.SalesConfiguration;
@@ -124,15 +125,15 @@ public class AvailabilityServiceImpl implements AvailabilityService {
                         inventory.getConfiguredCapacity()
                             - inventory.getHeld()
                             - inventory.getPurchased()));
-      var inventoryBySeatId = new HashMap<UUID, SeatInventory>();
+      var projectionBySeatId = new HashMap<UUID, SeatStateProjection>();
       var seatIds =
           configuration.seats().stream().map(SalesConfiguration.SeatConfig::seatId).toList();
       if (!seatIds.isEmpty())
         seatInventoryRepository
-            .findAllById(seatIds)
-            .forEach(inventory -> inventoryBySeatId.put(inventory.getSeatId(), inventory));
+            .findAvailabilitySeatStates(seatIds)
+            .forEach(row -> projectionBySeatId.put(row.getSeatId(), row));
       for (var seat : configuration.seats()) {
-        var state = inventoryBySeatId.get(seat.seatId()).getState();
+        var state = projectionBySeatId.get(seat.seatId()).getState();
         seats.add(new Availability.SeatAvailability(seat.seatId(), state));
         if (state == SeatState.AVAILABLE) {
           availableBySectorId.merge(seat.sectorId(), 1L, Long::sum);

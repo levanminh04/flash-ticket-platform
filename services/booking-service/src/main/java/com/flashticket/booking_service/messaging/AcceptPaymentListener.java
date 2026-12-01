@@ -15,7 +15,10 @@ import org.springframework.stereotype.Component;
 public class AcceptPaymentListener {
   private final OrderService orderService;
 
-  @RabbitListener(queues = "booking.accept-payment.q", ackMode = "AUTO", concurrency = "1")
+  @RabbitListener(
+      queues = "booking.accept-payment.q",
+      ackMode = "AUTO",
+      concurrency = "${booking.listeners.accept-payment-concurrency:1}")
   public void handleAcceptPayment(Envelope<AcceptPayment> message) {
     try {
       // Service qua proxy phải commit xong; listener trả về mới được AUTO ACK.

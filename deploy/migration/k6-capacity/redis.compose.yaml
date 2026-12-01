@@ -1,0 +1,43 @@
+# Full multipart AOF data directory plus protected source-equivalent auth/config.
+name: flash-ticket-redis-restore
+services:
+  redis:
+    image: ${REDIS_IMAGE:?verified redis image digest required}
+    user: "${REDIS_UID:?observed UID required}:${REDIS_GID:?observed GID required}"
+    restart: "no"
+    mem_limit: 2g
+    stop_grace_period: 120s
+    working_dir: /data
+    environment:
+      AOF_MANIFEST: ${REDIS_AOF_MANIFEST:?observed absolute manifest path under data required}
+    entrypoint:
+      - /bin/sh
+      - -eu
+      - -c
+      - |
+        test -s "$$AOF_MANIFEST"
+        # Giữ appendfsync/auth/ACL từ config protected, không nhận password qua argv.
+        exec redis-server /run/redis/redis.conf --dir /data --appendonly yes --maxmemory 1gb --maxmemory-policy noeviction
+    ports:
+      - target: 6379
+        published: "6379"
+        host_ip: ${REDIS_PRIVATE_IP:?verified private IP required}
+    volumes:
+      - type: volume
+        source: redis-data
+        target: /data
+      - type: bind
+        source: ${REDIS_CONFIG_DIR:?protected source-equivalent redis config and ACL files required}
+        target: /run/redis
+        read_only: true
+        bind:
+          create_host_path: false
+    networks: [database]
+volumes:
+  redis-data:
+    external: true
+    name: ${REDIS_DATA_VOLUME:?imported complete Redis volume required}
+networks:
+  database:
+    external: true
+    name: ${RESTORE_NETWORK:?verified Docker bridge network required}

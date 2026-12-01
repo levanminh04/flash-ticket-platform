@@ -348,8 +348,7 @@ public class OrderServiceImpl implements OrderService {
   public SalesSummaryView getEventSalesStatistics(
       String organizerSubject, UUID eventId, LocalDate from, LocalDate to) {
     var filter = resolveSalesStatisticsFilter(organizerSubject, from, to);
-    // Outer transaction qua proxy đã tạo snapshot RR; giữ nguyên default của API summary cũ.
-    return getSalesSummary(organizerSubject, eventId, filter.from, filter.to);
+    return buildSalesSummary(organizerSubject, eventId, filter.from, filter.to, filter.asOf);
   }
 
   @Override
@@ -593,6 +592,11 @@ public class OrderServiceImpl implements OrderService {
   @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
   public SalesSummaryView getSalesSummary(
       String organizerSubject, UUID eventId, LocalDate from, LocalDate to) {
+    return buildSalesSummary(organizerSubject, eventId, from, to, null);
+  }
+
+  private SalesSummaryView buildSalesSummary(
+      String organizerSubject, UUID eventId, LocalDate from, LocalDate to, Instant resolvedAsOf) {
     // Số đơn/tiền và số vé cùng snapshot dù transaction khác đang cập nhật đơn.
     if (organizerSubject == null || organizerSubject.isBlank())
       throw new BusinessException(ErrorCode.UNAUTHENTICATED);
@@ -603,7 +607,7 @@ public class OrderServiceImpl implements OrderService {
             .findById(eventId)
             .filter(snapshot -> organizerSubject.equals(snapshot.getOrganizerSubject()))
             .orElseThrow(() -> new BusinessException(ErrorCode.EVENT_NOT_FOUND));
-    var asOf = orderRepository.currentDatabaseTime();
+    var asOf = resolvedAsOf == null ? orderRepository.currentDatabaseTime() : resolvedAsOf;
     var requestedFrom =
         from != null
             ? from

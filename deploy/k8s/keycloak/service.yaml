@@ -4,9 +4,7 @@ metadata:
   name: keycloak
   namespace: flash-ticket
 spec:
-  # Bridge chuyển tiếp giữ endpoint private cũ; externalIPs đã deprecated.
-  externalIPs:
-    - 172.31.41.236
+  # Sau cutover, mọi private client dùng Service DNS, không đi qua ft84.
   selector:
     app.kubernetes.io/name: keycloak
   ports:

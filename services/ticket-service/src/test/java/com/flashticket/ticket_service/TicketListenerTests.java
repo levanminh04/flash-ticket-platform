@@ -8,16 +8,27 @@ import com.flashticket.ticket_service.application.TicketService;
 import com.flashticket.ticket_service.contract.TicketContracts;
 import com.flashticket.ticket_service.contract.TicketContracts.*;
 import com.flashticket.ticket_service.messaging.TicketBusinessListeners;
+import com.flashticket.ticket_service.messaging.TicketRawMessageConverter;
 import com.rabbitmq.client.Channel;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import org.junit.jupiter.api.Test;
+import org.springframework.amqp.core.AcknowledgeMode;
 import org.springframework.amqp.core.Message;
 import org.springframework.amqp.core.MessageProperties;
+import org.springframework.amqp.rabbit.annotation.RabbitListenerAnnotationBeanPostProcessor;
+import org.springframework.amqp.rabbit.config.SimpleRabbitListenerContainerFactory;
+import org.springframework.amqp.rabbit.connection.ConnectionFactory;
+import org.springframework.amqp.rabbit.listener.RabbitListenerEndpointRegistry;
+import org.springframework.amqp.rabbit.listener.SimpleMessageListenerContainer;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
+import org.springframework.context.annotation.AnnotationConfigApplicationContext;
+import org.springframework.core.env.MapPropertySource;
+import org.springframework.test.util.ReflectionTestUtils;
 import tools.jackson.databind.json.JsonMapper;
 
 class TicketListenerTests {
@@ -141,6 +152,120 @@ class TicketListenerTests {
         .withPropertyValues(
             "ticket.features.business-enabled=true", "ticket.features.listeners-enabled=true")
         .run(context -> assertThat(context).hasSingleBean(TicketBusinessListeners.class));
+  }
+
+  @Test
+  void defaultsTicketIssuanceToOneConsumer() throws Exception {
+    try (var context = new AnnotationConfigApplicationContext()) {
+      context
+          .getEnvironment()
+          .getPropertySources()
+          .addFirst(
+              new MapPropertySource(
+                  "capacity-fixture",
+                  Map.of(
+                      "ticket.features.business-enabled",
+                      "true",
+                      "ticket.features.listeners-enabled",
+                      "true",
+                      "ticket.messaging.access-configured-queue",
+                      "ticket.access-configured.q",
+                      "ticket.messaging.event-cancelled-queue",
+                      "ticket.event-cancelled.q",
+                      "ticket.messaging.issuance-queue",
+                      "ticket.issuance.q")));
+      var factory = new SimpleRabbitListenerContainerFactory();
+      factory.setConnectionFactory(mock(ConnectionFactory.class));
+      factory.setAutoStartup(false);
+      factory.setPrefetchCount(20);
+      context.getBeanFactory().registerSingleton("rabbitListenerContainerFactory", factory);
+      context.getBeanFactory().registerSingleton("json", json);
+      context.getBeanFactory().registerSingleton("tickets", tickets);
+      context
+          .getBeanFactory()
+          .addEmbeddedValueResolver(context.getEnvironment()::resolveRequiredPlaceholders);
+      var registry = new RabbitListenerEndpointRegistry();
+      var processor = new RabbitListenerAnnotationBeanPostProcessor();
+      processor.setBeanFactory(context.getBeanFactory());
+      processor.setEnvironment(context.getEnvironment());
+      processor.setEndpointRegistry(registry);
+      context.getBeanFactory().addBeanPostProcessor(processor);
+      context.register(TicketBusinessListeners.class, TicketRawMessageConverter.class);
+      context.refresh();
+      processor.afterSingletonsInstantiated();
+      assertThat(registry.getListenerContainers()).hasSize(3);
+      for (var listenerContainer : registry.getListenerContainers()) {
+        var container = (SimpleMessageListenerContainer) listenerContainer;
+        assertThat(ReflectionTestUtils.getField(container, "concurrentConsumers")).isEqualTo(1);
+        assertThat(ReflectionTestUtils.getField(container, "prefetchCount")).isEqualTo(20);
+        assertThat(container.getAcknowledgeMode()).isEqualTo(AcknowledgeMode.MANUAL);
+        assertThat(container.isRunning()).isFalse();
+      }
+      assertThat(context.getBean("ticketRawMessageConverter"))
+          .isInstanceOf(TicketRawMessageConverter.class);
+      registry.destroy();
+    }
+  }
+
+  @Test
+  void raisesOnlyTicketIssuanceToTwoConsumers() throws Exception {
+    try (var context = new AnnotationConfigApplicationContext()) {
+      context
+          .getEnvironment()
+          .getPropertySources()
+          .addFirst(
+              new MapPropertySource(
+                  "capacity-fixture",
+                  Map.of(
+                      "ticket.features.business-enabled",
+                      "true",
+                      "ticket.features.listeners-enabled",
+                      "true",
+                      "ticket.messaging.access-configured-queue",
+                      "ticket.access-configured.q",
+                      "ticket.messaging.event-cancelled-queue",
+                      "ticket.event-cancelled.q",
+                      "ticket.messaging.issuance-queue",
+                      "ticket.issuance.q",
+                      "ticket.listeners.issuance-concurrency",
+                      "2")));
+      var factory = new SimpleRabbitListenerContainerFactory();
+      factory.setConnectionFactory(mock(ConnectionFactory.class));
+      factory.setAutoStartup(false);
+      factory.setPrefetchCount(20);
+      context.getBeanFactory().registerSingleton("rabbitListenerContainerFactory", factory);
+      context.getBeanFactory().registerSingleton("json", json);
+      context.getBeanFactory().registerSingleton("tickets", tickets);
+      context
+          .getBeanFactory()
+          .addEmbeddedValueResolver(context.getEnvironment()::resolveRequiredPlaceholders);
+      var registry = new RabbitListenerEndpointRegistry();
+      var processor = new RabbitListenerAnnotationBeanPostProcessor();
+      processor.setBeanFactory(context.getBeanFactory());
+      processor.setEnvironment(context.getEnvironment());
+      processor.setEndpointRegistry(registry);
+      context.getBeanFactory().addBeanPostProcessor(processor);
+      context.register(TicketBusinessListeners.class, TicketRawMessageConverter.class);
+      context.refresh();
+      processor.afterSingletonsInstantiated();
+      assertThat(registry.getListenerContainers()).hasSize(3);
+      int issuanceQueues = 0;
+      for (var listenerContainer : registry.getListenerContainers()) {
+        var container = (SimpleMessageListenerContainer) listenerContainer;
+        String queue = container.getQueueNames()[0];
+        boolean issuance = queue.equals("ticket.issuance.q");
+        if (issuance) issuanceQueues++;
+        assertThat(ReflectionTestUtils.getField(container, "concurrentConsumers"))
+            .as(queue)
+            .isEqualTo(issuance ? 2 : 1);
+        assertThat(ReflectionTestUtils.getField(container, "prefetchCount")).isEqualTo(20);
+        assertThat(container.getAcknowledgeMode()).isEqualTo(AcknowledgeMode.MANUAL);
+      }
+      assertThat(issuanceQueues).isEqualTo(1);
+      assertThat(context.getBean("ticketRawMessageConverter"))
+          .isInstanceOf(TicketRawMessageConverter.class);
+      registry.destroy();
+    }
   }
 
   private Message message(Object envelope) {

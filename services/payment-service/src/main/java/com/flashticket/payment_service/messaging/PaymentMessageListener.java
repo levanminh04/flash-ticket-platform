@@ -25,7 +25,10 @@ public class PaymentMessageListener {
   private final RefundService refundService;
   private final FinanceService financeService;
 
-  @RabbitListener(queues = "${payment.queues.decision:payment.decision.q}", ackMode = "MANUAL")
+  @RabbitListener(
+      queues = "${payment.queues.decision:payment.decision.q}",
+      ackMode = "MANUAL",
+      concurrency = "${payment.listeners.decision-concurrency:1}")
   public void onPaymentDecision(Message message, Channel channel) throws IOException {
     try {
       var envelope =
@@ -46,7 +49,8 @@ public class PaymentMessageListener {
 
   @RabbitListener(
       queues = "${payment.queues.issuance:payment.ticket-issuance-failed.q}",
-      ackMode = "MANUAL")
+      ackMode = "MANUAL",
+      concurrency = "${payment.listeners.issuance-concurrency:1}")
   public void onIssuanceResult(Message message, Channel channel) throws IOException {
     try {
       var envelope =

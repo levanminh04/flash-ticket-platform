@@ -15,6 +15,14 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.*;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.amqp.AmqpRejectAndDontRequeueException;
+import org.springframework.amqp.core.AcknowledgeMode;
+import org.springframework.amqp.rabbit.annotation.RabbitListenerAnnotationBeanPostProcessor;
+import org.springframework.amqp.rabbit.config.SimpleRabbitListenerContainerFactory;
+import org.springframework.amqp.rabbit.connection.ConnectionFactory;
+import org.springframework.amqp.rabbit.listener.RabbitListenerEndpointRegistry;
+import org.springframework.amqp.rabbit.listener.SimpleMessageListenerContainer;
+import org.springframework.context.annotation.AnnotationConfigApplicationContext;
+import org.springframework.core.env.MapPropertySource;
 import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.test.util.ReflectionTestUtils;
 
@@ -60,6 +68,82 @@ class AcceptPaymentListenerTests {
         .acceptPayment(null);
     assertThatThrownBy(() -> listener.handleAcceptPayment(null))
         .isInstanceOf(BusinessException.class);
+  }
+
+  @Test
+  void defaultsAcceptPaymentToOneConsumer() throws Exception {
+    try (var context = new AnnotationConfigApplicationContext()) {
+      var factory = new SimpleRabbitListenerContainerFactory();
+      factory.setConnectionFactory(mock(ConnectionFactory.class));
+      factory.setAutoStartup(false);
+      factory.setPrefetchCount(20);
+      context.getBeanFactory().registerSingleton("rabbitListenerContainerFactory", factory);
+      context.getBeanFactory().registerSingleton("orderService", orderService);
+      context
+          .getBeanFactory()
+          .addEmbeddedValueResolver(context.getEnvironment()::resolveRequiredPlaceholders);
+      var registry = new RabbitListenerEndpointRegistry();
+      var processor = new RabbitListenerAnnotationBeanPostProcessor();
+      processor.setBeanFactory(context.getBeanFactory());
+      processor.setEnvironment(context.getEnvironment());
+      processor.setEndpointRegistry(registry);
+      context.getBeanFactory().addBeanPostProcessor(processor);
+      context.register(AcceptPaymentListener.class);
+      context.refresh();
+      processor.afterSingletonsInstantiated();
+      assertThat(registry.getListenerContainers()).hasSize(1);
+      for (var listenerContainer : registry.getListenerContainers()) {
+        var container = (SimpleMessageListenerContainer) listenerContainer;
+        assertThat(container.getQueueNames()).containsExactly("booking.accept-payment.q");
+        assertThat(ReflectionTestUtils.getField(container, "concurrentConsumers")).isEqualTo(1);
+        assertThat(ReflectionTestUtils.getField(container, "prefetchCount")).isEqualTo(20);
+        assertThat(container.getAcknowledgeMode()).isEqualTo(AcknowledgeMode.AUTO);
+        assertThat(container.isRunning()).isFalse();
+      }
+      registry.destroy();
+    }
+  }
+
+  @Test
+  void raisesOnlyAcceptPaymentToTwoConsumers() throws Exception {
+    try (var context = new AnnotationConfigApplicationContext()) {
+      context
+          .getEnvironment()
+          .getPropertySources()
+          .addFirst(
+              new MapPropertySource(
+                  "capacity-fixture", Map.of("booking.listeners.accept-payment-concurrency", "2")));
+      var factory = new SimpleRabbitListenerContainerFactory();
+      factory.setConnectionFactory(mock(ConnectionFactory.class));
+      factory.setAutoStartup(false);
+      factory.setPrefetchCount(20);
+      context.getBeanFactory().registerSingleton("rabbitListenerContainerFactory", factory);
+      context.getBeanFactory().registerSingleton("orderService", orderService);
+      context
+          .getBeanFactory()
+          .addEmbeddedValueResolver(context.getEnvironment()::resolveRequiredPlaceholders);
+      var registry = new RabbitListenerEndpointRegistry();
+      var processor = new RabbitListenerAnnotationBeanPostProcessor();
+      processor.setBeanFactory(context.getBeanFactory());
+      processor.setEnvironment(context.getEnvironment());
+      processor.setEndpointRegistry(registry);
+      context.getBeanFactory().addBeanPostProcessor(processor);
+      context.register(AcceptPaymentListener.class, BookingIssuanceResultListener.class);
+      context.refresh();
+      processor.afterSingletonsInstantiated();
+      assertThat(registry.getListenerContainers()).hasSize(3);
+      for (var listenerContainer : registry.getListenerContainers()) {
+        var container = (SimpleMessageListenerContainer) listenerContainer;
+        String queue = container.getQueueNames()[0];
+        int expected = queue.equals("booking.accept-payment.q") ? 2 : 1;
+        assertThat(ReflectionTestUtils.getField(container, "concurrentConsumers"))
+            .as(queue)
+            .isEqualTo(expected);
+        assertThat(ReflectionTestUtils.getField(container, "prefetchCount")).isEqualTo(20);
+        assertThat(container.getAcknowledgeMode()).isEqualTo(AcknowledgeMode.AUTO);
+      }
+      registry.destroy();
+    }
   }
 
   @Test

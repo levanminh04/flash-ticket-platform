@@ -22,6 +22,8 @@ app:
       read-only: true
 
 booking:
+  listeners:
+    accept-payment-concurrency: ${BOOKING_ACCEPT_PAYMENT_CONCURRENCY:1}
   availability-cache:
     ttl: ${BOOKING_AVAILABILITY_CACHE_TTL:PT2S}
     key-prefix: ${BOOKING_AVAILABILITY_CACHE_KEY_PREFIX:flash-ticket:dev:booking:availability:v3:}
@@ -44,8 +46,8 @@ booking:
     batch-size: 20
   outbox:
     enabled: true
-    poll-interval: PT2S
-    batch-size: 20
+    poll-interval: ${BOOKING_OUTBOX_POLL_INTERVAL:PT2S}
+    batch-size: ${BOOKING_OUTBOX_BATCH_SIZE:20}
     confirm-timeout: PT5S
     retry-delay: PT5S
   reservation:

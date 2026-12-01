@@ -747,9 +747,57 @@ def payment_ha_fixture(root, bash, env, scripts, deployment, config):
             assert run({}, 'rollback').returncode == 0
             assert not (root / 'api/PodDisruptionBudget.json').exists()
             assert live('Deployment')['spec']['template']['spec']['affinity'] == pinning
+
+            # Capacity path phải qua chính deploy wrapper, không chỉ unit-test renderer.
+            shutil.copyfile(SCRIPT.parent / 'k6-capacity-profile.py', deploy / 'scripts/k6-capacity-profile.py')
+            shutil.copytree(SCRIPT.parents[1] / 'k8s/profiles/k6-full-flow', deploy / 'k8s/profiles/k6-full-flow')
+            global_state = root / 'state/k8s'
+            (global_state / 'capacity-profile.env').write_text('K8S_CAPACITY_PROFILE=k6-full-flow\n')
+            (global_state / 'datastore-epoch.json').write_text(json.dumps({
+                'epoch': 'target-fixture', 'phase': 'destination-started',
+                'endpoints': {'PG_RW_HOST': 'writer.fixture', 'PG_RO_HOST': 'reader.fixture'}}))
+            unpinned = live('Deployment')
+            unpinned['spec']['template']['spec']['affinity'].pop('nodeAffinity', None)
+            (root / 'api/Deployment.json').write_text(json.dumps(unpinned))
+            command[3] = REPOSITORY + 'd' * 64
+            result = run({'PG_WRITE_POOL_SIZE': '8'})
+            assert result.returncode == 0, 'K6_PROFILE_FORWARD_FAILED: ' + result.stdout + result.stderr
+            k6_current = (state / 'current').read_text()
+            assert live('Deployment')['spec']['replicas'] == 3
+            assert live('Deployment')['spec']['template']['spec']['nodeSelector'] == {'flash-ticket/role': 'application'}
+            assert live('HorizontalPodAutoscaler')['spec']['minReplicas'] == 3
+            assert live('ConfigMap')['data']['PAYMENT_OUTBOX_PUBLISH_BATCH_SIZE'] == '100'
+            assert json.loads((state / k6_current.strip() / 'capacity-profile.json').read_text())['datastoreEpoch'] == 'target-fixture'
+            reject({'PG_WRITE_POOL_SIZE': '9'}, 'CAPACITY_RENDER_REJECTED')
+            assert run({'PG_WRITE_POOL_SIZE': '8'}).returncode == 0
+            k6_current = (state / 'current').read_text()
+            (root / 'state/maintenance').touch()
+            (global_state / 'maintenance-operation.json').write_text(json.dumps({
+                'sha': SHA, 'epoch': 'target-fixture', 'services': ['payment-service'], 'phase': 'active'}))
+            bootstrap = subprocess.run([*command, 'deploy', 'bootstrap'], env=env, capture_output=True, text=True, timeout=90)
+            assert bootstrap.returncode == 0 and 'BOOTSTRAP_OK' in bootstrap.stdout, bootstrap.stdout + bootstrap.stderr
+            assert (state / 'current').read_text() == k6_current
+            assert live('Deployment')['spec']['replicas'] == 1
+            result = run({'PG_WRITE_POOL_SIZE': '8'})
+            assert result.returncode == 0, result.stdout + result.stderr
+            assert live('Deployment')['spec']['replicas'] == 3
+            (root / 'state/maintenance').unlink()
+            (global_state / 'maintenance-operation.json').unlink()
+            before_secret = live('Secret')
+            (state / 'previous').write_text(legacy.name + '\n')
+            stale = subprocess.run([*command[:3], legacy_image, SHA, 'rollback'], env=env, capture_output=True, text=True, timeout=90)
+            assert stale.returncode and 'CAPACITY_PROFILE_REJECTED' in stale.stderr, stale.stdout + stale.stderr
+            assert live('Secret') == before_secret, 'Stale rollback applied an old Secret'
+            # Resource-only fallback vẫn ở endpoint epoch mới, không sửa snapshot lịch sử.
+            (global_state / 'capacity-profile.env').write_text('K8S_CAPACITY_PROFILE=baseline\n')
+            result = run({})
+            assert result.returncode == 0, result.stdout + result.stderr
+            assert live('Deployment')['spec']['replicas'] == 1
+            restored = json.loads((state / (state / 'current').read_text().strip() / 'capacity-profile.json').read_text())
+            assert restored['name'] == 'baseline' and restored['datastoreEpoch'] == 'target-fixture'
         finally:
             server.shutdown()
-    print('Payment routing fixtures passed: PG keys, one-Pod profile, source guards and old/new snapshot rollback.')
+    print('Payment routing fixtures passed: PG keys, one-Pod profile, capacity bootstrap/final, epoch fencing and old/new snapshot rollback.')
 
 
 def booking_fixture(root, bash, env, scripts, deployment, config):
@@ -1312,7 +1360,7 @@ def ticket_fixture(root, bash, env, scripts):
             assert all(stored.get(key) == value for key, value in database.items()), 'TICKET_PG_KEYS_NOT_RENDERED'
             assert stored.get('REDIS_PASSWORD') == business['REDIS_PASSWORD'], 'TICKET_REDIS_KEY_NOT_RENDERED'
             redis_config = live('ConfigMap')['data']
-            assert redis_config['REDIS_HOST'] == '172.31.41.236' and redis_config['REDIS_PORT'] == '6379'
+            assert redis_config['REDIS_HOST'] == '10.100.1.12' and redis_config['REDIS_PORT'] == '6379'
             assert redis_config['TICKET_BUYER_TICKETS_CACHE_TTL'] == 'PT10S'
             assert redis_config['TICKET_BUYER_TICKETS_CACHE_KEY_PREFIX'] == 'flash-ticket:prod:ticket:buyer-tickets:v1:'
             reject({'REDIS_PASSWORD': ''}, 'MISSING_SECRET_KEYS REDIS_PASSWORD')

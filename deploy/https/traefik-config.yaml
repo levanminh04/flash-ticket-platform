@@ -25,21 +25,24 @@ spec:
     # Hai process không được cùng ghi acme.json trên PVC.
     updateStrategy:
       type: Recreate
-    # Chỉ ingress được vượt cordon để dùng PVC local hiện có; app vẫn ở worker.
-    tolerations:
-      - key: CriticalAddonsOnly
-        operator: Exists
-      - key: node-role.kubernetes.io/control-plane
-        operator: Exists
-        effect: NoSchedule
-      - key: node.kubernetes.io/unschedulable
-        operator: Exists
-        effect: NoSchedule
+    # Chỉ apply sau cold-copy ACME; không đưa public ingress trở lại ft84.
+    nodeSelector:
+      flash-ticket/ingress: 'true'
+    tolerations: []
+    resources:
+      requests:
+        cpu: 500m
+        memory: 256Mi
+      limits:
+        memory: 1Gi
+    service:
+      labels:
+        svccontroller.k3s.cattle.io/lbpool: ft-ingress
     podSecurityContext:
       fsGroup: 65532
     persistence:
       enabled: true
-      storageClass: local-path
+      existingClaim: traefik-acme-ft183
       size: 128Mi
     certificatesResolvers:
       letsencrypt:

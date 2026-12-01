@@ -50,8 +50,12 @@
 }
 
 #kc-header-wrapper {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
   padding: 0;
-  color: var(--ft-primary);
+  color: #f8fafc;
   font-size: 30px;
   font-weight: 800;
   line-height: 1.3;
@@ -59,6 +63,16 @@
   text-align: center;
   text-transform: none;
   overflow-wrap: anywhere;
+}
+
+/* Logo trang trí; tên FlashTicket vẫn là text để công cụ hỗ trợ đọc được. */
+#kc-header-wrapper::before {
+  display: block;
+  flex: 0 0 56px;
+  width: 56px;
+  height: 56px;
+  background: url(../img/flash-ticket-mark.svg) center / contain no-repeat;
+  content: "";
 }
 
 .login-pf-page .card-pf {
@@ -233,6 +247,13 @@
 
 .login-pf-page .kc-social-item .pf-c-button,
 #kc-social-providers ul li a {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  min-height: 48px;
+  padding: 12px 16px;
+  text-decoration: none;
   border: 1px solid var(--ft-divider);
   border-radius: var(--ft-radius);
   background: #f8fafc;

@@ -2,7 +2,7 @@
 # Runs on 84. Kubeconfig stays on the node; never enable shell tracing here.
 set -euo pipefail
 umask 077
-service=${1:?service}; image=${2:?image digest}; sha=${3:?commit sha}; mode=${4:?mode}
+service=${1:?service}; image=${2:?image digest}; sha=${3:?commit sha}; mode=${4:?mode}; phase=${5:-final}
 app_root=${APP_ROOT:-/opt/flash-ticket-app}
 namespace=flash-ticket
 die() { echo "DEPLOY_REJECTED $*" >&2; exit 1; }
@@ -10,13 +10,24 @@ case $service in discovery-server|api-gateway|booking-service|payment-service|ti
 [[ $image =~ ^ghcr.io/levanminh04/flash-ticket-platform/$service@sha256:[a-f0-9]{64}$ ]] || die INVALID_IMAGE
 [[ $sha =~ ^[a-f0-9]{40}$ ]] || die INVALID_SHA
 [[ $mode == deploy || $mode == recreate || $mode == rollback ]] || die INVALID_MODE
+[[ $phase == final || ( $phase == bootstrap && $mode != rollback ) ]] || die INVALID_PHASE
 state="$app_root/state/k8s"
 source_root="$app_root/releases/$sha"
 mkdir -p "$state"
 chmod 700 "$state"
 exec 9> "$state/deploy.lock"
 flock -w 600 9 || die DEPLOY_LOCK_TIMEOUT
-[[ ! -e $app_root/state/maintenance || ${K8S_BOOTSTRAP_SHA:-} == "$sha" ]] || die MAINTENANCE_ACTIVE
+capacity_helper="$source_root/deploy/scripts/k6-capacity-profile.py"
+if [[ ! -f $capacity_helper && ( -f $state/datastore-epoch.json || -f $state/capacity-profile.env || $phase == bootstrap ) ]]; then
+  die CAPACITY_RENDERER_REQUIRED
+fi
+if [[ -e $app_root/state/maintenance ]]; then
+  if [[ -f $state/maintenance-operation.json ]]; then
+    python3 "$capacity_helper" authorize "$state" "$service" "$sha" || die MAINTENANCE_ACTIVE
+  else
+    [[ ${K8S_BOOTSTRAP_SHA:-} == "$sha" && ! -f $state/datastore-epoch.json && $phase == final ]] || die MAINTENANCE_ACTIVE
+  fi
+fi
 [[ -f $state/enabled ]] || die K8S_NOT_ENABLED
 [[ $service != keycloak || -f $state/keycloak-enabled ]] || die KEYCLOAK_CUTOVER_REQUIRED
 # Plain kubectl deliberately uses the operator's protected kubeconfig.
@@ -31,6 +42,10 @@ fi
 
 apply_revision() {
   local revision=$1 resource manifest preparation=prepare
+  # Không restore Secret/endpoint cũ sau khi dữ liệu đích đã trở thành authoritative.
+  if [[ -f $capacity_helper ]]; then
+    python3 "$capacity_helper" check "$revision" "$state" || return 1
+  fi
   if [[ $service == discovery-server ]]; then
     if [[ -f $revision/statefulset.json ]]; then
       kubectl -n "$namespace" get deployment "$service" --ignore-not-found -o json > "$revision/legacy-live.json" || return 1
@@ -134,7 +149,9 @@ check_revision() {
 import json, pathlib, sys
 deployment = json.loads(pathlib.Path(sys.argv[1]).read_text())
 pod = deployment['spec']['template']['spec']
-if (pod.get('affinity', {}).get('nodeAffinity') or pod.get('nodeSelector') or pod.get('nodeName')):
+capacity_path = pathlib.Path(sys.argv[1]).parent / 'capacity-profile.json'
+k6 = capacity_path.is_file() and json.loads(capacity_path.read_text()).get('name') == 'k6-full-flow'
+if (pod.get('affinity', {}).get('nodeAffinity') or pod.get('nodeSelector', {}) != ({'flash-ticket/role': 'application'} if k6 else {}) or pod.get('nodeName')):
     sys.exit(sys.argv[2].split('-')[0].upper() + '_HA_NODE_PINNING_PRESENT')
 PY
   fi
@@ -146,7 +163,7 @@ import json, pathlib, sys
 root = pathlib.Path(sys.argv[1])
 expected = json.loads((root / 'hpa.json').read_text())['spec']
 # Legacy infra rollback HPA1/2 không được coi là recovery-1 baseline.
-if expected.get('minReplicas') == expected.get('maxReplicas') == 1:
+if expected.get('minReplicas') == expected.get('maxReplicas') == 1 and not ((root / 'capacity-profile.json').is_file() and json.loads((root / 'capacity-profile.json').read_text()).get('name') == 'k6-full-flow'):
     live = json.loads((root / 'event-live-deployment.json').read_text())
     pod = live['spec']['template']['spec']
     hpa = json.loads((root / 'event-live-hpa.json').read_text())['spec']
@@ -163,7 +180,7 @@ PY
 import json, pathlib, sys
 root = pathlib.Path(sys.argv[1])
 expected = json.loads((root / 'hpa.json').read_text())['spec']
-if expected.get('minReplicas') == expected.get('maxReplicas') == 1:
+if expected.get('minReplicas') == expected.get('maxReplicas') == 1 and not ((root / 'capacity-profile.json').is_file() and json.loads((root / 'capacity-profile.json').read_text()).get('name') == 'k6-full-flow'):
     live = json.loads((root / 'ticket-live-deployment.json').read_text())
     pod = live['spec']['template']['spec']
     hpa = json.loads((root / 'ticket-live-hpa.json').read_text())['spec']
@@ -200,6 +217,9 @@ PY
       kubectl -n "$namespace" get hpa "$service" -o json > "$revision/hpa-live.json" || return 1
       kubectl -n "$namespace" get pdb "$service" -o json > "$revision/pdb-live.json" || return 1
     fi
+    if [[ -f $revision/capacity-profile.json && -f $revision/hpa.json ]]; then
+      kubectl -n "$namespace" get hpa "$service" -o json > "$revision/capacity-live-hpa.json" || return 1
+    fi
     if python3 - "$revision" "$service" 2>"$revision/rollout-check.error" <<'PY'
 import json, pathlib, sys, urllib.request
 root, service = pathlib.Path(sys.argv[1]), sys.argv[2]
@@ -212,13 +232,24 @@ pods = [p for p in pod_list['items'] if not p['metadata'].get('deletionTimestamp
 if deployment['kind'] == 'StatefulSet':
     pods = [p for p in pods if p['metadata'].get('labels', {}).get('flash-ticket/discovery-generation') == 'peers']
 assert desired >= 1 and len(pods) == desired, 'REPLICA_COUNT_MISMATCH'
+capacity = json.loads((root / 'capacity-profile.json').read_text()) if (root / 'capacity-profile.json').is_file() else {}
+active_capacity = capacity.get('name') == 'k6-full-flow'
+if active_capacity:
+    assert desired == capacity['replicas'], 'CAPACITY_REPLICA_COUNT_MISMATCH'
+    assert deployment['spec']['template']['spec'].get('nodeSelector') == {'flash-ticket/role': 'application'}, 'CAPACITY_ROLE_MISMATCH'
+    if (root / 'hpa.json').is_file():
+        actual_hpa = json.loads((root / 'capacity-live-hpa.json').read_text())['spec']
+        assert actual_hpa.get('minReplicas') == actual_hpa.get('maxReplicas') == desired, 'CAPACITY_HPA_MISMATCH'
+    if service in ('api-gateway', 'event-service', 'booking-service', 'payment-service', 'ticket-service'):
+        nodes = [p['spec'].get('nodeName') for p in pods]
+        assert all(nodes) and len(set(nodes)) == desired, 'CAPACITY_NODE_PLACEMENT_MISMATCH'
 if service == 'booking-service' and (root / 'pdb.json').is_file():
     selector = {'matchLabels': {'app.kubernetes.io/name': 'booking-service'}}
     hpa = json.loads((root / 'hpa-live.json').read_text())['spec']
     pdb = json.loads((root / 'pdb-live.json').read_text())['spec']
     profile = json.loads((root / 'hpa.json').read_text())['spec']
     expected_replicas = profile.get('minReplicas')
-    assert (expected_replicas in (1, 2) and profile.get('maxReplicas') == expected_replicas
+    assert (expected_replicas in ((capacity['replicas'],) if active_capacity else (1, 2)) and profile.get('maxReplicas') == expected_replicas
             and desired == hpa.get('minReplicas') == hpa.get('maxReplicas') == expected_replicas), 'BOOKING_HA_REPLICA_COUNT_MISMATCH'
     nodes = [p['spec'].get('nodeName') for p in pods]
     assert all(nodes) and len(set(nodes)) == expected_replicas, 'BOOKING_HA_NODE_PLACEMENT_MISMATCH'
@@ -230,14 +261,14 @@ if service == 'payment-service' and (root / 'pdb.json').is_file():
     hpa, pdb = hpa_doc['spec'], pdb_doc['spec']
     profile = json.loads((root / 'hpa.json').read_text())['spec']
     expected_replicas = profile.get('minReplicas')
-    assert (expected_replicas in (1, 2) and profile.get('maxReplicas') == expected_replicas
+    assert (expected_replicas in ((capacity['replicas'],) if active_capacity else (1, 2)) and profile.get('maxReplicas') == expected_replicas
             and desired == hpa.get('minReplicas') == hpa.get('maxReplicas') == expected_replicas), 'PAYMENT_HA_REPLICA_COUNT_MISMATCH'
     assert (hpa_doc['metadata'].get('name') == 'payment-service' and hpa_doc['metadata'].get('namespace') == 'flash-ticket'
             and hpa.get('scaleTargetRef') == {'apiVersion': 'apps/v1', 'kind': 'Deployment', 'name': 'payment-service'}), 'PAYMENT_HA_REPLICA_COUNT_MISMATCH'
     nodes = [p['spec'].get('nodeName') for p in pods]
     assert all(nodes) and len(set(nodes)) == expected_replicas, 'PAYMENT_HA_NODE_PLACEMENT_MISMATCH'
     pod_spec = deployment['spec']['template']['spec']
-    assert not (pod_spec.get('nodeName') or pod_spec.get('nodeSelector') or pod_spec.get('affinity', {}).get('nodeAffinity')), 'PAYMENT_HA_NODE_PINNING_PRESENT'
+    assert not pod_spec.get('nodeName') and pod_spec.get('nodeSelector', {}) == ({'flash-ticket/role': 'application'} if active_capacity else {}) and not pod_spec.get('affinity', {}).get('nodeAffinity'), 'PAYMENT_HA_NODE_PINNING_PRESENT'
     assert pod_spec.get('affinity', {}).get('podAntiAffinity', {}).get('requiredDuringSchedulingIgnoredDuringExecution') == [
         {'labelSelector': selector, 'namespaces': ['flash-ticket'], 'topologyKey': 'kubernetes.io/hostname'}
     ], 'PAYMENT_HA_AFFINITY_MISMATCH'
@@ -246,7 +277,7 @@ if service == 'payment-service' and (root / 'pdb.json').is_file():
             and pdb.get('selector') == selector and 'maxUnavailable' not in pdb), 'PAYMENT_HA_PDB_MISMATCH'
 if service == 'ticket-service' and (root / 'hpa.json').is_file():
     profile = json.loads((root / 'hpa.json').read_text())['spec']
-    if profile.get('minReplicas') == profile.get('maxReplicas') == 1:
+    if profile.get('minReplicas') == profile.get('maxReplicas') == 1 and not active_capacity:
         hpa = json.loads((root / 'ticket-live-hpa.json').read_text())['spec']
         pod_spec = deployment['spec']['template']['spec']
         assert desired == hpa.get('minReplicas') == hpa.get('maxReplicas') == 1, 'TICKET_RECOVERY_REPLICA_COUNT_MISMATCH'
@@ -409,12 +440,17 @@ PY
   fi
 fi
 target="$revision_root/$revision"
+if [[ $mode != rollback && -f $capacity_helper ]]; then
+  python3 "$capacity_helper" render "$target" "$state" "$source_root" "$service" "$sha" "$phase" || die CAPACITY_RENDER_REJECTED
+fi
 if [[ $service == booking-service ]]; then
   # Contract kiá»ƒm láº¡i dÆ°á»›i global lock; khÃ´ng dÃ¹ng env-file má»›i Ä‘á»ƒ restore snapshot cÅ©.
   python3 - "$target" "$previous" "$mode" "$image" "$sha" <<'PY'
 import base64, binascii, json, pathlib, re, sys
 
 target = pathlib.Path(sys.argv[1])
+capacity = json.loads((target / 'capacity-profile.json').read_text()) if (target / 'capacity-profile.json').is_file() else {}
+active_capacity = capacity.get('name') == 'k6-full-flow'
 current, mode, requested_image, source_sha = sys.argv[2:]
 pg_keys = {'PG_RW_HOST', 'PG_RO_HOST', 'PG_DB', 'PG_USER', 'PG_PASSWORD', 'PG_WRITE_POOL_SIZE', 'PG_READ_POOL_SIZE'}
 cache_policy = {
@@ -466,7 +502,7 @@ try:
             key_normal = normalized(key)
             if key_normal.startswith(('bookingdb', 'bookingdockerdb', 'bookingsaleschartreplica', 'bookingsalesorganizerreportreplica', 'bookingsaleseventreportreplica')):
                 sys.exit('RETIRED_BOOKING_DB_KEYS')
-        for key, ceiling in (('PG_WRITE_POOL_SIZE', 5), ('PG_READ_POOL_SIZE', 2)):
+        for key, ceiling in (('PG_WRITE_POOL_SIZE', capacity.get('writerMax', 5)), ('PG_READ_POOL_SIZE', capacity.get('readerMax', 2))):
             value = values.get(key, str(ceiling))
             if not re.fullmatch('[1-9][0-9]*', value) or int(value) > ceiling:
                 sys.exit('INVALID_BOOKING_DB_POOL')
@@ -543,14 +579,14 @@ try:
         selector = {'matchLabels': {'app.kubernetes.io/name': 'booking-service'}}
         pdb = load(target, 'pdb.json') if has_pdb else {}
         rule = {'labelSelector': selector, 'namespaces': ['flash-ticket'], 'topologyKey': 'kubernetes.io/hostname'}
-        if (not has_pdb or desired not in ((1,) if new_format else (1, 2)) or profile.get('maxReplicas') != desired
+        if (not has_pdb or desired not in ((capacity['replicas'],) if active_capacity else ((1,) if new_format else (1, 2))) or profile.get('maxReplicas') != desired
                 or hpa.get('apiVersion') != 'autoscaling/v2' or hpa.get('kind') != 'HorizontalPodAutoscaler'
                 or hpa.get('metadata', {}).get('name') != 'booking-service' or hpa['metadata'].get('namespace') != 'flash-ticket'
                 or profile.get('scaleTargetRef') != {'apiVersion': 'apps/v1', 'kind': 'Deployment', 'name': 'booking-service'}
                 or pdb.get('apiVersion') != 'policy/v1' or pdb.get('kind') != 'PodDisruptionBudget'
                 or pdb.get('metadata', {}).get('name') != 'booking-service' or pdb['metadata'].get('namespace') != 'flash-ticket'
                 or pdb.get('spec') != {'minAvailable': 1, 'selector': selector}
-                or pod.get('nodeName') or pod.get('nodeSelector') or pod.get('affinity', {}).get('nodeAffinity')
+                or pod.get('nodeName') or pod.get('nodeSelector', {}) != ({'flash-ticket/role': 'application'} if active_capacity else {}) or pod.get('affinity', {}).get('nodeAffinity')
                 or pod.get('affinity', {}).get('podAntiAffinity', {}).get('requiredDuringSchedulingIgnoredDuringExecution') != [rule]):
             sys.exit('INVALID_BOOKING_POD_HA')
     elif (profile and (profile.get('minReplicas') not in (1, 2) or profile.get('maxReplicas') not in (1, 2)
@@ -570,6 +606,8 @@ if [[ $service == event-service ]]; then
 import base64, binascii, json, pathlib, re, sys, urllib.parse
 
 target = pathlib.Path(sys.argv[1])
+capacity = json.loads((target / 'capacity-profile.json').read_text()) if (target / 'capacity-profile.json').is_file() else {}
+active_capacity = capacity.get('name') == 'k6-full-flow'
 current, mode = sys.argv[2:]
 prefix = 'EVENT_READ_REPLICA_'
 
@@ -599,7 +637,7 @@ try:
         if any(not secret.get(key) for key in pg_keys):
             sys.exit('MISSING_SECRET_KEYS EVENT_DATABASE')
         values = {key: base64.b64decode(secret[key], validate=True).decode('utf-8') for key in pg_keys}
-        for key, maximum in (('PG_WRITE_POOL_SIZE', 5), ('PG_READ_POOL_SIZE', 2)):
+        for key, maximum in (('PG_WRITE_POOL_SIZE', capacity.get('writerMax', 5)), ('PG_READ_POOL_SIZE', capacity.get('readerMax', 2))):
             if not re.fullmatch(r'[1-9][0-9]*', values[key]) or int(values[key]) > maximum:
                 sys.exit('INVALID_EVENT_DB_POOL')
         if (any(not re.fullmatch(r'[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?', values[key]) for key in ('PG_RW_HOST', 'PG_RO_HOST'))
@@ -676,10 +714,10 @@ try:
         if (deployment.get('kind') != 'Deployment' or deployment['metadata'].get('name') != 'event-service'
                 or deployment['metadata'].get('namespace') != 'flash-ticket' or deployment['spec'].get('selector') != selector
                 or deployment['spec']['template']['metadata'].get('labels', {}).get('app.kubernetes.io/name') != 'event-service'
-                or hpa.get('minReplicas') != 1 or hpa.get('maxReplicas') != 1
+                or hpa.get('minReplicas') != (capacity['replicas'] if active_capacity else 1) or hpa.get('maxReplicas') != (capacity['replicas'] if active_capacity else 1)
                 or hpa_doc['metadata'].get('name') != 'event-service' or hpa_doc['metadata'].get('namespace') != 'flash-ticket'
                 or hpa.get('scaleTargetRef') != {'apiVersion': 'apps/v1', 'kind': 'Deployment', 'name': 'event-service'}
-                or pod.get('nodeName') or pod.get('nodeSelector') or 'nodeAffinity' in affinity
+                or pod.get('nodeName') or pod.get('nodeSelector', {}) != ({'flash-ticket/role': 'application'} if active_capacity else {}) or 'nodeAffinity' in affinity
                 or deployment['spec'].get('strategy') != {'type': 'RollingUpdate', 'rollingUpdate': {'maxUnavailable': 0, 'maxSurge': 1}}
                 or deployment['spec'].get('minReadySeconds') != 75 or pod.get('terminationGracePeriodSeconds') != 180
                 or groups.get('readiness', {}).get('include') != ['readinessState', 'db']
@@ -689,7 +727,7 @@ try:
         live = (target / 'event-deployment-live.json').read_text().strip()
         if live:
             live_pod = json.loads(live)['spec']['template']['spec']
-            if live_pod.get('nodeName') or live_pod.get('nodeSelector') or live_pod.get('affinity', {}).get('nodeAffinity'):
+            if live_pod.get('nodeName') or live_pod.get('nodeSelector', {}) not in ({}, {'flash-ticket/role': 'application'} if active_capacity else {}) or live_pod.get('affinity', {}).get('nodeAffinity'):
                 sys.exit('EVENT_NODE_PINNING_PRESENT')
 except (OSError, ValueError, KeyError, TypeError, binascii.Error):
     sys.exit('INVALID_EVENT_DB_CONFIG')
@@ -703,6 +741,8 @@ import base64, binascii, copy, json, pathlib, re, sys, urllib.parse
 from decimal import Decimal
 
 target = pathlib.Path(sys.argv[1])
+capacity = json.loads((target / 'capacity-profile.json').read_text()) if (target / 'capacity-profile.json').is_file() else {}
+active_capacity = capacity.get('name') == 'k6-full-flow'
 current, mode = sys.argv[2:]
 prefix = 'TICKET_LIST_REPLICA_'
 reader_keys = {prefix + k for k in ('ENABLED', 'JDBC_URL', 'USERNAME', 'PASSWORD', 'PROBE_INTERVAL', 'PROBE_QUERY_TIMEOUT', 'MAX_SAMPLE_AGE', 'READER_TRANSACTION_TIMEOUT')}
@@ -738,6 +778,8 @@ def ticket_semantic(document, kind):
 
 
 def ticket_profile(revision):
+    revision_capacity = ticket_load(revision, 'capacity-profile.json') if (revision / 'capacity-profile.json').is_file() else {}
+    k6 = revision_capacity.get('name') == 'k6-full-flow'
     deployment = ticket_load(revision, 'deployment.json')
     pod = deployment['spec']['template']['spec']
     container = pod['containers'][0]
@@ -752,10 +794,10 @@ def ticket_profile(revision):
             and deployment['spec']['template']['metadata'].get('labels', {}).get('app.kubernetes.io/name') == 'ticket-service'
             and deployment['spec'].get('strategy') == {'type': 'RollingUpdate', 'rollingUpdate': {'maxUnavailable': 0, 'maxSurge': 1}}
             and deployment['spec'].get('minReadySeconds') == 75 and pod.get('terminationGracePeriodSeconds') == 180
-            and not pod.get('nodeName') and not pod.get('nodeSelector') and 'nodeAffinity' not in pod.get('affinity', {})
+            and not pod.get('nodeName') and pod.get('nodeSelector', {}) == ({'flash-ticket/role': 'application'} if k6 else {}) and 'nodeAffinity' not in pod.get('affinity', {})
             and pod.get('affinity', {}).get('podAntiAffinity', {}).get('requiredDuringSchedulingIgnoredDuringExecution') == [rule]
             and hpa_doc.get('kind') == 'HorizontalPodAutoscaler' and hpa_doc['metadata'].get('name') == 'ticket-service'
-            and hpa_doc['metadata'].get('namespace') == 'flash-ticket' and hpa.get('minReplicas') == hpa.get('maxReplicas') == 1
+            and hpa_doc['metadata'].get('namespace') == 'flash-ticket' and hpa.get('minReplicas') == hpa.get('maxReplicas') == (revision_capacity['replicas'] if k6 else 1)
             and hpa.get('scaleTargetRef') == {'apiVersion': 'apps/v1', 'kind': 'Deployment', 'name': 'ticket-service'}
             and groups.get('readiness', {}).get('include') == ['readinessState', 'db']
             and groups.get('liveness', {}).get('include') == ['livenessState']
@@ -814,7 +856,7 @@ try:
         if any(not secret.get(key) for key in ('PG_RW_HOST', 'PG_RO_HOST', 'PG_DB', 'PG_USER', 'PG_PASSWORD')):
             sys.exit('MISSING_SECRET_KEYS TICKET_DATABASE')
         values = {key: base64.b64decode(secret[key], validate=True).decode('utf-8') for key in pg_keys if key in secret}
-        for key, ceiling in (('PG_WRITE_POOL_SIZE', 5), ('PG_READ_POOL_SIZE', 2)):
+        for key, ceiling in (('PG_WRITE_POOL_SIZE', capacity.get('writerMax', 5)), ('PG_READ_POOL_SIZE', capacity.get('readerMax', 2))):
             value = values.get(key, str(ceiling))
             if not re.fullmatch('[1-9][0-9]*', value) or int(value) > ceiling:
                 sys.exit('INVALID_TICKET_DB_POOL')
@@ -956,6 +998,8 @@ if [[ $service == payment-service ]]; then
 import base64, binascii, json, pathlib, re, sys
 
 target = pathlib.Path(sys.argv[1])
+capacity = json.loads((target / 'capacity-profile.json').read_text()) if (target / 'capacity-profile.json').is_file() else {}
+active_capacity = capacity.get('name') == 'k6-full-flow'
 mode = sys.argv[2]
 
 
@@ -964,6 +1008,8 @@ def payment_load(revision, file):
 
 
 def payment_profile(revision):
+    revision_capacity = payment_load(revision, 'capacity-profile.json') if (revision / 'capacity-profile.json').is_file() else {}
+    k6 = revision_capacity.get('name') == 'k6-full-flow'
     if not all((revision / file).is_file() for file in ('deployment.json', 'hpa.json', 'pdb.json')):
         return False
     deployment = payment_load(revision, 'deployment.json')
@@ -978,11 +1024,11 @@ def payment_profile(revision):
             and deployment['spec']['template']['metadata'].get('labels', {}).get('app.kubernetes.io/name') == 'payment-service'
             and deployment['spec'].get('strategy') == {'type': 'RollingUpdate', 'rollingUpdate': {'maxUnavailable': 0, 'maxSurge': 1}}
             and deployment['spec'].get('minReadySeconds') == 75 and pod.get('terminationGracePeriodSeconds') == 180
-            and not pod.get('nodeName') and not pod.get('nodeSelector') and 'nodeAffinity' not in pod.get('affinity', {})
+            and not pod.get('nodeName') and pod.get('nodeSelector', {}) == ({'flash-ticket/role': 'application'} if k6 else {}) and 'nodeAffinity' not in pod.get('affinity', {})
             and pod.get('affinity', {}).get('podAntiAffinity', {}).get('requiredDuringSchedulingIgnoredDuringExecution') == [rule]
             and hpa_doc.get('kind') == 'HorizontalPodAutoscaler' and hpa_doc['metadata'].get('name') == 'payment-service'
             and hpa_doc['metadata'].get('namespace') == 'flash-ticket'
-            and hpa.get('minReplicas') in (1, 2) and hpa.get('maxReplicas') == hpa.get('minReplicas')
+            and hpa.get('minReplicas') in ((revision_capacity['replicas'],) if k6 else (1, 2)) and hpa.get('maxReplicas') == hpa.get('minReplicas')
             and hpa.get('scaleTargetRef') == {'apiVersion': 'apps/v1', 'kind': 'Deployment', 'name': 'payment-service'}
             and pdb.get('apiVersion') == 'policy/v1' and pdb.get('kind') == 'PodDisruptionBudget'
             and pdb['metadata'].get('name') == 'payment-service' and pdb['metadata'].get('namespace') == 'flash-ticket'
@@ -1008,7 +1054,9 @@ try:
             sys.exit('MISSING_SECRET_KEYS PAYMENT_DATABASE')
         values = {key: base64.b64decode(secret[key], validate=True).decode('utf-8') for key in pg_keys if key in secret}
         for key in ('PG_WRITE_POOL_SIZE', 'PG_READ_POOL_SIZE'):
-            if not re.fullmatch('[1-9][0-9]*', values.get(key, '10')):
+            value = values.get(key, '10')
+            ceiling = capacity.get('writerMax' if key == 'PG_WRITE_POOL_SIZE' else 'readerMax')
+            if not re.fullmatch('[1-9][0-9]*', value) or (ceiling is not None and int(value) > ceiling):
                 sys.exit('INVALID_PAYMENT_DB_POOL')
         if (any(not re.fullmatch(r'[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?', values[key]) for key in ('PG_RW_HOST', 'PG_RO_HOST'))
                 or values['PG_RW_HOST'].lower() == values['PG_RO_HOST'].lower()
@@ -1051,6 +1099,10 @@ except (OSError, ValueError, KeyError, TypeError, binascii.Error):
 PY
 fi
 if apply_revision "$target" && check_revision "$target"; then
+  if [[ $phase == bootstrap ]]; then
+    echo "BOOTSTRAP_OK $service $revision"
+    exit 0
+  fi
   if [[ -f $target/legacy-deployment.json && ! -f $target/migration-finished ]]; then
     python3 "$source_root/deploy/scripts/migrate-k8s-discovery.py" finish "$target" || die DISCOVERY_MIGRATION_FINALIZE_FAILED
     previous=$(cat "$target/compatible-previous")

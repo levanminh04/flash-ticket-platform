@@ -37,6 +37,25 @@
 - CI source đã thêm prepare/combined `TicketPostgresIT,TicketReadWriteRoutingIT,TicketSagaBrokerIT`/cleanup; chưa chạy CI. Maven `verify` thường không tự chạy `*IT` vì chưa có Failsafe.
 - Env examples/configmap và Ticket guard/fixture old↔new rollback đã tích hợp vào source chung. Actual targeted Ticket và **full deploy7/7nhóm PASS**, exit0: Generic/Frontend/Assistant/Booking/Event/Ticket/Payment; kiểm PG source/budget/hostname và restore nguyên image/config/QR/state. Discovery17tests và rollout hooks PASS. Routing shell cần jq: **SKIPPED theo yêu cầu user**, không tính PASS; lần trước exit127 vì thiếu jq. Giữ nguyên test. **Không deploy riêng config mới với image cũ.** Physical IT đã đạt local; không suy thành nghiệm thu production hoặc quyền commit/push/deploy.
 
+## Trạng thái lịch sử — 28/11/2026, 03:35Z
+
+- **Production:** writer-only, reader **OFF** sau đợt nghiệm thu BUYER; live/protected
+  env false, GitHub Secret `ENV_TICKET_SERVICE` đã đồng bộ false lúc03:25:51Z.
+- **Runtime:** revision `1795764750-dcc822291127-180523`, 1 Ready/Available,
+  restart0/HPA1/1/healthUP/EurekaUP; Pod trênserver-2, không oldPod/readerconnection.
+- **BUYER:** đã có tài khoản test và đăng nhập đúng Keycloak production; writer GET
+  hai order/vé200/counts1+2, unauth401/missing404. Reader-enabled12GET200/bodyparity.
+  Không còn thiếu tài khoản; không ghi credential/token/ID nghiệp vụ vào hồ sơ.
+- **Chưa đạt:** proof theo từng request về physical reader + WAL→replay→response15s;
+  đợt kiểm tiếp gặp timeout10s. Standby có counter đọc nghiệp vụ tích lũy, nhưng
+  sampling chưa gắn được với từngGET; không kết luận reader không hoạt động.
+- **Ngoài Ticket:** frontend từng0Ready/public503 lúc03:30Z, tự trở lại1Ready/public200
+  lúc03:35Z; chưa xác định liên hệ với timeout, không sửa/restartfrontend.
+- **Gate:** chưa nghiệm thu15s=>OFF/NO-GO. **Toàn bộ plan chưa hoàn tất**; không dùng
+  latency/health/JDBC hoặc dữ liệu cũ khớp nhau thay prooffreshness.
+- **Scope:** không business/QR/port/HBAchange, không tạo fixture hoặc chạy localtests;
+  khôngcommit/push hồ sơ. Các mục bên dưới là lịch sử theo mốc.
+
 Từ `services/ticket-service`, Maven dùng Java **21** theo `pom.xml`, Enforcer yêu cầu
 `[21,22)`. Các report ngày 26/10 và resource 119 bên dưới là bằng chứng lịch sử,
 không chứng minh selective reader hoặc rollout một Pod hiện tại.
@@ -146,6 +165,404 @@ User “Duyệt delta M24” ngày27/11/2026: đã bỏ đúng annotation/import
 constructor/logic, không chạy testlocal. Sau Event nhả Gitlock tại42fb651, chuẩn bị
 commit/push riêng delta rồi CD chỉTicket trênSHA mới; không bỏCIgate hoặc merge main.
 22PGtests không chứng minh physical routing/Saga hoặc15s.
+
+## Baseline production writer-only — triển khai thành công 27/11/2026
+
+Sau delta M24, commit `d3c2f5942bb91eb03c5e4b98cf355659b79a954d` được push riêng Ticket.
+[CD45939455894](https://github.com/levanminh04/flash-ticket-platform/actions/runs/45939455894)
+xác nhận đúng SHA, verify/publish/deploy chỉ Ticket đều success. CI22PostgreSQL IT
+và227fast tests đạt0fail/error/skip; Spotless120filesclean, SpotBugs0finding/0error.
+Không chạy localtests sau user pivot, không merge main/deploy Event hoặc Payment.
+
+Image digest: `sha256:aef1e003982bbbc34ade2dab30f9a77f3f89fc0ebc5dafbabd3abdb4057ade46`.
+Revision: `1795753480-d3c2f5942bb9-4078536`.
+Previous rollback: `1795712044-1cca546c5d29-3063685`.
+
+SSH qua ft84/contextdefault/namespaceflash-ticket sau CD xác minh:
+- Một non-terminating Ticket Pod Ready/Available, restart0, scheduler đặt server-1
+  (ft70); không pinningnode, required hostname anti-affinity đúngTicket/namespace.
+- HPAmin=max1/current1; rolling0unavailable/1surge, minReady75s, grace180s; khôngPDBTicket.
+- Readiness/livenessHTTP trảUP; groupreadiness gồmreadinessState+db(writer),
+  liveness chỉlivenessState. LiveSecret và snapshots đều reader=false.
+- Eureka xác minh đúng currentUID/IP/port8084/statusUP tại toàn bộ1registry đang có.
+- Current/previous đủ6snapshotfiles; imagepointerkhớp; QRring source/current/previous
+  semantic bằng nhau, không đổi key. Rollback chưa cần thực thi.
+
+Đây là baselinewriter-only đã chạy production, **chưa bật đọc phụ**. Không GRANT,
+không provision ticket_reader hoặc cập nhật secretreader, không marker/business
+fixture/faultdrill lênprod. Chưa chứng minh horizon15s, trafficzero-error khi CD,
+physicalreadrouting hoặc SagaE2E;22PGtests không phải các physicalT1–T5 chưa viết.
+LocalRabbitMQWindows vẫn giữ nguyên; không tạoDockerfixture từ các approval cũ.
+
+## Reader activation — lịch sử gate TLS ban đầu
+
+User “Duyệt reader Ticket” cho preflight84/70, dedicated login/ACL2tables,
+protectedsecret vàactivationlist. Primary metadata đạt recovery=false/ssl=on,
+standby ft70 streaming/quorum/replaygap0; role ticket_reader chưa tồn tại. Hai bảng
+đúngticket_owner/noRLS, PUBLIC không schemaUSAGE/tableSELECT. Standby SQL qua
+admin local xác minh recovery=true,ssl=on,listen*,replaynotpaused. Chưa businessreads.
+
+Probe theo ngoại lệ `sslmode=require` (khôngverifyCA/hostname) bị tool chặn trước
+execution; không đổi công cụ để vượt. Saferprobe xác minh certificate mặc định
+exit2/verifycode20: chain chưa được defaulttrust xác minh. Không cài CA/đổiTLSserver.
+Chưa chạy script provision, chưa tạo role/password/ACL/env/secret hoặc bật reader;
+production giữ writer-onlybaseline. Cần xác nhận rõ ngoại lệTLSrequire đúng
+PostgreSQL ticket_db trên ft70 trước khi tiếp tục phần phụ thuộc.
+
+## Reader activation — checkpoint sau duyệt TLS, 27/11/2026
+
+User đã “Duyệt TLS require”: probe từ ft84 và ft70 tới standby thương lượng
+TLS1.3, không verify CA/hostname theo ngoại lệ đã duyệt. Không cài CA hoặc đổi TLS
+server. Probe xuất phát từ ft26 bị công cụ chặn trước thực thi; chưa kiểm được
+đường mạng từ node ứng viên này, không đổi placement hoặc công cụ để né gate.
+
+Provisioning trên ft84 dừng hai lần trước khi tạo credential/role/ACL hoặc sửa env:
+- Lần đầu `PermissionError` khi tạo thư mục bảo vệ. Sau kiểm quyền, đã tạo riêng
+  `/opt/flash-ticket-app/secrets/ticket-reader` với owner/group ubuntu, mode700;
+  không đổi parent hoặc thư mục QR.
+- Lần tiếp theo `AssertionError: BASELINE_CHANGED` ngay guard đầu vì main CD đã
+  thay revision. Truy vấn sau lỗi xác minh `ticket_reader` vẫn chưa tồn tại.
+  Không cập nhật env, K8s Secret, GitHub Secret hoặc bật reader.
+
+Source `origin/main` tại `dcc82229112737305317b3d199881ae4e085a00f` là merge PR
+[levanminh04/flash-ticket-platform#56](https://github.com/levanminh04/flash-ticket-platform/pull/56).
+Đối chiếu với d3c2f59 không có delta ở source Ticket, manifests Ticket, shared
+deploy script hoặc env template Ticket. Trong
+[CD45940354401](https://github.com/levanminh04/flash-ticket-platform/actions/runs/45940354401),
+ba job Ticket verify/publish/deploy đã success; toàn workflow còn in_progress
+ở lần đọc, không kết luận trạng thái các service khác.
+
+SSH ft84 đã xác minh baseline mới:
+- Current `1795754705-dcc822291127-4113930`; previous là baseline d3c2f59.
+- Image `sha256:7a7d5515628757ddba0d0bf20e5d915888b6e224b0dc08638028c6df26cf38d3`.
+- Ready=Available=1, release annotation đúng current; snapshot đủ6files, readerfalse.
+- Snapshot ConfigMap/HPA và QR data khớp baseline d3c2f59; không in giá trị secret.
+
+Lượt kiểm cuối ft84 nhằm xác nhận role/directory/env/liveSecret bị classifier
+ProductionReads chặn trước execution; **không có bằng chứng mới từ lượt này**,
+chưa xác nhận directory rỗng hoặc liveSecret của revision mới bằng lượt kiểm đó.
+Không retry hoặc đổi baseline constant trong script để chạy provisioning lại.
+**Activation chưa hoàn tất**: role/ACL replay, credential/secret sync và reader
+runtime chưa thực hiện; freshness15s/physical routing/Saga vẫn chưa chứng minh.
+Chỉ cập nhật hồ sơ local, không chạy local tests, commit/push hoặc deploy thêm.
+
+## Retry sau duyệt ft84/ft26 TLS — 27/11/2026
+
+User xác nhận “Duyệt ft84/ft26 TLS”; probe SSH từ đúng hai host tới PostgreSQL
+ft70:5432 đã đạt TLS1.3. Lượt đọc metadata standby trực tiếp trên ft70 ban đầu
+bị gián đoạn bởi classifier timeout; sau “Try again”, công cụ từ chối Production
+Reads vì cần xác nhận nêu ft70. Không thực thi phần bị chặn, không truy vấn thay
+qua host hoặc phiên khác.
+
+Preflight chỉ ft84 được phép chạy, guard đầu báo `BASELINE_CHANGED` trước mutation.
+Đọc state sau đó xác nhận current mới `1795764750-dcc822291127-180523`, previous
+`1795754705-dcc822291127-4113930`; image
+`sha256:f12713240e704b400facb74cc1b5ac472154b1b3bfdb46afe8cbdefe94af579e`.
+Deployment Ready=Available=1, annotation release khớp current; không maintenance.
+Thư mục reader vẫn rỗng và role ticket_reader count0.
+
+Đối chiếu hai snapshot trên ft84: Deployment/ConfigMap/HPA/envSecret/QRSecret bằng
+nhau ngoài image/release; live envSecret và QRSecret khớp snapshot writer-only.
+Metadata primary xác nhận recovery=false, ssl=on, standby streaming/replaygap0
+ở thời điểm lấy mẫu; cả3node Ready/no-cordon/no-taint. Đây là quan sát từ primary,
+không thay kiểm recovery/replay/ACL trực tiếp tại standby hoặc chứng minh capacity.
+Remote release deploy script SHA256 khớp checkpoint Ticket đã kiểm
+`2fdd1dd7b094a69febb8f1f4cadb9790b366022aa31ceae4ec6127eaac5dc9e3`.
+Chưa đối chiếu provenance image mới với CI; chưa đổi expected baseline trong script.
+
+Không tạo role/GRANT/credential, không sửa env/secret, không rollout hoặc kích hoạt
+reader trong lượt retry này. Còn gate đọc metadata PostgreSQL ticket_db trên ft70
+bằng SSH/sudo Docker có sẵn; tiếp tục giữ reader OFF.
+
+## Sau duyệt đọc PG ft70 — 27/11/2026
+
+User “Duyệt đọc PG ft70”: SSH đúng ft70, sudo Docker/psql metadata đạt recovery=true,
+ssl=on, replay=not paused và ticket_reader count0. ft84 xác minh current vẫn
+`1795764750-dcc822291127-180523`, thư mục reader rỗng, snapshot readerfalse.
+Capacity requests tại mẫu: ft84 CPU875m/memory2476Mi; server-1 CPU0/memory0;
+server-2 CPU500m/memory1664Mi. Đây là snapshot, không cam kết capacity sau này.
+
+Đã xác minh run45940354401 attempt2/head dcc8222: Ticket verify/publish/deploy
+success, publish log có đúng digest f1271324… đang chạy; toàn workflow failure
+không được báo là toàn bộ CD thành công. Remote script và4manifest/template
+Ticket SHA256 khớp bytes Git exact dcc8222.
+
+Operational script local ignored được cập nhật expected baseline mới đã đối chiếu,
+thêm cùng flock deploy.lock của CD và kiểm live envSecret khớp baseline, directory
+reader rỗng trước mutation. Invocation thực tế:
+
+```text
+ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=15 ft84 python3 - < services/ticket-service/target/provision-ticket-reader.py
+```
+
+Đây là bản ghi command đã yêu cầu bằng Git Bash, không phải recipe chạy lại. Công cụ từ chối Remote Shell Writes **trước execution**:
+cần xác nhận ghi ft84 cho CREATE ROLE/GRANT/protected env. Chưa tạo credential,
+role/ACL, env/K8sSecret/GitHubSecret hoặc rollout. Không retry qua công cụ/peer.
+Reader vẫn OFF; task chưa hoàn tất.
+
+## Sau duyệt ghi Ticket ft84 — 27/11/2026, reader chưa kích hoạt
+
+User “Duyệt ghi Ticket ft84” cho provisioning role/ACL/protected env và phần secret/
+rollout Ticket đã trình. Guard baseline/current/liveSecret/directory trước mutation
+đạt. Đã chạy bằng Git Bash:
+
+```text
+ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=15 ft84 python3 - < services/ticket-service/target/provision-ticket-reader.py
+```
+
+Script giữ cùng global deploy.lock với CD, exit0 lúc13:36:53Z:
+- CREATE ROLE ticket_reader LOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE
+  NOREPLICATION NOBYPASSRLS; không membership ticket_owner.
+- CONNECT ticket_db, USAGE ticket_schema, SELECT tbl_issuances/tbl_tickets;
+  default_transaction_read_only=on. Một DB transaction, không business-row writes.
+- Credential sinh trên server, env readerfalse và reader.pgpass mode600 trong
+  directory700. Backup `writer-env-before-reader-20261127T133653Z` mode600.
+- ACL commit LSN `0/3D6C02B8`; không in password/env/keyring.
+
+SSH ft70/sudo Docker/psql kiểm metadata xác minh replay đã vượt commit LSN,
+recoverytrue/notpaused; role flags đúng, membership0, schemaCREATEfalse, đúng2table
+cóSELECT, khôngDML/ownership/SELECTtablekhác hoặc sequenceUSAGE/UPDATE. Lượt ACL
+query đầu exit3/SQLSTATE42809 do hàm has_sequence_privilege được đánh giá trên
+non-sequence; query metadata sửa bằng CASE theo relkind rồi trả count0. Không đổi
+ACL hoặc business để query kiểm qua.
+
+Reader TCP login từ ft84 bằng psql trong container PostgreSQL có sẵn: credential
+nạp từ protected pgpass vào file tạm600, trap xóa sau command; không password trên
+CLI/env, không in secret hoặc business rows. **Login thất bại** do PostgreSQL
+ft70 `pg_hba.conf rejects connection` cho ticket_reader/ticket_db từ ft84, SSL.
+Chưa chạy tới SELECT zero-row/REPEATABLE READ trong probe này.
+
+Metadata HBA ft70 cho thấy chỉ2allow hostssl booking_db/booking_admin từft84/ft26,
+sau đó line4 `host all all all reject`; đây là root cause chặn reader Ticket.
+HBA đang dùng `/run/postgres-reader-tls/pg_hba.conf`, bind read-only từ host
+`/var/lib/flash-ticket-ft70-reader-tls-staging/config.dlA43oBK/listener/pg_hba.conf`.
+Không sửa HBA, TLS/listener, restart/reload hoặc nhờ peer làm thay. Muốn đi tiếp
+cần duyệt riêng allow hostssl SCRAM cho ticket_db/ticket_reader từ node hợp lệ,
+giữ nguyên Booking/replication/deny và backup/reload/no-restart/rollback.
+
+Đã yêu cầu đồng bộ protected env readerfalse qua SSH pipe trong memory tới
+`gh secret set ENV_TICKET_SERVICE --repo levanminh04/flash-ticket-platform`;
+công cụ từ chối Secret-Store Writes trước execution, cần xác nhận đúng secret/
+repository. **GitHub Secret chưa được cập nhật**, không file secret local.
+
+Kiểm cuối13:43Z trên ft84 đạt: current vẫn1795764750-dcc822291127-180523,
+Ready=Available1, protected env readerfalse/non-readerlines bằng backup/modes600;
+live envSecret và QRSecret bằng baseline. Không rollout/K8sSecret update/activation.
+Role đã tạo được giữ ở trạng thái chuẩn bị, không chạy lại provisioning/rotate.
+Chưa chứng minh reader business routing/freshness15s/Saga; plan chưa hoàn tất.
+
+## Sau duyệt HBA + GH Secret — 27/11/2026
+
+User “Duyệt HBA + GH Secret”: precheck HBA/currentbaseline đạt. Đã chạy bằng Git Bash:
+
+```text
+ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=15 ft70 sudo -n python3 - < services/ticket-service/target/update-ticket-reader-hba.py
+```
+
+15:53:47Z exit0: backup HBA `pg_hba.conf.before-ticket-20261127T155347Z` mode600;
+thêm3hostssl SCRAM cho đúngticket_db/ticket_reader, source node172.31.41.236/32,
+172.31.43.219/32,172.31.44.164/32 trước reject-all. In-place write giữ inode/owner/
+mode do HBA là filebind; pg_hba_file_rules hợp lệ, trừ3rulemới thì bằng toàn bộ
+rulecũ. pg_reload_conf=true, container StartedAt không đổi, standby recoverytrue/
+notpaused. Không restart/đổiTLS/Booking/replication hoặc mởCIDR rộng.
+
+Readerlogin từft84 sauHBA đãPASS TLS/readOnly/REPEATABLE_READ/healthSQL thật và
+SELECTzero-row2table; elapsed170ms tại mẫu, không đọc businessrows hoặc chứngminh
+freshness15s đầu-cuối.
+
+GitHub Secret ENV_TICKET_SERVICE tại levanminh04/flash-ticket-platform đã được
+đồng bộfalse15:55:34Z rồitrue15:57:57Z sauchuẩnbịprotectedenvtrue. ChỉpipeSSH/inmemory
+vào ghsecretset, khôngsecretstdout/localfile. Có protectedbackup reader-env-before-
+activation và activation-baseline đểrollback, không đổi8keysngoàireader.
+
+Lệnh rollout dưới bị classifier ProductionDeploy từ chối trước execution:
+
+```text
+ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=15 ft84 python3 - < services/ticket-service/target/activate-ticket-reader.py
+```
+
+Chưa deploy/restart/activation hoặc observation thread nào chạy, logfileactivation
+chưa tồn tại. Lượt command ghsecretset đưaGHflag vềfalse cũng bị classifier chặn
+trước execution, yêu cầuuserghi đủtênsecret/repository. Khôngretry/đổitool/nhờpeer.
+
+**Trạng thái16:03Z:** đã khôi phục riêng protectedenvft84 vềfalse từbackup, live
+K8sSecretflagfalse/Ready=Available1/current1795764750-dcc822291127-180523khôngđổi.
+**GitHub Secret vẫn ở giá trị cập nhật true cuối cùng, chưa khôi phục false**;
+CDTicket tiếp theo có thể đưa flagtrue trở lại. Đã báo user và phối hợp Payment
+khôngdispatchTicket. Đây là config-source mismatch cần giải quyết, không báođồngbộ
+hoàn tất hoặc planxong. Chờduyệtriêng rolloutproductionft84 và ghiENV_TICKET_SERVICE
+đúngrepo, gồmkhôiphụcfalsekhibịchặn/lỗi. Khôngfixturelocal/prod/Gitcommit/push.
+
+## Quyền rollout và preview — 27/11/2026
+
+User chọn **“Rollout và đồng bộ”** trong dialog ghi rõproductionft84 và secret
+ENV_TICKET_SERVICE/repositorylevanminh04/flash-ticket-platform, gồm bậttrue/restorefalse
+khibịchặn/lỗi. Đã chuẩn bị lại protectedenvtrue từbackupfalse, syncGHtrue exit0
+lúc16:05Z, không đổi credential/businessconfig. Gate rollout kếtiếp yêu cầu preview.
+
+Kubernetes `kubectl apply --dry-run=server` cho candidate Secret/Deployment/ConfigMap/
+HPA/QRSecret đều exit0; giữimagef1271324…, chỉ8readerkeys/releaseannotation/explicit
+nodeAffinitynull effective, khôngpersistcluster/cậpnhậtpointer. Preview không in
+secretvalues và xácnhậnbusiness/QR/ConfigMap/HPAkhôngđổi. Công cụ vẫn chặn BlindApply;
+không đổi công cụ. User chọn **“Duyệt apply Ticket”** trong dialog cho phép đúng
+1lầnrolloutft84, bỏ yêu cầupreviewbổsung, giữsameimage/writerrollback/runtimechecks.
+Sau đó commandactivate-ticket-reader.pyđã được chấp nhận chạy nền, taskbqmka43ey;
+đang chờexit/evidence, **chưa kết luận rollout hoặc reader runtime thành công**.
+Không tự khởi chạy rollout khác hoặc chạy lại nếu lỗi.
+
+## Rollout thực tế, NAT và gate freshness — 27/11/2026
+
+Lệnh activation taskbqmka43ey exit0: `DEPLOY_OK ticket-service
+1795795784-dcc822291127-1067131`, previous/writer-baseline
+1795764750-dcc822291127-180523, cùngimagef1271324….
+Trong51mẫu/2s, minAvailable1/minHealthyReadyPods1, healthHTTP85ok/0fail,
+observationErrors0. Đây là healthsampling, không bằng chứng zero-errorGateway
+hoặc worker/businessoverlap. Postcheck live/env/snapshottrue, non-readersecret/QR
+bằngbaseline, Podticket-service-54fbbddf9d-qc8xk trênserver-1/IP10.42.1.43,
+Ready/Available1/restart0/HPA1/1/noPDB/anti-affinity/readiness/liveness/EurekaUP.
+
+Postcheck đầu readerConnections0 nên **không nghiệm thu reader từ readinessUP**.
+SanitizedPGlogs có114HBArejects cho source172.18.0.1, khôngpasswordauthfailure.
+Dockerinspect xácminhstandbygateway172.18.0.1/address172.18.0.2: Podcùngft70 bịNAT,
+không dùngsourceprivateIPnode. User chọn **“Duyệt NAT /32”** cho đúng1rule
+hostssl ticket_db ticket_reader 172.18.0.1/32 scram-sha-256; đãbackup600
+pg_hba.conf.before-ticket-nat-20261127T161733Z, giữinode và toànrulecũ, reload
+khôngrestart/khôngrolloutapp lầnnữa. Postcheck16:18Z readerConnections1,
+applicationNamePostgreSQLJDBCDriver/sourceNAT/sslAlltrue/healthProbeConnections1;
+recoverytrue/notpaused/HBAerrors0. KhôngcònoldPodterminating; hạtầngreaderđạt.
+
+User chọn **“Duyệt test BUYER”**, cho phép tìm tài khoản test ở .env,
+services/ticket-service/.env, services/booking-service/.env. Lượt tìm key banđầu
+bị CredentialExploration chặn trước approval, không bypass; sauapproval tìm chỉ
+keynames: khôngtài khoảnBUYERứngdụng, chỉcredentialhạtầng. Không dùngbootstrap/
+DB/mail/brokeraccount hoặcPostmanexport đểthay; chưalogin/gọiGETbusiness.
+
+**Gate §7 spec: chưa chứng minh freshness15s => OFF/NO-GO.** Chưa effective-tail/
+cancellation/end-to-end APIproof; readerconnection/170msmetadata khôngthaybằngchứngnày.
+LầnchuẩnbịOFFđầu dừng `BlockingIOError` vìglobaldeploy.lockbận, chưađổiflag; chờlock
+thayvìphálock/dừngjobkhác. Sauđó protectedenv và GHENV_TICKET_SERVICE đãsyncFALSE
+lúc16:22Z. Preview writerrollback5resourcesserverdryrun đạt, chưapersistcluster.
+Rollback bị toolchặn vìboundaryNATkhôngrolloutappnữa; user chọn riêng
+**“Duyệt rollback ft84”** choexactsnapshot1795764750-dcc822291127-180523.
+Taskrollbackb22z6yg2iđãchạynền, đangchờexit/postcheck; khôngchạylạireader.
+
+Role/ACL4HBAallowexact(nodeIPs+NAT) được giữchuẩnbị; noTLSweaken/port/topology/
+businesswrites. NghiệmthuGET/routing/freshness15svẫnPENDING, khôngbáoplancomplete.
+
+## CD đồng thời sau rollback — 27/11/2026
+
+Rollback `b22z6yg2i` exit0, `DEPLOY_OK` writer-only baseline
+`1795764750-dcc822291127-180523`; current/previous đều baseline tại lúc command
+kết thúc. Postcheck tiếp theo không đạt vì một CD khác đã ghi lại env/live readertrue.
+Không dùng exit0 rollback để kết luận runtime cuối còn OFF.
+
+Đọc state16:30Z thấy revision `1795796882-4d572255879c-1103969`, envmtime16:26:47Z,
+live/snapshottrue và1PodReady. Đối chiếu:
+- Main `4d572255879ca65f5e1a0609a26c9e50a85a362a` là merge
+  [levanminh04/flash-ticket-platform#58](https://github.com/levanminh04/flash-ticket-platform/pull/58).
+- [CD46032374296](https://github.com/levanminh04/flash-ticket-platform/actions/runs/46032374296)
+  bắt đầu16:17:40Z, Ticket verify/publish skipped, deploy completed success16:29:52Z.
+- Ticket source/manifests/template không delta so với dcc8222; cùngimagef1271324…,
+  writer-baseline/previous vẫn1795764750…, ConfigMap/HPA/QRsnapshot khớpwriter.
+- Lần syncGHfalse16:22Z không ngăn job đãqueue dùng env đã nhận trước đó. Không
+  sửa/hủy workflow hoặc dùng release mới làm bằng chứng nghiệm thu15s.
+
+User chọn **“Khôi phục OFF”** sau khi được trình CD đồng thời và exactbaseline:
+đã giữ deploy.lock, chuẩn bị lại envfalse, resync đúngGHsecretfalse, serverdryrun
+5resources đạt. Một lần recoveryrollback mới task`bdweoy2zy` được chạy, logprotected
+`concurrent-cd-recovery-rollback.log`; đang chờexit/finalpostcheck. Không tựretry
+reader hoặc can thiệp Payment/Event. Applicationbusiness/listeners/workers hashes
+vẫn khớp baseline; không chạy localtests hoặc commit/push.
+
+## Kết quả phục hồi cuối — 27/11/2026, 16:37Z
+
+Recovery task`bdweoy2zy` exit0/DEPLOY_OK writerbaseline1795764750-dcc822291127-180523.
+Nativekubectlwait chờ Pod cũ kết thúc, finalcheck task`bokuafp3p` exit0:
+- Current/previous đều writerbaseline, imagepointer và sameimagef1271324… khớp.
+- Live envSecret bằng snapshotfalse; protectedenvfalse; GitHub Secret đãsetfalse
+  thành công16:32:49Z, chỉ kiểm metadata timestamp sau ghi, không đọc lại secretvalue.
+- QR nguồn/live/snapshot không đổi; businesssecret bằng snapshotwriter.
+- Podticket-service-9549c8f-r7vxt/server-2/10.42.2.52, 1Ready/Available/restart0,
+  HPA1/1/placementđộng, readiness/livenessUP và EurekacurrentUID/IP/UP khớp.
+- TerminatingPods0; ft70 pg_stat_activity ticket_reader count0, standbyrecoverytrue/
+  replaynotpaused. Role/HBA đã chuẩn bị được giữ nguyên, khôngrotatecredential.
+
+Không còn rollout do phiên này chạy hoặc config-source mismatch đã biết tại mốc
+kiểm cuối. Không claim đã chặn mọi CD tương lai; CD đồng thời phải recheck nguồnflag
+vàbaseline. Task còn PENDING nghiệmthuAPI/business/freshness15s; localphysicalT1–T5/
+fullhook/BrokerIT không chạy theo userpivot, không báo các phần đó PASS.
+Bằng chứng healthsampling không thay cho Gatewaytraffic/worker-overlap/zero-error.
+Hồ sơ local chưacommit/push; không tiết lộ token/password/QR hoặc businessrows.
+
+## Nghiệm thu BUYER có dữ liệu sẵn — 28/11/2026
+
+User cấp tài khoản test BUYER trực tiếp; chỉ dùng form Keycloak production của
+ứng dụng, không ghi email/password/token hoặc ID order/vé vào hồ sơ. Runtime
+recheck03:05Z vẫnwriterbaseline1795764750-dcc822291127-180523/readerfalse/Ready1.
+Đăng nhập qua UI thành công, roleBUYER vàGETorders200; trangđầu10orders/trong45,
+có2COMPLETED. Chọn2ordercủaBUYERhiệncó, khôngtạo/chỉnh dữliệu:
+- Writer GETtickets2/2HTTP200, counts1và2khớpquantityorder, uniqueIDs, khôngQR/cipher
+  responsefield. Elapsed1291msvà270ms là mẫu response, khôngdatafreshness.
+- KhôngBearer=>401; randommissingorder=>404. Chưa cóforeignorderfixture nênkhông
+  suy404missing làproofownershiptoànbộ.
+
+User chọn **“Duyệt nghiệm thu reader”**: chophép một rolloutTicketft84+cậpnhật
+ENV_TICKET_SERVICE repoexact, sau serverdryrun, và rollback/OFFnếukhôngđạt.
+Serverdryrun5resourcesPASS,8readerkeysonly/sameimage/QRbusinessunchanged;
+env/GHsyncTRUE, activationtaskb7ngqldx1exit0/current1795835828-dcc822291127-2215543,
+previouswriterbaselinecũ/imagef1271324…. Healthsampling44mẫu/minAvailable1/
+minHealthy1/77HTTPok/0fail/0observationerrors. Pod6bd58f96c9-t9p2l trênft84,
+ReadyAvailable1/restart0/HPA1/1/healthEurekaUP; business/QRsnapshotunchanged.
+
+Trong reader-enabledphase,12GETticketsHTTP200/bodybằngwriterbaseline,latency255–1240ms.
+Đây là parity/availability, **chưa chứng minh các GETđó dùngreader**. Không expose
+actuatormetrics, không tựmởendpoint/chỉnhJava/GUClogging/ACL/faultđểtạoproof.
+Boundedread-onlypg_stat_activitysamplewindow300mẫu100ms chỉ thấyhealthqueries281,
+ticket/issuanceSQLsamples0. Window2000mẫu10ms córecovery/notpaused/caughtupalltrue,
+health1997/maximumreaderconnections2, businessSQL/COMMITsamples0. Naturalwriter
+flushLSN0/3D9DB7B8đãreplaytrướcwindow; chưa chứngminh snapshotGETthuộcreader hoặc
+commit→replay→responsehorizon15s. Khôngtạomarkerbusiness đểbù.
+
+NhómGETsau bịTimeoutError10s, dừngkhônglặpđểtestqua. Kiểmtiếp Ticketreadiness200UP,
+khôngcácSQLtimeout/HBA/passworderrorcategory trong500applogrows5phútđượcquét;
+exactwriterhealthSQLasconfiguredticket_ownerđạt. Access tokenđãhếthạnởlượtkiểm
+sau; **chưa xácđịnh nguyênnhân timeout**, khôngquykếtDB/Authchỉtừbằngchứngnày.
+DiagnosticsPlaywrighttrảrawrequestheaderởlỗitimeout; khôngcopyheader/tokenvàohồsơ,
+khônglưufilecredential. CácprobeAPItiếptheo phảicatch/sanitizeerror,giới hạnđầu ra.
+
+Nghiệmthuphysicalrouting/freshness15schưađạt=>ápdụnggateOFF. Serverdryrunwriter
+rollback5resourcesđạt; protectedenvfalsevàGHsecretfalseđãsync03:26Z. Rollback
+bi5lrnwy4đãchạynền trongphạmviđợtduyệt; đangchờexit/finalruntimecheck,khôngbáo
+readerOFFruntimechỉtừenvfalsehoặcđánhdấutoànplanhoàntất. Khônglocaltests/business
+writes/QR/check-in/redelivery/port/HBAchangestrongđợtnày.
+
+## Kết quả cuối đợt BUYER — 28/11/2026, 03:35Z
+
+Rollbackbi5lrnwy4exit0/DEPLOY_OKwriterbaseline; finalwait/postcheckbo35vxdprexit0
+lúc03:29:36Z. Current/previous1795764750-dcc822291127-180523, sameimagef1271324…;
+live/protectedenvfalse, GHsecretfalseđãsync03:25:51Z. Pod9549c8f-twwzx/server-2/
+10.42.2.55, ReadyAvailable1/restart0/HPA1/1, healthEurekaUP/QRbusinessunchanged,
+terminating0/readerconnections0/standbyreplayrunning. Role/HBAgiữchuẩnbị; không
+chạm các rule Event mới hoặc dùng toànbackupHBA cũ.
+
+Finalbrowserreload để refreshBUYERsession gặpHTTP503/trangroot;03:30Zboundary
+read-only: frontend0Ready/0Available/internalunreachable/publicroot503,
+api-gateway1Ready/internal+publicGETordersnoBearer401,Ticket1Ready.03:35Zfrontend
+1Ready/1Available/publicroot200 mà không cófrontendmutationtừphiênnày. Khôngquy
+nguyênnhân503/timeoutchoriêngreader; chưarootcause, khôngtựsửaservicekhác.
+
+Cumulativepg_stat_user_tablesft70: tbl_issuances indexScans13/indexRowsFetched13;
+tbl_tickets seqScans39/seqRowsRead1209. **Có bằng chứng standby đã đọc bảng nghiệp
+vụ**, phù hợp13calls×3ticketsqueries, nhưngkhôngcócounterbaseline/timeboundsnên
+chưaattributetừngGET/đo15s. Sampling0businessSQL không chứngminhkhôngroutingreader.
+Đợt kiểm sau cần đo before/after/tablecounter hoặc quan sát nguồn theo request
+cùng timing envelope; không tựmởSQLlog/metrics/attachagent để bù bằngchứng.
+
+Đã xóa context private của probe trong browserprocess và logout phiên test qua
+Keycloak chínhthức. Khônglưupassword/tokenvàofile/rule/repo, khôngcopyrawtimeout
+header vào tài liệu. Không tạo order/pay/QR/check-in/redelivery hoặc dữ liệu test.
+**Kết luận:** writer/APIparityđạt trongcácmẫu; readerfreshness15s/timeoutrootcause
+chưa nghiệmthu, readerOFF và planPENDING. Không yêu cầu lại tài khoản vìđãcó.
 
 ## Fixture selective reader Ticket — lịch sử triển khai local đã dừng
 

@@ -1,0 +1,89 @@
+# Restore-only; never promotes, initializes or automatically seeds a standby.
+name: flash-ticket-standby-restore
+services:
+  postgres-standby:
+    image: ${PG_IMAGE:?verified postgres image digest required}
+    user: "${PG_UID:?observed UID required}:${PG_GID:?observed GID required}"
+    restart: "no"
+    mem_limit: 3g
+    shm_size: 512m
+    stop_grace_period: 120s
+    environment:
+      PGDATA: ${PGDATA_PATH:?observed absolute PGDATA path required}
+      PGSERVICEFILE: /run/postgres-standby/pg_service.conf
+    entrypoint:
+      - /bin/sh
+      - -eu
+      - -c
+      - |
+        test -f "$$PGDATA/PG_VERSION"
+        test "$$(cat "$$PGDATA/PG_VERSION")" = 16
+        test -f "$$PGDATA/standby.signal"
+        test ! -e "$$PGDATA/postmaster.pid"
+        exec postgres "$$@"
+      - standby-restore
+    command:
+      - -c
+      - listen_addresses=*
+      - -c
+      - hot_standby=on
+      - -c
+      # Không để host cũ trong postgresql.auto.conf thắng cấu hình migration.
+      - primary_conninfo=service=seed
+      - -c
+      - max_connections=150
+      - -c
+      - superuser_reserved_connections=3
+      - -c
+      - shared_buffers=512MB
+      - -c
+      - work_mem=2MB
+      - -c
+      - maintenance_work_mem=32MB
+      - -c
+      - fsync=on
+      - -c
+      - full_page_writes=on
+      - -c
+      - ssl=on
+      - -c
+      - ssl_cert_file=/run/postgres-reader-tls/server.crt
+      - -c
+      - ssl_key_file=/run/postgres-reader-tls/server.key
+      - -c
+      - hba_file=/run/postgres-reader-tls/pg_hba.conf
+    ports:
+      - target: 5432
+        published: "5432"
+        host_ip: ${PG_STANDBY_PRIVATE_IP:?verified private IP required}
+    volumes:
+      - type: volume
+        source: standby-data
+        target: ${PG_VOLUME_TARGET:?observed PG data mount target required}
+      - type: bind
+        source: ${PG_STANDBY_SECRETS_DIR:?protected replication CA passfile and service files required}
+        target: /run/postgres-standby
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${PG_STANDBY_SERVICE_FILE:?protected pg_service.conf required}
+        target: /var/lib/postgresql/.pg_service.conf
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${PG_STANDBY_TLS_DIR:?protected copied listener TLS and HBA directory required}
+        target: /run/postgres-reader-tls
+        read_only: true
+        bind:
+          create_host_path: false
+    networks: [database]
+volumes:
+  standby-data:
+    external: true
+    name: ${PG_STANDBY_VOLUME:?imported standby data volume required}
+networks:
+  database:
+    external: true
+    name: ${RESTORE_NETWORK:?verified Docker bridge network required}

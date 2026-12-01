@@ -39,6 +39,10 @@ public class PaymentWorker {
   @Value("${payment.outbox.batch-size:20}")
   private int batchSize;
 
+  // Batch relay riêng để không tăng recovery/refund khi test full flow.
+  @Value("${payment.outbox.publish-batch-size:20}")
+  private int outboxPublishBatchSize;
+
   @Value("${payment.refund.query-after:PT1M}")
   private Duration refundQueryAfter;
 
@@ -53,7 +57,7 @@ public class PaymentWorker {
       initialDelayString = "${payment.worker.initial-delay:0}")
   public void publishOutbox() {
     Instant now = Instant.now();
-    var claimedMessages = messaging.claimOutbox(now, now.plus(lease), batchSize);
+    var claimedMessages = messaging.claimOutbox(now, now.plus(lease), outboxPublishBatchSize);
     for (var storedMessage : claimedMessages) {
       try {
         var properties = new MessageProperties();

@@ -1,0 +1,124 @@
+{
+  "routes": [
+    {
+      "id": "payment-vnpay-callbacks",
+      "uri": "lb://payment-service",
+      "order": -10,
+      "predicates": [
+        "Path=/api/v1/payments/vnpay/return,/api/v1/payments/vnpay/ipn",
+        "Method=GET"
+      ]
+    },
+    {
+      "id": "payment",
+      "uri": "lb://payment-service",
+      "order": 0,
+      "predicates": [
+        "Path=/api/v1/payments/**,/api/v1/orders/*/payment,/api/v1/events/*/reconciliation,/api/v1/admin/events/*/payout,/api/v1/admin/events/*/reconciliation,/api/v1/admin/events/*/refund-progress,/api/v1/admin/refunds/**"
+      ],
+      "filters": [
+        "CircuitBreaker=paymentServiceBreaker"
+      ]
+    },
+    {
+      "id": "ticket",
+      "uri": "lb://ticket-service",
+      "order": 10,
+      "predicates": [
+        "Path=/api/v1/tickets/**,/api/v1/events/*/check-ins,/api/v1/orders/*/tickets,/api/v1/orders/*/ticket-deliveries"
+      ],
+      "filters": [
+        "CircuitBreaker=ticketServiceBreaker"
+      ]
+    },
+    {
+      "id": "booking",
+      "uri": "lb://booking-service",
+      "order": 20,
+      "predicates": [
+        "Path=/api/v1/events/*/availability,/api/v1/orders/**,/api/v1/organizer/events/*/sales-summary,/api/v1/admin/sales/summary,/api/v1/admin/sales/chart,/api/v1/admin/events/sales-statistics,/api/v1/organizers/*/sales/summary,/api/v1/organizers/*/sales/chart,/api/v1/organizers/*/events/sales-statistics,/api/v1/events/*/sales-statistics"
+      ],
+      "filters": [
+        "CircuitBreaker=bookingServiceBreaker"
+      ]
+    },
+    {
+      "id": "event-images",
+      "uri": "lb://event-service",
+      "order": 30,
+      "predicates": [
+        "Path=/api/v1/organizer/events/*/images/**,/api/v1/organizer/events/*/seat-map/background-image"
+      ],
+      "metadata": {
+        "response-timeout": "${gateway.event-images.response-timeout-ms:45000}"
+      },
+      "filters": [
+        {
+          "name": "RequestRateLimiter",
+          "args": {
+            "rate-limiter": "#{@redisRateLimiter}",
+            "key-resolver": "#{@remoteAddressKeyResolver}"
+          }
+        },
+        "CircuitBreaker=eventImageServiceBreaker"
+      ]
+    },
+    {
+      "id": "user",
+      "uri": "lb://user-service",
+      "order": 40,
+      "predicates": [
+        "Path=/api/v1/me,/api/v1/me/avatar,/api/v1/organizers/**,/api/v1/organizer-applications/**,/api/v1/admin/organizer-applications/**"
+      ],
+      "filters": [
+        {
+          "name": "RequestRateLimiter",
+          "args": {
+            "rate-limiter": "#{@redisRateLimiter}",
+            "key-resolver": "#{@remoteAddressKeyResolver}"
+          }
+        },
+        "CircuitBreaker=userServiceBreaker"
+      ]
+    },
+    {
+      "id": "assistant",
+      "uri": "lb://assistant-service",
+      "order": 45,
+      "predicates": [
+        "Path=/api/v1/assistant/**"
+      ],
+      "metadata": {
+        "response-timeout": "${ASSISTANT_GATEWAY_RESPONSE_TIMEOUT_MS:55000}"
+      },
+      "filters": [
+        {
+          "name": "RequestRateLimiter",
+          "args": {
+            "rate-limiter": "#{@redisRateLimiter}",
+            "key-resolver": "#{@remoteAddressKeyResolver}"
+          }
+        },
+        "CircuitBreaker=assistantServiceBreaker"
+      ]
+    },
+    {
+      "id": "event",
+      "uri": "lb://event-service",
+      "order": 50,
+      "predicates": [
+        "Path=/api/v1/events/**,/api/v1/categories/**,/api/v1/venues/**,/api/v1/admin/venues,/api/v1/admin/venues/**,/api/v1/organizer/**,/api/v1/admin/events/**,/api/v1/admin/cancellation-requests/**"
+      ],
+      "filters": [
+        "CircuitBreaker=eventServiceBreaker"
+      ]
+    }
+  ],
+  "httpclient": {
+    "pool": {
+      "type": "fixed",
+      "max-connections": 128,
+      "acquire-timeout": 2000
+    }
+  }
+}

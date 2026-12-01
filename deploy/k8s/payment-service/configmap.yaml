@@ -12,7 +12,7 @@ data:
   EUREKA_CLIENT_ENABLED: 'true'
   KEYCLOAK_ISSUER_URI: https://auth.flashticket.sondimid.cloud/realms/flash-ticket
   PAYMENT_SERVICE_PORT: '8083'
-  REDIS_HOST: 172.31.41.236
+  REDIS_HOST: 10.100.1.12
   REDIS_PORT: '6379'
   REDIS_USERNAME: ''
   REDIS_DATABASE: '0'
@@ -23,13 +23,13 @@ data:
   PAYMENT_REFUND_LIST_CACHE_TTL: PT10S
   PAYMENT_REFUND_PROGRESS_CACHE_TTL: PT5S
   PAYMENT_RECONCILIATION_CACHE_TTL: PT30S
-  RABBITMQ_HOST: 172.31.41.236
+  RABBITMQ_HOST: 10.100.1.13
   RABBITMQ_PORT: '5672'
   RABBITMQ_USERNAME: flash_ticket_app
   RABBITMQ_VHOST: /
   RABBITMQ_BUSINESS_EXCHANGE: business.ex
-  KEYCLOAK_TOKEN_URI: http://172.31.41.236:8080/realms/flash-ticket/protocol/openid-connect/token
-  KEYCLOAK_JWK_SET_URI: http://172.31.41.236:8080/realms/flash-ticket/protocol/openid-connect/certs
+  KEYCLOAK_TOKEN_URI: http://keycloak.flash-ticket.svc.cluster.local:8080/realms/flash-ticket/protocol/openid-connect/token
+  KEYCLOAK_JWK_SET_URI: http://keycloak.flash-ticket.svc.cluster.local:8080/realms/flash-ticket/protocol/openid-connect/certs
   KEYCLOAK_AUDIENCE: flash-ticket-api
   PAYMENT_WORKER_ENABLED: 'true'
   VNPAY_API_URL: https://sandbox.vnpayment.vn/merchant_webapi/api/transaction

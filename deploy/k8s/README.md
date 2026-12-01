@@ -214,6 +214,23 @@ Writer/Redis/RabbitMQ ở `ft84` vẫn là dependency SPOF; đây chỉ là HA t
 
 **Profile Payment HA2:** khi được chọn rõ ràng dùng HPA2/2, hard anti-affinity/PDB và placement động như
 mục Payment riêng; không còn ghim `ft84`/`server-2`. Đây chưa là xác nhận rollout live.
+**User giữ chính sách cũ:** `nodeAffinity` bắt buộc hostname `ft84`
+hoặc `server-2` (ft26); `server-1` (ft70) không nhận Pod User mới.
+Ticket dùng recovery-1/placement động ở phần riêng; không áp baseline2Pod/PDB
+Booking hoặc Payment sang Ticket hay User. Swap không tăng RAM allocatable của scheduler.
+
+Rollout từng service với digest hiện tại. Trước khi apply, kiểm đúng hostname
+label, revision, HPA và dư RAM từng node, kể cả một Pod surge và thời gian drain.
+User giữ placement cũ nhưng HPA tạm `min=1,max=1`; không tự nâng replica.
+Ticket HPA1/1 và surge tạm, không nâng thành2Pod thường trực.
+Booking giữ writer-only1; baseline writer-only2/HPA/PDB chỉ phục vụ readerHA2 lịch sử.
+Payment source mới dùng transaction routing ở1Pod, không còn baseline activation;
+production chỉ đổi khi image+PG_* được triển khai cùngrevision. Tách rollout này khỏi scale-down cũ.
+
+Nếu lỗi ở pha tăng replica, trả HPA về cấu hình trước và xác minh service vẫn
+Available. Nếu lỗi ở pha placement, kiểm đúng snapshot rollback: snapshot cũ
+có thể bỏ affinity và cho phép HPA xếp Pod lên ft70. Kiểm lại sức chứa và cấu
+hình HPA trước rollback, rồi xác minh Pod, vị trí, Eureka và health.
 
 ## Frontend: bootstrap, cutover và rollback riêng
 
@@ -318,8 +335,8 @@ Dùng lại `apply_revision`/`check_revision` và fixtures, không thêm framewo
 - [ConfigMap](assistant-service/configmap.yaml): port `8089`, Redis prefix
   `flash-ticket:assistant:k8s:v1`, proxy OpenAI-compatible. Gateway tiếp tục gọi
   `lb://assistant-service`, không thêm Service/Ingress cho Assistant.
-  `ENV_ASSISTANT_SERVICE` chỉ gồm `REDIS_PASSWORD` và `ASSISTANT_MODEL_API_KEY`;
-  không đưa giá trị thật vào manifest hay log.
+  Standalone cần `REDIS_PASSWORD` và `ASSISTANT_MODEL_API_KEY` trong
+  `ENV_ASSISTANT_SERVICE`; không đưa giá trị thật vào manifest hay log.
   Redis dùng một instance standalone ở `ft84` qua `REDIS_HOST`/`REDIS_PORT`;
   không dùng Sentinel. RabbitMQ cũng giữ một broker hiện có ở `ft84`.
 - **Preflight FT84:** Xác nhận Discovery StatefulSet có đúng một pod Ready và
