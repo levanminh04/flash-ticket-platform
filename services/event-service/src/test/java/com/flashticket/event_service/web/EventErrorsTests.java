@@ -43,8 +43,7 @@ class EventErrorsTests {
       assertThat(fields)
           .containsEntry("errorType", "SQLException")
           .containsEntry("errorCode", "SQLSTATE_08001");
-      assertThat(fields.values())
-          .doesNotContain("SENTINEL_DB_MESSAGE", "SELECT SENTINEL_SQL");
+      assertThat(fields.values()).doesNotContain("SENTINEL_DB_MESSAGE", "SELECT SENTINEL_SQL");
       assertThat(event.getFormattedMessage())
           .doesNotContain("SENTINEL_DB_MESSAGE", "SELECT SENTINEL_SQL");
       assertThat(event.getThrowableProxy()).isNull();
