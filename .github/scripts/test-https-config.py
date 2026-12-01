@@ -126,7 +126,7 @@ def check():
         assert payment[key] == url
         assert f'{key}={url}' in public_env
         assert f'{key}=http://localhost:8083/api/v1/payments/vnpay/{path}' in local_env
-    assert payment['VNPAY_APP_RETURN_URL'] == 'flash-ticket://payment-return'
+    assert payment['VNPAY_APP_RETURN_URL'] == f'https://{APP}/payment-result'
     for path in ['deploy/app/payment-service.yml', 'deploy/docker-compose.payment.yml']:
         source = (ROOT / path).read_text(encoding='utf-8')
         assert set(documents(path)[0]['services']) == {'payment-service'}
