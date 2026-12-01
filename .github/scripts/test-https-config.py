@@ -77,7 +77,7 @@ def check():
     spec = deployment['spec']
     assert spec['replicas'] == 1
     assert spec['minReadySeconds'] == 10 and spec['progressDeadlineSeconds'] == 300
-    assert spec['strategy'] == {'type': 'RollingUpdate', 'rollingUpdate': {'maxUnavailable': 0, 'maxSurge': 1}}
+    assert spec['strategy'] == {'type': 'RollingUpdate', 'rollingUpdate': {'maxUnavailable': 0, 'maxSurge': '100%'}}
     pod = spec['template']['spec']
     assert pod['automountServiceAccountToken'] is False
     assert pod['securityContext'] == {'runAsNonRoot': True, 'runAsUser': 10001, 'runAsGroup': 10001}

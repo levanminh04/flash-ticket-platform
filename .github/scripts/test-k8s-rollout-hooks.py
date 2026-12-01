@@ -126,13 +126,11 @@ def ticket_manifest_fixtures():
     assert hpa['spec']['minReplicas'] == hpa['spec']['maxReplicas'] == 1, 'TICKET_HPA_MUST_BE_ONE'
     spec = deployment['spec']
     assert 'replicas' not in spec, 'HPA owns Ticket replicas'
-    assert spec['strategy'] == {'type': 'RollingUpdate', 'rollingUpdate': {'maxUnavailable': 0, 'maxSurge': 1}}
+    assert spec['strategy'] == {'type': 'RollingUpdate', 'rollingUpdate': {'maxUnavailable': 0, 'maxSurge': '100%'}}
     assert spec['minReadySeconds'] == 75
     pod = spec['template']['spec']
     assert not pod.get('nodeName') and not pod.get('nodeSelector') and not pod.get('affinity', {}).get('nodeAffinity'), 'TICKET_PINNING_PRESENT'
-    rules = pod['affinity']['podAntiAffinity']['requiredDuringSchedulingIgnoredDuringExecution']
-    assert rules == [{'labelSelector': {'matchLabels': {'app.kubernetes.io/name': 'ticket-service'}},
-                      'namespaces': ['flash-ticket'], 'topologyKey': 'kubernetes.io/hostname'}], 'Ticket anti-affinity must span old/new revisions'
+    assert not pod.get('affinity', {}).get('podAntiAffinity'), 'Ticket permits replicas on the same node'
     assert not (app / 'pdb.yaml').exists() and not (app / 'service.yaml').exists(), 'No new managed PDB/Service'
     assert pod['terminationGracePeriodSeconds'] == 180
     container = pod['containers'][0]

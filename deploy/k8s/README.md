@@ -242,7 +242,7 @@ Lần chuyển đầu chỉ chọn `frontend`; phát hành CD main cần quyết
 ### Runtime và state
 
 - `Deployment/frontend`: ổn định 1 replica, không HPA; RollingUpdate
-  maxUnavailable0/maxSurge1, minReadySeconds10, progressDeadlineSeconds300.
+  maxUnavailable0/maxSurge100%, minReadySeconds10, progressDeadlineSeconds300.
   Pod mới chưa Ready thì giữ Pod cũ trong rollout bình thường. Không phải HA khi
   node/Traefik/network hỏng hoặc Pod duy nhất crash; terminating Pod vẫn tốn RAM.
 - Port5173, UID/GID10001, root filesystem read-only, không service-account token,
@@ -362,9 +362,16 @@ Dùng lại `apply_revision`/`check_revision` và fixtures, không thêm framewo
 
 ## Rollout giữ ứng dụng phục vụ trên node 84
 
-Gateway và năm core dùng `RollingUpdate`, `maxUnavailable: 0`, `maxSurge: 1`,
-`minReadySeconds: 75`. Policy tạm giữ một Pod/service, HPA core1/1;
-chỉ thêm Pod surge tạm khi thay phiên bản. Pod mới phải đăng ký Eureka trước khi Ready.
+Gateway, năm core, Assistant và Frontend dùng `RollingUpdate`,
+`maxUnavailable: 0`, `maxSurge: "100%"`; bỏ pod anti-affinity để cho phép
+nhiều replica cùng node. Số replica/HPA vẫn do baseline hoặc profile k6 hiện hành
+quyết định; không thay đổi qua strategy. Keycloak giữ `Recreate`, Discovery giữ
+strategy StatefulSet riêng. Pod mới của các service Eureka phải đăng ký trước khi Ready.
+Giữ nguyên minReadySeconds/probes/drain của từng service (Frontend không dùng Eureka).
+Surge 100% cho phép tạo thêm tối đa số replica mong muốn cùng lúc, không bảo đảm
+scheduler đủ CPU/RAM; Pod còn Terminating có thể làm tổng số Pod cao hơn.
+Nhiều replica cùng node cũng có thể mất đồng thời khi node lỗi. Database pools
+và tài nguyên cần tính thêm phần surge; không tăng pool/HPA/resource trong thay đổi này.
 Pod cũ chạy preStop: PUT status OUT_OF_SERVICE, chờ 75 giây để client bỏ địa chỉ,
 rồi mới graceful shutdown. Không bật retry request ghi để che lỗi chuyển Pod.
 

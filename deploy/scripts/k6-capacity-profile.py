@@ -21,7 +21,6 @@ LIMITS = {
     'frontend': (1, 25, 32, 64, 0, 0),
     'assistant-service': (1, 200, 512, 768, 0, 0),
 }
-HOT = {'api-gateway', 'event-service', 'booking-service', 'payment-service', 'ticket-service'}
 FIELDS = ('replicas', 'cpuMilli', 'memoryRequestMi', 'memoryLimitMi', 'writerMax', 'readerMax')
 ROLE = {'flash-ticket/role': 'application'}
 
@@ -95,6 +94,20 @@ def render_revision(root, release, state, service, sha, phase):
     path = root / ('statefulset.json' if (root / 'statefulset.json').exists() else 'deployment.json')
     workload = load_json(path)
     pod = workload['spec']['template']['spec']
+    if workload['kind'] == 'Deployment' and service != 'keycloak':
+        old_strategy = {'type': 'RollingUpdate', 'rollingUpdate': {'maxUnavailable': 0, 'maxSurge': 1}}
+        new_strategy = {'type': 'RollingUpdate', 'rollingUpdate': {'maxUnavailable': 0, 'maxSurge': '100%'}}
+        expected_affinity = {'requiredDuringSchedulingIgnoredDuringExecution': [{
+            'labelSelector': {'matchLabels': {'app.kubernetes.io/name': service}},
+            'namespaces': ['flash-ticket'], 'topologyKey': 'kubernetes.io/hostname'}]}
+        # Chỉ chuyển policy cũ đã biết; không che cấu hình rollout/placement sai.
+        if (workload['spec'].get('strategy') not in (old_strategy, new_strategy)
+                or pod.get('affinity', {}).get('podAntiAffinity') not in (None, expected_affinity)):
+            raise ValueError('CAPACITY_ROLLOUT_POLICY')
+        workload['spec']['strategy'] = new_strategy
+        pod.get('affinity', {}).pop('podAntiAffinity', None)
+        if pod.get('affinity') == {}:
+            pod.pop('affinity')
     config_path = root / 'configmap.json'
     config = load_json(config_path) if config_path.exists() else {'data': {}}
     secret_path = root / 'secret-env.json'
@@ -109,6 +122,7 @@ def render_revision(root, release, state, service, sha, phase):
     metadata = {'name': name, 'version': 1, 'phase': phase, 'service': service,
                 'datastoreEpoch': epoch['epoch']}
     if name == 'baseline':
+        save_json(path, workload)
         save_json(root / 'capacity-profile.json', metadata)
         return
     profile = load_profile(release)
@@ -127,11 +141,6 @@ def render_revision(root, release, state, service, sha, phase):
     replicas = 1 if phase == 'bootstrap' else target['replicas']
     workload['spec']['replicas'] = replicas
     pod['nodeSelector'] = dict(ROLE)
-    if service in HOT:
-        pod.setdefault('affinity', {})['podAntiAffinity'] = {
-            'requiredDuringSchedulingIgnoredDuringExecution': [{
-                'labelSelector': {'matchLabels': {'app.kubernetes.io/name': service}},
-                'namespaces': ['flash-ticket'], 'topologyKey': 'kubernetes.io/hostname'}]}
     container = pod['containers'][0]
     container['resources'] = {
         'requests': {'cpu': str(target['cpuMilli']) + 'm', 'memory': str(target['memoryRequestMi']) + 'Mi'},
