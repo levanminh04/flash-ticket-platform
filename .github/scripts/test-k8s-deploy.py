@@ -130,7 +130,7 @@ def fake_kubectl():
     elif arguments[:3] == ['get', 'statefulset', 'discovery-server'] and root.name == 'assistant-fixture':
         print(json.dumps({'spec': {'replicas': 1}}))
     elif arguments[:2] == ['get', 'pods']:
-        if root.name in ('booking-fixture', 'event-fixture', 'ticket-fixture', 'payment-ha-fixture') and not (api / 'Deployment.json').exists():
+        if not (api / 'Deployment.json').exists():
             print(json.dumps({'items': []}))
             return
         if 'app.kubernetes.io/name=discovery-server,flash-ticket/discovery-generation=peers' in arguments:
@@ -213,6 +213,7 @@ def run_fixtures():
         scripts = source.parent / 'scripts'
         scripts.mkdir(parents=True)
         shutil.copyfile(SCRIPT.parent / 'migrate-k8s-discovery.py', scripts / 'migrate-k8s-discovery.py')
+        shutil.copyfile(SCRIPT.parent / 'k6-capacity-profile.py', scripts / 'k6-capacity-profile.py')
         if '--ticket-only' in sys.argv:
             ticket_fixture(root / 'ticket-fixture', bash, env, scripts)
             return
@@ -224,11 +225,15 @@ def run_fixtures():
         (root / 'env/api-gateway.env').write_text('PG_RW_HOST=writer.fixture\nPG_RO_HOST=reader.fixture\nPG_DB=payment_db\nPG_USER=fixture\nPG_PASSWORD=fixture-db\nRABBITMQ_PASSWORD=fixture-broker\nPAYMENT_SERVICE_CLIENT_SECRET=fixture-client\nRABBITMQ_HOST=localhost\nUNRELATED_SECRET=must-not-import\n')
         deployment = {'apiVersion': 'apps/v1', 'kind': 'Deployment', 'metadata': {'name': 'payment-service'},
                       'spec': {'replicas': 1, 'template': {'metadata': {}, 'spec': {'containers': [{'image': 'render-required'}]}}}}
+        deployment['spec']['strategy'] = {'type': 'RollingUpdate', 'rollingUpdate': {'maxUnavailable': 0, 'maxSurge': '100%'}}
         deployment['spec']['template']['spec']['containers'][0]['envFrom'] = [
             {'configMapRef': {'name': 'payment-service-config'}}, {'secretRef': {'name': 'payment-service-secret'}}]
         (app / 'deployment.yaml').write_text(json.dumps(deployment).replace('payment-service', 'api-gateway'))
         config = {'apiVersion': 'v1', 'kind': 'ConfigMap', 'metadata': {'name': 'payment-service-config'}, 'data': {'revision': 'first'}}
         (app / 'configmap.yaml').write_text(json.dumps(config).replace('payment-service', 'api-gateway'))
+        if '--event-only' in sys.argv:
+            event_fixture(root / 'event-fixture', bash, env, scripts, deployment, config)
+            return
         if '--one-pod-only' in sys.argv:
             payment_ha_fixture(root / 'payment-ha-fixture', bash, env, scripts, deployment, config)
             booking_fixture(root / 'booking-fixture', bash, env, scripts, deployment, config)
@@ -261,7 +266,7 @@ def run_fixtures():
             (root / 'state/maintenance').unlink()
             (app / 'configmap.yaml').rename(app / 'configmap.saved')
             result = deploy('a', success=False)
-            assert 'MISSING_MANIFEST' in result.stderr
+            assert 'MISSING_MANIFEST' in result.stderr, result.stdout + result.stderr
             (app / 'configmap.saved').rename(app / 'configmap.yaml')
             deploy('a')
             state = root / 'state/k8s/api-gateway'
@@ -658,6 +663,9 @@ def payment_ha_fixture(root, bash, env, scripts, deployment, config):
             old = json.loads((legacy / 'deployment.json').read_text())
             old['spec']['template']['metadata']['annotations']['flash-ticket/release'] = legacy.name
             old['spec']['template']['spec']['containers'][0]['image'] = legacy_image
+            # Snapshot lịch sử giữ surge=1 và hard anti-affinity, không lấy policy mới từ candidate.
+            old['spec']['strategy'] = {'type': 'RollingUpdate', 'rollingUpdate': {'maxUnavailable': 0, 'maxSurge': 1}}
+            old['spec']['template']['spec']['affinity'] = json.loads(json.dumps(manifest['spec']['template']['spec']['affinity']))
             (legacy / 'deployment.json').write_text(json.dumps(old))
             old_config = json.loads((legacy / 'configmap.json').read_text())
             old_config['data'].update(PAYMENT_DB_URL='jdbc:postgresql://writer.fixture:5432/payment_db', PAYMENT_DB_USERNAME='legacy_payment')
@@ -726,7 +734,7 @@ def payment_ha_fixture(root, bash, env, scripts, deployment, config):
                 elif change == 'pdb':
                     wrong['spec']['selector'] = {'matchLabels': {'app.kubernetes.io/name': 'booking-service'}}
                 else:
-                    wrong['spec']['template']['spec']['affinity'] = {}
+                    wrong['spec']['template']['spec']['affinity'] = {'podAntiAffinity': {'requiredDuringSchedulingIgnoredDuringExecution': []}}
                 path.write_text(json.dumps(wrong))
                 try:
                     checked = subprocess.run([sys.executable, '-I', '-c', check_source, str(snapshot), 'payment-service'], capture_output=True, text=True, timeout=15)
@@ -1012,14 +1020,14 @@ def booking_fixture(root, bash, env, scripts, deployment, config):
             # Live-only node pinning must be cleared, or reject before waiting and restore.
             doc = live('Deployment')
             pin = {'requiredDuringSchedulingIgnoredDuringExecution': {'nodeSelectorTerms': []}}
-            doc['spec']['template']['spec']['affinity']['nodeAffinity'] = pin
+            doc['spec']['template']['spec'].setdefault('affinity', {})['nodeAffinity'] = pin
             (root / 'api/Deployment.json').write_text(json.dumps(doc))
             assert run({}).returncode == 0
-            assert live('Deployment')['spec']['template']['spec']['affinity'] == spec['affinity']
+            assert not live('Deployment')['spec']['template']['spec'].get('affinity', {})
             stable = (state / 'current').read_text().strip()
             old = live('Secret')
             doc = live('Deployment')
-            doc['spec']['template']['spec']['affinity']['nodeAffinity'] = pin
+            doc['spec']['template']['spec'].setdefault('affinity', {})['nodeAffinity'] = pin
             (root / 'api/Deployment.json').write_text(json.dumps(doc))
             (root / 'keep-booking-pinning-once').touch()
             result = run({})
@@ -1204,6 +1212,8 @@ def event_fixture(root, bash, env, scripts, deployment, config):
             assert all(base64.b64decode(live('Secret')['data'][key]).decode() == value for key, value in redis.items()), 'EVENT_REDIS_KEYS_NOT_RENDERED'
             for key in redis:
                 reject(dict(pg, **{key: ''}), 'MISSING_SECRET_KEYS ' + key)
+            assert live('Deployment')['spec']['strategy']['rollingUpdate'] == {'maxUnavailable': 0, 'maxSurge': '100%'}
+            assert not live('Deployment')['spec']['template']['spec'].get('affinity', {}).get('podAntiAffinity')
             assert not (state / modern / 'writer-baseline').exists()
             assert not (root / 'api/PodDisruptionBudget.json').exists()
             assert live('HorizontalPodAutoscaler')['spec']['maxReplicas'] == 1
@@ -1218,7 +1228,7 @@ def event_fixture(root, bash, env, scripts, deployment, config):
             live_path = root / 'api/Deployment.json'
             clean_live = live_path.read_bytes()
             pinned = json.loads(clean_live)
-            pinned['spec']['template']['spec']['affinity']['nodeAffinity'] = {'requiredDuringSchedulingIgnoredDuringExecution': {'nodeSelectorTerms': []}}
+            pinned['spec']['template']['spec'].setdefault('affinity', {})['nodeAffinity'] = {'requiredDuringSchedulingIgnoredDuringExecution': {'nodeSelectorTerms': []}}
             live_path.write_text(json.dumps(pinned))
             try:
                 reject(pg, 'EVENT_NODE_PINNING_PRESENT')
@@ -1233,7 +1243,7 @@ def event_fixture(root, bash, env, scripts, deployment, config):
             for file, change, marker in [
                 ('hpa', lambda d: d['spec'].update(maxReplicas=2), 'INVALID_EVENT_RECOVERY_PROFILE'),
                 ('deployment', lambda d: d['spec']['template']['spec'].update(nodeName='fixed'), 'INVALID_EVENT_RECOVERY_PROFILE'),
-                ('deployment', lambda d: d['spec']['template']['spec']['affinity']['podAntiAffinity']['requiredDuringSchedulingIgnoredDuringExecution'][0]['labelSelector']['matchLabels'].update({'app.kubernetes.io/name': 'other'}), 'INVALID_EVENT_RECOVERY_PROFILE'),
+                ('deployment', lambda d: d['spec']['template']['spec'].setdefault('affinity', {}).update(podAntiAffinity={'requiredDuringSchedulingIgnoredDuringExecution': [{'labelSelector': {'matchLabels': {'app.kubernetes.io/name': 'other'}}}]}), 'CAPACITY_RENDER_REJECTED'),
                 ('configmap', lambda d: d['data'].update(PG_PASSWORD='inline'), 'INVALID_EVENT_DB_SOURCE'),
                 ('configmap', lambda d: d['data'].update(EVENT_READ_REPLICA_ENABLED='false'), 'INVALID_EVENT_DB_SOURCE'),
                 ('configmap', lambda d: d['data'].update(SPRING_APPLICATION_JSON='{"app":{"db":{"read":{"jdbc-url":"override"}}}}'), 'INVALID_EVENT_DB_SOURCE'),
@@ -1393,11 +1403,11 @@ def ticket_fixture(root, bash, env, scripts):
             mutations = [
                 ('hpa', lambda doc: doc['spec'].update(minReplicas=2, maxReplicas=2), 'INVALID_TICKET_RECOVERY_PROFILE'),
                 ('hpa', lambda doc: doc['spec'].update(maxReplicas=2), 'INVALID_TICKET_RECOVERY_PROFILE'),
-                ('deployment', lambda doc: doc['spec'].update(strategy={'type': 'Recreate'}), 'INVALID_TICKET_RECOVERY_PROFILE'),
-                ('deployment', lambda doc: doc['spec']['strategy']['rollingUpdate'].update(maxUnavailable=1), 'INVALID_TICKET_RECOVERY_PROFILE'),
+                ('deployment', lambda doc: doc['spec'].update(strategy={'type': 'Recreate'}), 'CAPACITY_RENDER_REJECTED'),
+                ('deployment', lambda doc: doc['spec']['strategy']['rollingUpdate'].update(maxUnavailable=1), 'CAPACITY_RENDER_REJECTED'),
                 ('deployment', lambda doc: doc['spec']['template']['spec'].update(nodeName='fixed'), 'INVALID_TICKET_RECOVERY_PROFILE'),
-                ('deployment', lambda doc: doc['spec']['template']['spec']['affinity']['podAntiAffinity']['requiredDuringSchedulingIgnoredDuringExecution'][0].update(namespaces=['other']), 'INVALID_TICKET_RECOVERY_PROFILE'),
-                ('deployment', lambda doc: doc['spec']['template']['spec']['affinity']['podAntiAffinity']['requiredDuringSchedulingIgnoredDuringExecution'][0].update(matchLabelKeys=['pod-template-hash']), 'INVALID_TICKET_RECOVERY_PROFILE'),
+                ('deployment', lambda doc: doc['spec']['template']['spec'].setdefault('affinity', {}).update(podAntiAffinity={'requiredDuringSchedulingIgnoredDuringExecution': [dict(namespaces=['other'])]}), 'CAPACITY_RENDER_REJECTED'),
+                ('deployment', lambda doc: doc['spec']['template']['spec'].setdefault('affinity', {}).update(podAntiAffinity={'requiredDuringSchedulingIgnoredDuringExecution': [dict(matchLabelKeys=['pod-template-hash'])]}), 'CAPACITY_RENDER_REJECTED'),
                 ('configmap', lambda doc: doc['data'].update(SPRING_APPLICATION_JSON='{"management":{"endpoint":{"health":{"group":{"readiness":{"include":["readinessState","reader"]}}}}}}'), 'INVALID_TICKET_RECOVERY_PROFILE'),
             ]
             for extra in ({'PG_RO_HOST': 'override.fixture'}, {'TICKET_DB_URL': 'jdbc:postgresql://legacy.fixture/ticket_db'},
@@ -1432,7 +1442,7 @@ def ticket_fixture(root, bash, env, scripts):
             assert live('HorizontalPodAutoscaler')['spec']['maxReplicas'] == 1
             live_path = root / 'api/Deployment.json'
             doc = live('Deployment')
-            doc['spec']['template']['spec']['affinity']['nodeAffinity'] = {'requiredDuringSchedulingIgnoredDuringExecution': {'nodeSelectorTerms': []}}
+            doc['spec']['template']['spec'].setdefault('affinity', {})['nodeAffinity'] = {'requiredDuringSchedulingIgnoredDuringExecution': {'nodeSelectorTerms': []}}
             live_path.write_text(json.dumps(doc))
             assert run({}, 'recreate').returncode == 0
             assert not live('Deployment')['spec']['template']['spec']['affinity'].get('nodeAffinity')

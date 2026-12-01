@@ -105,8 +105,8 @@ PY
 import json, pathlib, sys
 path = pathlib.Path(sys.argv[1])
 deployment = json.loads(path.read_text())
-affinity = deployment['spec']['template']['spec'].get('affinity', {})
-if affinity.get('podAntiAffinity', {}).get('requiredDuringSchedulingIgnoredDuringExecution') and 'nodeAffinity' not in affinity:
+affinity = deployment['spec']['template']['spec'].setdefault('affinity', {})
+if 'nodeAffinity' not in affinity:
     affinity['nodeAffinity'] = None
     path.write_text(json.dumps(deployment))
 PY
@@ -120,8 +120,8 @@ hpa = json.loads((root / 'hpa.json').read_text())['spec']
 if hpa.get('minReplicas') == hpa.get('maxReplicas') == 1:
     path = root / 'deployment-effective.json'
     deployment = json.loads(path.read_text())
-    affinity = deployment['spec']['template']['spec'].get('affinity', {})
-    if affinity.get('podAntiAffinity', {}).get('requiredDuringSchedulingIgnoredDuringExecution') and 'nodeAffinity' not in affinity:
+    affinity = deployment['spec']['template']['spec'].setdefault('affinity', {})
+    if 'nodeAffinity' not in affinity:
         affinity['nodeAffinity'] = None
         path.write_text(json.dumps(deployment))
 PY
@@ -240,7 +240,7 @@ if active_capacity:
     if (root / 'hpa.json').is_file():
         actual_hpa = json.loads((root / 'capacity-live-hpa.json').read_text())['spec']
         assert actual_hpa.get('minReplicas') == actual_hpa.get('maxReplicas') == desired, 'CAPACITY_HPA_MISMATCH'
-    if service in ('api-gateway', 'event-service', 'booking-service', 'payment-service', 'ticket-service'):
+    if deployment['spec']['template']['spec'].get('affinity', {}).get('podAntiAffinity'):
         nodes = [p['spec'].get('nodeName') for p in pods]
         assert all(nodes) and len(set(nodes)) == desired, 'CAPACITY_NODE_PLACEMENT_MISMATCH'
 if service == 'booking-service' and (root / 'pdb.json').is_file():
@@ -252,7 +252,7 @@ if service == 'booking-service' and (root / 'pdb.json').is_file():
     assert (expected_replicas in ((capacity['replicas'],) if active_capacity else (1, 2)) and profile.get('maxReplicas') == expected_replicas
             and desired == hpa.get('minReplicas') == hpa.get('maxReplicas') == expected_replicas), 'BOOKING_HA_REPLICA_COUNT_MISMATCH'
     nodes = [p['spec'].get('nodeName') for p in pods]
-    assert all(nodes) and len(set(nodes)) == expected_replicas, 'BOOKING_HA_NODE_PLACEMENT_MISMATCH'
+    assert all(nodes) and (not deployment['spec']['template']['spec'].get('affinity', {}).get('podAntiAffinity') or len(set(nodes)) == expected_replicas), 'BOOKING_HA_NODE_PLACEMENT_MISMATCH'
     assert pdb.get('minAvailable') == 1 and pdb.get('selector') == selector and 'maxUnavailable' not in pdb, 'BOOKING_HA_PDB_MISMATCH'
 if service == 'payment-service' and (root / 'pdb.json').is_file():
     selector = {'matchLabels': {'app.kubernetes.io/name': 'payment-service'}}
@@ -266,12 +266,13 @@ if service == 'payment-service' and (root / 'pdb.json').is_file():
     assert (hpa_doc['metadata'].get('name') == 'payment-service' and hpa_doc['metadata'].get('namespace') == 'flash-ticket'
             and hpa.get('scaleTargetRef') == {'apiVersion': 'apps/v1', 'kind': 'Deployment', 'name': 'payment-service'}), 'PAYMENT_HA_REPLICA_COUNT_MISMATCH'
     nodes = [p['spec'].get('nodeName') for p in pods]
-    assert all(nodes) and len(set(nodes)) == expected_replicas, 'PAYMENT_HA_NODE_PLACEMENT_MISMATCH'
+    assert all(nodes) and (not deployment['spec']['template']['spec'].get('affinity', {}).get('podAntiAffinity') or len(set(nodes)) == expected_replicas), 'PAYMENT_HA_NODE_PLACEMENT_MISMATCH'
     pod_spec = deployment['spec']['template']['spec']
     assert not pod_spec.get('nodeName') and pod_spec.get('nodeSelector', {}) == ({'flash-ticket/role': 'application'} if active_capacity else {}) and not pod_spec.get('affinity', {}).get('nodeAffinity'), 'PAYMENT_HA_NODE_PINNING_PRESENT'
-    assert pod_spec.get('affinity', {}).get('podAntiAffinity', {}).get('requiredDuringSchedulingIgnoredDuringExecution') == [
-        {'labelSelector': selector, 'namespaces': ['flash-ticket'], 'topologyKey': 'kubernetes.io/hostname'}
-    ], 'PAYMENT_HA_AFFINITY_MISMATCH'
+    assert ((deployment['spec'].get('strategy') == {'type': 'RollingUpdate', 'rollingUpdate': {'maxUnavailable': 0, 'maxSurge': '100%'}} and not pod_spec.get('affinity', {}).get('podAntiAffinity'))
+            or (deployment['spec'].get('strategy') == {'type': 'RollingUpdate', 'rollingUpdate': {'maxUnavailable': 0, 'maxSurge': 1}} and pod_spec.get('affinity', {}).get('podAntiAffinity', {}).get('requiredDuringSchedulingIgnoredDuringExecution') == [
+                {'labelSelector': selector, 'namespaces': ['flash-ticket'], 'topologyKey': 'kubernetes.io/hostname'}
+            ])), 'PAYMENT_HA_AFFINITY_MISMATCH'
     assert (pdb_doc.get('apiVersion') == 'policy/v1' and pdb_doc['metadata'].get('name') == 'payment-service'
             and pdb_doc['metadata'].get('namespace') == 'flash-ticket' and pdb.get('minAvailable') == 1
             and pdb.get('selector') == selector and 'maxUnavailable' not in pdb), 'PAYMENT_HA_PDB_MISMATCH'
@@ -587,7 +588,8 @@ try:
                 or pdb.get('metadata', {}).get('name') != 'booking-service' or pdb['metadata'].get('namespace') != 'flash-ticket'
                 or pdb.get('spec') != {'minAvailable': 1, 'selector': selector}
                 or pod.get('nodeName') or pod.get('nodeSelector', {}) != ({'flash-ticket/role': 'application'} if active_capacity else {}) or pod.get('affinity', {}).get('nodeAffinity')
-                or pod.get('affinity', {}).get('podAntiAffinity', {}).get('requiredDuringSchedulingIgnoredDuringExecution') != [rule]):
+                or not ((deployment['spec'].get('strategy') == {'type': 'RollingUpdate', 'rollingUpdate': {'maxUnavailable': 0, 'maxSurge': '100%'}} and not pod.get('affinity', {}).get('podAntiAffinity'))
+                        or (deployment['spec'].get('strategy') == {'type': 'RollingUpdate', 'rollingUpdate': {'maxUnavailable': 0, 'maxSurge': 1}} and pod.get('affinity', {}).get('podAntiAffinity', {}).get('requiredDuringSchedulingIgnoredDuringExecution') == [rule]))):
             sys.exit('INVALID_BOOKING_POD_HA')
     elif (profile and (profile.get('minReplicas') not in (1, 2) or profile.get('maxReplicas') not in (1, 2)
                       or profile['minReplicas'] > profile['maxReplicas'])):
@@ -718,11 +720,12 @@ try:
                 or hpa_doc['metadata'].get('name') != 'event-service' or hpa_doc['metadata'].get('namespace') != 'flash-ticket'
                 or hpa.get('scaleTargetRef') != {'apiVersion': 'apps/v1', 'kind': 'Deployment', 'name': 'event-service'}
                 or pod.get('nodeName') or pod.get('nodeSelector', {}) != ({'flash-ticket/role': 'application'} if active_capacity else {}) or 'nodeAffinity' in affinity
-                or deployment['spec'].get('strategy') != {'type': 'RollingUpdate', 'rollingUpdate': {'maxUnavailable': 0, 'maxSurge': 1}}
+                or deployment['spec'].get('strategy') not in ({'type': 'RollingUpdate', 'rollingUpdate': {'maxUnavailable': 0, 'maxSurge': 1}}, {'type': 'RollingUpdate', 'rollingUpdate': {'maxUnavailable': 0, 'maxSurge': '100%'}})
                 or deployment['spec'].get('minReadySeconds') != 75 or pod.get('terminationGracePeriodSeconds') != 180
                 or groups.get('readiness', {}).get('include') != ['readinessState', 'db']
                 or groups.get('liveness', {}).get('include') != ['livenessState']
-                or not any(r.get('topologyKey') == 'kubernetes.io/hostname' and r.get('labelSelector') == selector and r.get('namespaces') == ['flash-ticket'] and not r.get('namespaceSelector') and not r.get('matchLabelKeys') for r in rules)):
+                or not ((deployment['spec'].get('strategy') == {'type': 'RollingUpdate', 'rollingUpdate': {'maxUnavailable': 0, 'maxSurge': '100%'}} and not affinity.get('podAntiAffinity'))
+                        or (deployment['spec'].get('strategy') == {'type': 'RollingUpdate', 'rollingUpdate': {'maxUnavailable': 0, 'maxSurge': 1}} and any(r.get('topologyKey') == 'kubernetes.io/hostname' and r.get('labelSelector') == selector and r.get('namespaces') == ['flash-ticket'] and not r.get('namespaceSelector') and not r.get('matchLabelKeys') for r in rules)))):
             sys.exit('INVALID_EVENT_RECOVERY_PROFILE')
         live = (target / 'event-deployment-live.json').read_text().strip()
         if live:
@@ -792,10 +795,11 @@ def ticket_profile(revision):
     return (deployment.get('kind') == 'Deployment' and deployment['metadata'].get('name') == 'ticket-service'
             and deployment['metadata'].get('namespace') == 'flash-ticket' and deployment['spec'].get('selector') == selector
             and deployment['spec']['template']['metadata'].get('labels', {}).get('app.kubernetes.io/name') == 'ticket-service'
-            and deployment['spec'].get('strategy') == {'type': 'RollingUpdate', 'rollingUpdate': {'maxUnavailable': 0, 'maxSurge': 1}}
+            and deployment['spec'].get('strategy') in ({'type': 'RollingUpdate', 'rollingUpdate': {'maxUnavailable': 0, 'maxSurge': 1}}, {'type': 'RollingUpdate', 'rollingUpdate': {'maxUnavailable': 0, 'maxSurge': '100%'}})
             and deployment['spec'].get('minReadySeconds') == 75 and pod.get('terminationGracePeriodSeconds') == 180
             and not pod.get('nodeName') and pod.get('nodeSelector', {}) == ({'flash-ticket/role': 'application'} if k6 else {}) and 'nodeAffinity' not in pod.get('affinity', {})
-            and pod.get('affinity', {}).get('podAntiAffinity', {}).get('requiredDuringSchedulingIgnoredDuringExecution') == [rule]
+            and ((deployment['spec'].get('strategy') == {'type': 'RollingUpdate', 'rollingUpdate': {'maxUnavailable': 0, 'maxSurge': '100%'}} and not pod.get('affinity', {}).get('podAntiAffinity'))
+                 or (deployment['spec'].get('strategy') == {'type': 'RollingUpdate', 'rollingUpdate': {'maxUnavailable': 0, 'maxSurge': 1}} and pod.get('affinity', {}).get('podAntiAffinity', {}).get('requiredDuringSchedulingIgnoredDuringExecution') == [rule]))
             and hpa_doc.get('kind') == 'HorizontalPodAutoscaler' and hpa_doc['metadata'].get('name') == 'ticket-service'
             and hpa_doc['metadata'].get('namespace') == 'flash-ticket' and hpa.get('minReplicas') == hpa.get('maxReplicas') == (revision_capacity['replicas'] if k6 else 1)
             and hpa.get('scaleTargetRef') == {'apiVersion': 'apps/v1', 'kind': 'Deployment', 'name': 'ticket-service'}
@@ -1022,10 +1026,11 @@ def payment_profile(revision):
     return (deployment.get('kind') == 'Deployment' and deployment['metadata'].get('name') == 'payment-service'
             and deployment['metadata'].get('namespace') == 'flash-ticket' and deployment['spec'].get('selector') == selector
             and deployment['spec']['template']['metadata'].get('labels', {}).get('app.kubernetes.io/name') == 'payment-service'
-            and deployment['spec'].get('strategy') == {'type': 'RollingUpdate', 'rollingUpdate': {'maxUnavailable': 0, 'maxSurge': 1}}
+            and deployment['spec'].get('strategy') in ({'type': 'RollingUpdate', 'rollingUpdate': {'maxUnavailable': 0, 'maxSurge': 1}}, {'type': 'RollingUpdate', 'rollingUpdate': {'maxUnavailable': 0, 'maxSurge': '100%'}})
             and deployment['spec'].get('minReadySeconds') == 75 and pod.get('terminationGracePeriodSeconds') == 180
             and not pod.get('nodeName') and pod.get('nodeSelector', {}) == ({'flash-ticket/role': 'application'} if k6 else {}) and 'nodeAffinity' not in pod.get('affinity', {})
-            and pod.get('affinity', {}).get('podAntiAffinity', {}).get('requiredDuringSchedulingIgnoredDuringExecution') == [rule]
+            and ((deployment['spec'].get('strategy') == {'type': 'RollingUpdate', 'rollingUpdate': {'maxUnavailable': 0, 'maxSurge': '100%'}} and not pod.get('affinity', {}).get('podAntiAffinity'))
+                 or (deployment['spec'].get('strategy') == {'type': 'RollingUpdate', 'rollingUpdate': {'maxUnavailable': 0, 'maxSurge': 1}} and pod.get('affinity', {}).get('podAntiAffinity', {}).get('requiredDuringSchedulingIgnoredDuringExecution') == [rule]))
             and hpa_doc.get('kind') == 'HorizontalPodAutoscaler' and hpa_doc['metadata'].get('name') == 'payment-service'
             and hpa_doc['metadata'].get('namespace') == 'flash-ticket'
             and hpa.get('minReplicas') in ((revision_capacity['replicas'],) if k6 else (1, 2)) and hpa.get('maxReplicas') == hpa.get('minReplicas')

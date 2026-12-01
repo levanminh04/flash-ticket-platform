@@ -93,6 +93,51 @@ class CapacityProfileTests(unittest.TestCase):
                 hpa = json.loads((root / 'hpa.json').read_text())['spec']
                 self.assertEqual((hpa['minReplicas'], hpa['maxReplicas']), (bounds[0], bounds[0]), service)
 
+    def test_deployments_roll_out_in_parallel_without_anti_affinity(self):
+        for service in self.profile.LIMITS:
+            for selection in ('baseline', 'k6-full-flow'):
+                with self.subTest(service=service, selection=selection):
+                    (self.state / 'capacity-profile.env').write_text('K8S_CAPACITY_PROFILE=' + selection + '\n')
+                    root = self.revision(service)
+                    path = root / 'deployment.json'
+                    if path.exists() and service != 'keycloak':
+                        document = json.loads(path.read_text())
+                        document['spec']['strategy'] = {'type': 'RollingUpdate', 'rollingUpdate': {'maxUnavailable': 0, 'maxSurge': 1}}
+                        document['spec']['template']['spec'].setdefault('affinity', {})['podAntiAffinity'] = {'requiredDuringSchedulingIgnoredDuringExecution': [{
+                            'labelSelector': {'matchLabels': {'app.kubernetes.io/name': service}},
+                            'namespaces': ['flash-ticket'], 'topologyKey': 'kubernetes.io/hostname'}]}
+                        document['spec']['template']['spec']['affinity']['podAffinity'] = {'preferredDuringSchedulingIgnoredDuringExecution': []}
+                        path.write_text(json.dumps(document))
+                        self.profile.render_revision(root, REPO, self.state, service, self.sha, 'final')
+                        actual = json.loads(path.read_text())
+                        self.assertEqual(actual['spec']['strategy'], {'type': 'RollingUpdate', 'rollingUpdate': {'maxUnavailable': 0, 'maxSurge': '100%'}})
+                        self.assertNotIn('podAntiAffinity', actual['spec']['template']['spec'].get('affinity', {}))
+                        self.assertEqual(actual['spec']['template']['spec']['affinity']['podAffinity'], {'preferredDuringSchedulingIgnoredDuringExecution': []})
+                    for child in root.iterdir():
+                        child.unlink()
+                    root.rmdir()
+                    root.parent.rmdir()
+
+    def test_deployment_manifests_use_parallel_policy(self):
+        for service in self.profile.LIMITS:
+            path = REPO / 'deploy/k8s' / service / 'deployment.yaml'
+            if not path.exists() or service == 'keycloak':
+                continue
+            document = yaml.safe_load(path.read_text(encoding='utf-8'))
+            self.assertEqual(document['spec']['strategy'], {'type': 'RollingUpdate', 'rollingUpdate': {'maxUnavailable': 0, 'maxSurge': '100%'}}, service)
+            self.assertNotIn('podAntiAffinity', document['spec']['template']['spec'].get('affinity', {}), service)
+
+    def test_renderer_rejects_unapproved_rollout_policy(self):
+        root = self.revision('booking-service')
+        path = root / 'deployment.json'
+        original = path.read_text()
+        for strategy in ({'type': 'Recreate'}, {'type': 'RollingUpdate', 'rollingUpdate': {'maxUnavailable': 1, 'maxSurge': '100%'}}):
+            document = json.loads(original)
+            document['spec']['strategy'] = strategy
+            path.write_text(json.dumps(document))
+            with self.assertRaisesRegex(ValueError, 'CAPACITY_ROLLOUT_POLICY'):
+                self.profile.render_revision(root, REPO, self.state, 'booking-service', self.sha, 'final')
+
     def test_oversized_or_nonpositive_pool_is_rejected(self):
         for invalid in ('0', '-1', '11', '1.5'):
             root = self.revision('booking-service')

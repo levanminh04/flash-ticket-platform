@@ -11,7 +11,7 @@ spec:
     type: RollingUpdate
     rollingUpdate:
       maxUnavailable: 0
-      maxSurge: 1
+      maxSurge: "100%"
   selector:
     matchLabels:
       app.kubernetes.io/name: booking-service
@@ -19,15 +19,6 @@ spec:
     metadata:
       labels: *id001
     spec:
-      affinity:
-        podAntiAffinity:
-          requiredDuringSchedulingIgnoredDuringExecution:
-          - labelSelector:
-              matchLabels:
-                app.kubernetes.io/name: booking-service
-            namespaces:
-            - flash-ticket
-            topologyKey: kubernetes.io/hostname
       automountServiceAccountToken: false
       terminationGracePeriodSeconds: 180
       securityContext:
