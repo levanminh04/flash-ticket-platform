@@ -10,9 +10,9 @@ container cũ hoặc đổi đăng ký IPN bên VNPay**.
 | --- | --- |
 | `VNPAY_RETURN_URL` | `https://flashticket.sondimid.cloud/api/v1/payments/vnpay/return` |
 | `VNPAY_IPN_URL` | `https://flashticket.sondimid.cloud/api/v1/payments/vnpay/ipn` |
-| `VNPAY_APP_RETURN_URL` | `flash-ticket://payment-return` (giữ deep link hiện tại) |
+| `VNPAY_APP_RETURN_URL` | `https://flashticket.sondimid.cloud/payment-result` (trang kết quả web) |
 
-- ReturnURL được gắn vào link thanh toán mới, xác minh chữ ký rồi redirect về app;
+- ReturnURL được gắn vào link thanh toán mới, xác minh chữ ký rồi redirect về trang kết quả web;
   Return không xác nhận thu tiền. IPN mới là thông báo cập nhật thanh toán.
 - Cung cấp IPN URL trên cho VNPay theo đúng merchant `VNPAY_TMN_CODE`, qua kênh
   quản trị/hỗ trợ sandbox được cấp. Chỉ sửa env không cập nhật đăng ký phía VNPay.
@@ -102,8 +102,9 @@ Idempotency-Key để tạo thanh toán; kiểm `vnp_ReturnUrl` trong link mới
 sandbox rồi đối chiếu IPN thành công và API trạng thái theo order/attempt. Việc này
 có thể phát vé/gửi email; không chạy mặc định như smoke cấu hình.
 
-Nếu trình duyệt không mở `flash-ticket://payment-return`, đó là deep link app hiện
-có, không phải lỗi TLS/IPN. Nếu chỉ có Return, kiểm đăng ký IPN bên VNPay. Nếu đã
+Return phải trả HTTP302 tới `https://flashticket.sondimid.cloud/payment-result`
+kèm query kết quả; không dùng deep link `flash-ticket://` cho web production.
+Nếu chỉ có Return, kiểm đăng ký IPN bên VNPay. Nếu đã
 nhận tiền nhưng chưa phát vé, kiểm worker/queue và trạng thái saga, không gửi lại
 callback tự ký hoặc sửa DB để giả thành công.
 
