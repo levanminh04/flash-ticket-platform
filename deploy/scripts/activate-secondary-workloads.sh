@@ -109,39 +109,11 @@ def workload_rollback_patch(workload, snapshot):
 
 
 def quantity(value, cpu=False):
-    match = re.fullmatch(r'([0-9]+)(m|Ki|Mi|Gi)?', str(value))
-    if not match:
-        raise ValueError('SECONDARY_QUANTITY_UNSUPPORTED')
-    number, suffix = int(match[1]), match[2]
-    if cpu:
-        if suffix not in (None, 'm'):
-            raise ValueError('SECONDARY_QUANTITY_UNSUPPORTED')
-        return number if suffix == 'm' else number * 1000
-    if suffix == 'm':
-        raise ValueError('SECONDARY_QUANTITY_UNSUPPORTED')
-    return number * {None: 1, 'Ki': 1024, 'Mi': 1024 ** 2, 'Gi': 1024 ** 3}[suffix]
+    return POLICY['quantity'](value, cpu)
 
 
 def bound_node(node, binding):
-    metadata, spec, status = node['metadata'], node.get('spec', {}), node['status']
-    labels = metadata.get('labels', {})
-    if (metadata['name'] != binding['name'] or metadata['uid'] != binding['uid']
-            or metadata.get('deletionTimestamp') or spec.get('unschedulable')
-            or any(key in labels for key in ('node-role.kubernetes.io/control-plane', 'node-role.kubernetes.io/master'))
-            or labels.get('flash-ticket/role') != binding['role']
-            or binding['internalIP'] not in [item['address'] for item in status['addresses'] if item['type'] == 'InternalIP']
-            or quantity(status['capacity']['cpu'], cpu=True) != binding['capacityCpuMilli']
-            or quantity(status['capacity']['memory']) != binding['capacityMemoryBytes']):
-        raise ValueError('SECONDARY_NODE_IDENTITY_DRIFT')
-    conditions = {item['type']: item['status'] for item in status.get('conditions', [])}
-    if conditions.get('Ready') != 'True' or any(conditions.get(key) != 'False' for key in ('MemoryPressure', 'DiskPressure', 'PIDPressure')):
-        raise ValueError('SECONDARY_NODE_NOT_HEALTHY')
-    if binding['name'] in DATASTORES:
-        if binding['role'] == 'application' or POLICY['SECONDARY_TOLERATION'] not in [
-                {**item, 'operator': 'Equal'} for item in spec.get('taints', [])]:
-            raise ValueError('SECONDARY_DATASTORE_TAINT_DRIFT')
-    elif binding['name'] not in APPLICATIONS or binding['role'] != 'application':
-        raise ValueError('SECONDARY_NODE_SCOPE_REJECTED')
+    return POLICY['bound_node'](node, binding)
 
 
 def labels_patch(node, values):
@@ -437,6 +409,7 @@ print(json.dumps(json.loads(result.stdout)))
                 workload_patch(service, workload, self.profile)
                 workloads[service] = workload_snapshot(workload)
             self.saved = {'format': 1, 'phase': 'prepared', 'epoch': self.epoch,
+                'clusterUID': self.inventory['clusterUID'],
                 'inventoryHash': hashlib.sha256(encoded(self.inventory)).hexdigest(), 'hashes': self.hashes,
                 'bindings': bindings, 'nodes': nodes, 'workloads': workloads, 'hpas': hpas, 'pointers': self.pointers(),
                 'systemPods': self.system_pods(), 'oomEvents': self.oom_events(),

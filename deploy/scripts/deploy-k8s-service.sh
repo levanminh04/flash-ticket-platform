@@ -40,8 +40,20 @@ if [[ -f $revision_root/current ]]; then
   [[ $previous =~ ^[0-9]+-[a-f0-9]{12}-[0-9]+$ ]] || die INVALID_STATE
 fi
 
+secondary_admission() {
+  local revision=$1 required
+  [[ -f $capacity_helper ]] || return 0
+  required=$(python3 "$capacity_helper" secondary-required "$revision" "$state" "$service") || return 1
+  [[ $required == required ]] || return 0
+  # Snapshot chỉ Node/namespace, nằm trong revision0700 và file0600 dưới global lock.
+  kubectl get nodes -o json > "$revision/secondary-nodes.json" 2> "$revision/secondary-read.error" || { echo 'SECONDARY_API_UNAVAILABLE' >&2; return 1; }
+  kubectl get namespace kube-system -o json > "$revision/secondary-cluster.json" 2> "$revision/secondary-read.error" || { echo 'SECONDARY_API_UNAVAILABLE' >&2; return 1; }
+  python3 "$capacity_helper" secondary-check "$revision" "$state" "$source_root" "$app_root" || return 1
+}
+
 apply_revision() {
   local revision=$1 resource manifest preparation=prepare
+  if [[ ${2:-} != preadmitted ]]; then secondary_admission "$revision" || return 1; fi
   # Không restore Secret/endpoint cũ sau khi dữ liệu đích đã trở thành authoritative.
   if [[ -f $capacity_helper ]]; then
     python3 "$capacity_helper" check "$revision" "$state" || return 1
@@ -1132,7 +1144,9 @@ except (OSError, ValueError, KeyError, TypeError, binascii.Error):
     sys.exit('INVALID_PAYMENT_DB_CONFIG')
 PY
 fi
-if apply_revision "$target" && check_revision "$target"; then
+# Admission fail trước mutation không được rơi vào nhánh restore/restart revision đang chạy.
+secondary_admission "$target" || die SECONDARY_ADMISSION_REJECTED
+if apply_revision "$target" preadmitted && check_revision "$target"; then
   if [[ $phase == bootstrap ]]; then
     echo "BOOTSTRAP_OK $service $revision"
     exit 0

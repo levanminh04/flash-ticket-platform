@@ -27,7 +27,14 @@ def fake_kubectl():
         arguments = arguments[2:]
     if (root / 'frontend-only').exists() and any('discovery-server' in arg for arg in arguments):
         sys.exit('Frontend must not query discovery')
+    with (root / 'kubectl-calls.jsonl').open('a') as calls:
+        calls.write(json.dumps(arguments) + '\n')
     if arguments[:2] == ['get', 'namespace']:
+        if '-o' in arguments:
+            print(json.dumps({'metadata': {'uid': 'cluster-fixture'}}))
+        return
+    if arguments[:2] == ['get', 'nodes']:
+        print((root / 'nodes.json').read_text() if (root / 'nodes.json').exists() else '{"items": []}')
         return
     if arguments[:3] == ['create', 'secret', 'generic'] and root.name == 'ticket-fixture':
         source = next(a.split('=', 2)[2] for a in arguments if a.startswith('--from-file='))
@@ -188,6 +195,78 @@ class Registry(http.server.BaseHTTPRequestHandler):
         pass
 
 
+def install_activation_fixture(root, state):
+    """Produce admission evidence through the real activation controller, not a parallel schema."""
+    import runpy
+    from unittest import mock
+    fixtures = runpy.run_path(str(SCRIPT.parents[2] / '.github/scripts/test-secondary-workloads-activation.py'))
+    case = fixtures['ActivationTests']()
+    case.setUp()
+    try:
+        fixture = fixtures['ClusterFixture'](case, epoch=json.loads((state / 'datastore-epoch.json').read_text()))
+        old_umask = os.umask(0o077)
+        try:
+            with mock.patch.object(case.module['time'], 'sleep', return_value=None):
+                fixture.actor.apply()
+        finally:
+            os.umask(old_umask)
+        shutil.copytree(fixture.root / 'operations', root / 'operations')
+        (root / 'nodes.json').write_text(json.dumps({'items': list(fixture.nodes.values())}))
+    finally:
+        case.doCleanups()
+
+
+def secondary_missing_activation_fixtures(parent, bash, inherited_env, scripts, deployment, config):
+    for service in ('user-service', 'assistant-service'):
+        root = parent / service
+        for relative in ('api', 'env', 'state/k8s'):
+            (root / relative).mkdir(parents=True)
+        state = root / 'state/k8s'
+        (state / 'enabled').touch()
+        (state / 'capacity-profile.env').write_text('K8S_CAPACITY_PROFILE=k6-full-flow\n')
+        (state / 'datastore-epoch.json').write_text(json.dumps({'epoch': 'fixture-epoch', 'endpoints': {}}))
+        release = root / 'releases' / SHA / 'deploy'
+        app = release / 'k8s' / service
+        app.mkdir(parents=True)
+        shutil.copytree(scripts, release / 'scripts')
+        shutil.copytree(SCRIPT.parents[1] / 'k8s/profiles', release / 'k8s/profiles')
+        examples = release / 'k8s/examples'
+        examples.mkdir()
+        example = SCRIPT.parents[1] / 'k8s/examples' / (service + '.secret.env.example')
+        shutil.copyfile(example, examples / example.name)
+        keys = [line[:-1] for line in example.read_text(encoding='utf-8').splitlines()
+                if line and not line.startswith('#') and line.endswith('=')]
+        (root / 'env' / (service + '.env')).write_text(''.join(key + '=' + (
+            'mongodb://mongo.fixture/test' if key in ('USER_MONGO_URI', 'MONGO_URI') else 'fixture-only') + '\n' for key in keys))
+        manifest = json.loads(json.dumps(deployment).replace('payment-service', service))
+        settings = json.loads(json.dumps(config).replace('payment-service', service))
+        for name, document in (('deployment', manifest), ('configmap', settings)):
+            (app / (name + '.yaml')).write_text(json.dumps(document))
+            (root / 'api' / (document['kind'] + '.json')).write_text(json.dumps(document))
+        revisions = state / service
+        previous = revisions / '1790000000-aaaaaaaaaaaa-1'
+        previous.mkdir(parents=True)
+        image = REPOSITORY.replace('payment-service', service) + 'a' * 64
+        (previous / 'image').write_text(image + '\n')
+        (revisions / 'current').write_text(previous.name + '\n')
+        (revisions / 'previous').write_text(previous.name + '\n')
+        env = {**inherited_env, 'APP_ROOT': root.as_posix()}
+        before_api = {p.name: p.read_bytes() for p in (root / 'api').iterdir()}
+        before_pointers = {p.name: p.read_bytes() for p in revisions.iterdir() if p.is_file()}
+        for mode in ('deploy', 'recreate'):
+            (root / 'kubectl-calls.jsonl').write_text('')
+            result = subprocess.run([bash, SCRIPT.as_posix(), service, image, SHA, mode],
+                env=env, capture_output=True, text=True, timeout=30)
+            assert result.returncode and 'SECONDARY_ACTIVATION_REQUIRED' in result.stderr, result.stdout + result.stderr
+            assert 'DEPLOY_FAILED' not in result.stderr and 'RESTORED_PREVIOUS' not in result.stderr
+            assert 'fixture-only' not in result.stdout + result.stderr
+            assert before_api == {p.name: p.read_bytes() for p in (root / 'api').iterdir()}
+            assert before_pointers == {p.name: p.read_bytes() for p in revisions.iterdir() if p.is_file()}
+            calls = [json.loads(line) for line in (root / 'kubectl-calls.jsonl').read_text().splitlines()]
+            assert not any(call[0] in ('apply', 'delete', 'patch', 'rollout', 'exec') for call in calls), calls
+    print('Secondary admission fixtures passed: User/Assistant deploy/recreate reject without API mutation or restore.')
+
+
 def run_fixtures():
     bash = 'C:/Program Files/Git/bin/bash.exe' if os.name == 'nt' else shutil.which('bash')
     assert bash, 'bash required'
@@ -241,6 +320,9 @@ def run_fixtures():
         (app / 'deployment.yaml').write_text(json.dumps(deployment).replace('payment-service', 'api-gateway'))
         config = {'apiVersion': 'v1', 'kind': 'ConfigMap', 'metadata': {'name': 'payment-service-config'}, 'data': {'revision': 'first'}}
         (app / 'configmap.yaml').write_text(json.dumps(config).replace('payment-service', 'api-gateway'))
+        secondary_missing_activation_fixtures(root / 'secondary-admission', bash, env, scripts, deployment, config)
+        if '--secondary-only' in sys.argv:
+            return
         if '--event-only' in sys.argv:
             event_fixture(root / 'event-fixture', bash, env, scripts, deployment, config)
             return
@@ -1333,6 +1415,18 @@ def event_fixture(root, bash, env, scripts, deployment, config):
             (global_state / 'datastore-epoch.json').write_text(json.dumps({
                 'epoch': 'target-fixture', 'endpoints': {'PG_RW_HOST': 'writer.fixture', 'PG_RO_HOST': 'reader.fixture'}}))
             capacity_pg = dict(pg, PG_WRITE_POOL_SIZE='2', PG_READ_POOL_SIZE='4')
+            # Admission failure must not apply Secrets, touch HPA, wait, or restore the old release.
+            before_api = {p.name: p.read_bytes() for p in (root / 'api').glob('*.json')}
+            before_pointers = {p.name: p.read_bytes() for p in state.iterdir() if p.is_file()}
+            (root / 'kubectl-calls.jsonl').write_text('')
+            result = run(capacity_pg)
+            assert result.returncode and 'SECONDARY_ACTIVATION_REQUIRED' in result.stderr, result.stdout + result.stderr
+            assert 'RESTORED_PREVIOUS' not in result.stderr and 'DEPLOY_FAILED' not in result.stderr
+            assert before_api == {p.name: p.read_bytes() for p in (root / 'api').glob('*.json')}
+            assert before_pointers == {p.name: p.read_bytes() for p in state.iterdir() if p.is_file()}
+            calls = [json.loads(line) for line in (root / 'kubectl-calls.jsonl').read_text().splitlines()]
+            assert not any(call[0] in ('apply', 'delete', 'patch', 'rollout', 'exec') for call in calls), calls
+            install_activation_fixture(root, global_state)
             result = run(capacity_pg)
             assert result.returncode == 0, 'EVENT_SECONDARY_REJECTED: ' + result.stdout + result.stderr
             first_capacity = state / (state / 'current').read_text().strip()
@@ -1340,6 +1434,19 @@ def event_fixture(root, bash, env, scripts, deployment, config):
             pod = live('Deployment')['spec']['template']['spec']
             assert pod['nodeSelector'] == {'flash-ticket.io/secondary-eligible': 'true'}
             assert pod['containers'][0]['resources']['requests'] == {'cpu': '350m', 'memory': '512Mi'}
+            (state / 'previous').write_text(first_capacity.name + '\n')
+            before_api = {p.name: p.read_bytes() for p in (root / 'api').glob('*.json')}
+            before_pointers = {p.name: p.read_bytes() for p in state.iterdir() if p.is_file()}
+            (root / 'operations').rename(root / 'operations-held')
+            (root / 'kubectl-calls.jsonl').write_text('')
+            result = run(capacity_pg, 'rollback')
+            assert result.returncode and 'SECONDARY_ACTIVATION_REQUIRED' in result.stderr, result.stdout + result.stderr
+            assert 'RESTORED_PREVIOUS' not in result.stderr
+            assert before_api == {p.name: p.read_bytes() for p in (root / 'api').glob('*.json')}
+            assert before_pointers == {p.name: p.read_bytes() for p in state.iterdir() if p.is_file()}
+            calls = [json.loads(line) for line in (root / 'kubectl-calls.jsonl').read_text().splitlines()]
+            assert not any(call[0] in ('apply', 'delete', 'patch', 'rollout', 'exec') for call in calls), calls
+            (root / 'operations-held').rename(root / 'operations')
             # Snapshot v1 application, cùng datastore epoch: rollback phải nhận live v2 hợp lệ.
             prior = state / ('1796100000-' + SHA[:12] + '-2000')
             shutil.copytree(first_capacity, prior)
@@ -1357,7 +1464,11 @@ def event_fixture(root, bash, env, scripts, deployment, config):
             (prior / 'deployment.json').write_text(json.dumps(document))
             saved_capacity = (prior / 'capacity-profile.json').read_bytes()
             (state / 'previous').write_text(prior.name + '\n')
+            # Legacy rollback remains available even after activation evidence disappears.
+            operations = root / 'operations'
+            operations.rename(root / 'operations-held')
             result = run(capacity_pg, 'rollback')
+            (root / 'operations-held').rename(operations)
             assert result.returncode == 0, 'EVENT_SECONDARY_ROLLBACK_REJECTED: ' + result.stdout + result.stderr
             assert live('Deployment')['spec']['template']['spec']['nodeSelector'] == {'flash-ticket/role': 'application'}
             assert (prior / 'capacity-profile.json').read_bytes() == saved_capacity

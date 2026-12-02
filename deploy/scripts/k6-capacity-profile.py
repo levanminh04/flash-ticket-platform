@@ -8,6 +8,10 @@ import json
 from pathlib import Path
 import re
 import sys
+import hashlib
+import os
+import stat
+from decimal import Decimal
 
 # Approval envelope, not an unrestricted profile language.
 LIMITS = {
@@ -154,6 +158,154 @@ def check_revision_epoch(root, state):
         raise ValueError('DATASTORE_EPOCH_MISMATCH')
 
 
+DATASTORES = {'ft176', 'ft197', 'ft205', 'ft254'}
+APPLICATIONS = {'ft0', 'ft12', 'ft126', 'ft183', 'ft243', 'ft7'}
+PROFILE_PATH = 'deploy/k8s/profiles/k6-full-flow/profile.json'
+SECONDARY_ERRORS = {
+    'SECONDARY_ACTIVATION_REQUIRED', 'SECONDARY_ACTIVATION_AMBIGUOUS',
+    'SECONDARY_CHECKPOINT_INVALID', 'SECONDARY_CHECKPOINT_PATH_REJECTED',
+    'SECONDARY_PROFILE_MISMATCH', 'SECONDARY_CLUSTER_IDENTITY_MISMATCH',
+    'SECONDARY_EPOCH_MISMATCH', 'SECONDARY_NODE_IDENTITY_DRIFT',
+    'SECONDARY_NODE_NOT_HEALTHY', 'SECONDARY_DATASTORE_TAINT_DRIFT',
+    'SECONDARY_NODE_SCOPE_REJECTED', 'SECONDARY_NODE_TAINT_DRIFT', 'SECONDARY_LABEL_DRIFT',
+    'SECONDARY_API_BUDGET_NOT_VERIFIED', 'SECONDARY_QUANTITY_UNSUPPORTED',
+}
+
+
+def quantity(value, cpu=False):
+    match = re.fullmatch(r'([0-9]+(?:\.[0-9]+)?)(m|Ki|Mi|Gi)?', str(value))
+    if not match or (cpu and match[2] not in (None, 'm')) or (not cpu and match[2] == 'm'):
+        raise ValueError('SECONDARY_QUANTITY_UNSUPPORTED')
+    number, suffix = Decimal(match[1]), match[2]
+    multiplier = (1 if suffix == 'm' else 1000) if cpu else {None: 1, 'Ki': 1024, 'Mi': 1024 ** 2, 'Gi': 1024 ** 3}[suffix]
+    result = number * multiplier
+    if result != int(result):
+        raise ValueError('SECONDARY_QUANTITY_UNSUPPORTED')
+    return int(result)
+
+
+def bound_node(node, binding):
+    """Cùng identity/health contract cho activation và admission CD sau khi chờ lock."""
+    metadata, spec, status = node['metadata'], node.get('spec', {}), node['status']
+    labels = metadata.get('labels', {})
+    if (metadata['name'] != binding['name'] or metadata['uid'] != binding['uid']
+            or metadata.get('deletionTimestamp') or spec.get('unschedulable')
+            or any(key in labels for key in ('node-role.kubernetes.io/control-plane', 'node-role.kubernetes.io/master'))
+            or labels.get('flash-ticket/role') != binding['role']
+            or binding['internalIP'] not in [item['address'] for item in status['addresses'] if item['type'] == 'InternalIP']
+            or quantity(status['capacity']['cpu'], cpu=True) != binding['capacityCpuMilli']
+            or quantity(status['capacity']['memory']) != binding['capacityMemoryBytes']):
+        raise ValueError('SECONDARY_NODE_IDENTITY_DRIFT')
+    conditions = {item['type']: item['status'] for item in status.get('conditions', [])}
+    if conditions.get('Ready') != 'True' or any(conditions.get(key) != 'False' for key in ('MemoryPressure', 'DiskPressure', 'PIDPressure')):
+        raise ValueError('SECONDARY_NODE_NOT_HEALTHY')
+    if binding['name'] in DATASTORES:
+        if binding['role'] == 'application' or SECONDARY_TOLERATION not in [
+                {**item, 'operator': 'Equal'} for item in spec.get('taints', [])]:
+            raise ValueError('SECONDARY_DATASTORE_TAINT_DRIFT')
+    elif binding['name'] not in APPLICATIONS or binding['role'] != 'application':
+        raise ValueError('SECONDARY_NODE_SCOPE_REJECTED')
+
+
+def secondary_required(metadata, service):
+    contract = capacity_contract(metadata, service)
+    return contract['active'] and metadata['version'] == 2 and service in SECONDARY_POLICY['services']
+
+
+def check_secondary_admission(metadata, checkpoint, nodes, cluster_uid, epoch, profile_hash):
+    """Thuần dữ liệu: checkpoint active là bằng chứng activation cũ, API là quan sát mới."""
+    if not secondary_required(metadata, metadata.get('service')):
+        return
+    if checkpoint.get('phase') != 'active':
+        raise ValueError('SECONDARY_ACTIVATION_REQUIRED')
+    if (type(checkpoint.get('format')) is not int or checkpoint['format'] != 1
+            or not isinstance(checkpoint.get('bindings'), dict)
+            or set(checkpoint['bindings']) != DATASTORES | APPLICATIONS
+            or any(not isinstance(binding, dict) for binding in checkpoint['bindings'].values())):
+        raise ValueError('SECONDARY_CHECKPOINT_INVALID')
+    if not cluster_uid or checkpoint.get('clusterUID') != cluster_uid:
+        raise ValueError('SECONDARY_CLUSTER_IDENTITY_MISMATCH')
+    if checkpoint.get('epoch') != epoch or metadata.get('datastoreEpoch') != epoch['epoch']:
+        raise ValueError('SECONDARY_EPOCH_MISMATCH')
+    if checkpoint.get('hashes', {}).get(PROFILE_PATH) != profile_hash:
+        raise ValueError('SECONDARY_PROFILE_MISMATCH')
+    by_name = {node['metadata']['name']: node for node in nodes}
+    if len(by_name) != len(nodes):
+        raise ValueError('SECONDARY_NODE_IDENTITY_DRIFT')
+    eligible, pool = 'flash-ticket.io/secondary-eligible', 'flash-ticket.io/secondary-pool'
+    for name, node in by_name.items():
+        labels = node['metadata'].get('labels', {})
+        if name not in DATASTORES | APPLICATIONS and (eligible in labels or pool in labels):
+            raise ValueError('SECONDARY_NODE_SCOPE_REJECTED')
+    for name, binding in checkpoint['bindings'].items():
+        if name not in by_name or binding.get('name') != name:
+            raise ValueError('SECONDARY_NODE_IDENTITY_DRIFT')
+        node = by_name[name]
+        bound_node(node, binding)
+        for taint in node.get('spec', {}).get('taints', []):
+            if taint.get('effect') in ('NoSchedule', 'NoExecute') and not (
+                    taint.get('key') == 'flash-ticket.io/dedicated' and taint.get('value') == 'datastore'
+                    and taint.get('effect') == 'NoSchedule' and name in DATASTORES):
+                raise ValueError('SECONDARY_NODE_TAINT_DRIFT')
+        labels = node['metadata'].get('labels', {})
+        if labels.get(eligible) != 'true' or (labels.get(pool) != 'limited' if name in DATASTORES else pool in labels):
+            raise ValueError('SECONDARY_LABEL_DRIFT')
+        if name in DATASTORES and (quantity(node['status']['allocatable']['cpu'], cpu=True) != 500
+                or quantity(node['status']['allocatable']['memory']) != 3221225472):
+            raise ValueError('SECONDARY_API_BUDGET_NOT_VERIFIED')
+
+
+def protected_operation_path(path, operations):
+    """Không đi qua symlink hoặc đọc bằng chứng mà user khác có thể thay thế."""
+    if any(candidate.is_symlink() for candidate in (operations, *operations.parents)):
+        raise ValueError('SECONDARY_CHECKPOINT_PATH_REJECTED')
+    for candidate in (path, *path.parents):
+        info = candidate.lstat()
+        if stat.S_ISLNK(info.st_mode) or not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
+            raise ValueError('SECONDARY_CHECKPOINT_PATH_REJECTED')
+        if os.name == 'posix' and (info.st_mode & 0o077 or info.st_uid not in (0, os.geteuid())):
+            raise ValueError('SECONDARY_CHECKPOINT_PATH_REJECTED')
+        if candidate == operations:
+            return
+    raise ValueError('SECONDARY_CHECKPOINT_PATH_REJECTED')
+
+
+def check_secondary_files(root, state, release, app_root):
+    metadata = load_json(root / 'capacity-profile.json')
+    if not secondary_required(metadata, metadata.get('service')):
+        return
+    load_profile(release)
+    profile_hash = hashlib.sha256((release / PROFILE_PATH).read_bytes()).hexdigest()
+    operations = app_root / 'operations'
+    if not operations.exists():
+        raise ValueError('SECONDARY_ACTIVATION_REQUIRED')
+    protected_operation_path(operations, operations)
+    active = []
+    for operation in operations.iterdir():
+        if operation.is_symlink():
+            raise ValueError('SECONDARY_CHECKPOINT_PATH_REJECTED')
+        checkpoint_path = operation / 'checkpoint.json'
+        if not checkpoint_path.exists():
+            continue
+        protected_operation_path(checkpoint_path, operations)
+        checkpoint = load_json(checkpoint_path)
+        if not isinstance(checkpoint, dict):
+            raise ValueError('SECONDARY_CHECKPOINT_INVALID')
+        if checkpoint.get('phase') == 'active':
+            active.append((operation, checkpoint))
+    if not active:
+        raise ValueError('SECONDARY_ACTIVATION_REQUIRED')
+    if len(active) != 1:
+        raise ValueError('SECONDARY_ACTIVATION_AMBIGUOUS')
+    operation, checkpoint = active[0]
+    frozen = operation / 'bundle' / PROFILE_PATH
+    protected_operation_path(frozen, operations)
+    if hashlib.sha256(frozen.read_bytes()).hexdigest() != profile_hash:
+        raise ValueError('SECONDARY_PROFILE_MISMATCH')
+    check_secondary_admission(metadata, checkpoint, load_json(root / 'secondary-nodes.json')['items'],
+        load_json(root / 'secondary-cluster.json')['metadata']['uid'], datastore_epoch(state), profile_hash)
+
+
 def check_bootstrap(state, service, sha, epoch, phase):
     if phase == 'final':
         return
@@ -219,7 +371,7 @@ def render_revision(root, release, state, service, sha, phase):
     if service in ('event-service', 'booking-service', 'payment-service', 'ticket-service'):
         for key, bound in (('PG_WRITE_POOL_SIZE', target['writerMax']), ('PG_READ_POOL_SIZE', target['readerMax'])):
             if not re.fullmatch(r'[1-9][0-9]*', values.get(key, '')) or int(values[key]) != bound:
-                raise ValueError('CAPACITY_POOL_EXPECTED_TARGET')
+                raise ValueError(f'CAPACITY_POOL_EXPECTED_TARGET service={service} key={key} expected={bound}')
     workload['spec']['replicas'] = replicas
     placement = contract['placement']
     pod['nodeSelector'] = placement['nodeSelector']
@@ -275,10 +427,21 @@ def main():
             render_revision(root, Path(release), state, service, sha, phase)
         elif operation == 'check' and not rest:
             check_revision_epoch(root, state)
+        elif operation == 'secondary-required' and len(rest) == 1:
+            metadata = load_json(root / 'capacity-profile.json') if (root / 'capacity-profile.json').exists() else {}
+            print('required' if secondary_required(metadata, rest[0]) else 'skip')
+        elif operation == 'secondary-check' and len(rest) == 2:
+            check_secondary_files(root, state, Path(rest[0]), Path(rest[1]))
         else:
             raise ValueError('CAPACITY_COMMAND_INVALID')
-    except (OSError, ValueError, KeyError, TypeError):
-        print('CAPACITY_PROFILE_REJECTED', file=sys.stderr)
+    except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError) as error:
+        message = str(error)
+        # Chỉ log mã tĩnh hoặc tên/pool mong đợi đã allowlist, không log giá trị đầu vào.
+        pool_error = re.fullmatch(r'CAPACITY_POOL_EXPECTED_TARGET service=(event-service|booking-service|payment-service|ticket-service) key=(PG_WRITE_POOL_SIZE|PG_READ_POOL_SIZE) expected=([1-9][0-9]*)', message)
+        if pool_error or message in SECONDARY_ERRORS:
+            print(message, file=sys.stderr)
+        else:
+            print('CAPACITY_PROFILE_REJECTED', file=sys.stderr)
         return 1
     return 0
 

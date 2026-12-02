@@ -158,6 +158,25 @@ class CapacityProfileTests(unittest.TestCase):
             root.rmdir()
             root.parent.rmdir()
 
+    def test_pool_cli_reports_expected_key_without_disclosing_values_or_writing(self):
+        root = self.revision('booking-service')
+        secret = root / 'secret-env.json'
+        document = json.loads(secret.read_text())
+        for key, expected, incoming in (('PG_WRITE_POOL_SIZE', 6, '10'), ('PG_READ_POOL_SIZE', 2, '4'),
+                ('PG_WRITE_POOL_SIZE', 6, 'fixture-sensitive-pool'), ('PG_READ_POOL_SIZE', 2, 'fixture-sensitive-pool')):
+            changed = copy.deepcopy(document)
+            changed['data'][key] = base64.b64encode(incoming.encode()).decode()
+            secret.write_text(json.dumps(changed))
+            before = {file.name: file.read_bytes() for file in root.iterdir()}
+            result = subprocess.run([sys.executable, '-I', str(HELPER), 'render', str(root),
+                str(self.state), str(REPO), 'booking-service', self.sha, 'final'],
+                capture_output=True, text=True, timeout=15)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('CAPACITY_POOL_EXPECTED_TARGET service=booking-service key=' + key + ' expected=' + str(expected), result.stderr)
+            self.assertNotIn('fixture-sensitive', result.stdout + result.stderr)
+            self.assertNotIn('fixture-not-secret', result.stdout + result.stderr)
+            self.assertEqual({file.name: file.read_bytes() for file in root.iterdir()}, before)
+
     def test_unknown_selection_and_pinning_fail_closed(self):
         (self.state / 'capacity-profile.env').write_text('K8S_CAPACITY_PROFILE=unlimited\n')
         with self.assertRaisesRegex(ValueError, 'CAPACITY_PROFILE'):
