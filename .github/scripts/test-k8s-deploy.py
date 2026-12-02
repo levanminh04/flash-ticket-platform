@@ -89,7 +89,8 @@ def fake_kubectl():
             assert resource['kind'] in ('Deployment', 'Service'), 'FE must not apply backend config or Secret'
         if (root.name in ('booking-fixture', 'event-fixture', 'ticket-fixture', 'payment-ha-fixture') and resource['kind'] == 'HorizontalPodAutoscaler'
                 and 'minReplicas' in resource.get('spec', {})):
-            desired_count = resource['spec']['minReplicas']
+            current_count = int((root / 'desired').read_text())
+            desired_count = max(resource['spec']['minReplicas'], min(current_count, resource['spec']['maxReplicas']))
             (root / 'desired').write_text(str(desired_count))
             workload_path = api / 'Deployment.json'
             if workload_path.exists():
@@ -214,6 +215,15 @@ def run_fixtures():
         scripts.mkdir(parents=True)
         shutil.copyfile(SCRIPT.parent / 'migrate-k8s-discovery.py', scripts / 'migrate-k8s-discovery.py')
         shutil.copyfile(SCRIPT.parent / 'k6-capacity-profile.py', scripts / 'k6-capacity-profile.py')
+        if os.name == 'nt':
+            # Generic fixture cũng cần nguồn memory giả như Booking/Event trên Windows.
+            memory = root / 'meminfo'
+            memory.write_text('MemAvailable: 4096000 kB\n')
+            migration = scripts / 'migrate-k8s-discovery.py'
+            migration.write_text(migration.read_text(encoding='utf-8').replace(
+                "Path('/proc/meminfo')", f'Path({memory.as_posix()!r})').replace(
+                "['kubectl', '-n', NAMESPACE, *args]",
+                f"[{sys.executable!r}, {Path(__file__).resolve().as_posix()!r}, '--kubectl', '-n', NAMESPACE, *args]"), encoding='utf-8')
         if '--ticket-only' in sys.argv:
             ticket_fixture(root / 'ticket-fixture', bash, env, scripts)
             return
@@ -685,7 +695,7 @@ def payment_ha_fixture(root, bash, env, scripts, deployment, config):
             assert live('Deployment')['spec']['replicas'] == 2
             # Giữ characterization placementHA2 độc lập với reader gate đã retired.
             legacy_check = SCRIPT.read_text(encoding='utf-8').split(
-                '    if python3 - "$revision" "$service" 2>"$revision/rollout-check.error" <<\'PY\'\n', 1)[1].split('\nPY\n', 1)[0]
+                '    if python3 - "$revision" "$service" "$capacity_helper" 2>"$revision/rollout-check.error" <<\'PY\'\n', 1)[1].split('\nPY\n', 1)[0]
             pods_path = legacy / 'live-pods.json'
             original_pods = pods_path.read_bytes()
             for placement_fault in ('same-node', 'missing-node'):
@@ -722,7 +732,7 @@ def payment_ha_fixture(root, bash, env, scripts, deployment, config):
             assert all(k in live('Secret')['data'] for k in database)
             snapshot = state / newest
             check_source = SCRIPT.read_text(encoding='utf-8').split(
-                '    if python3 - "$revision" "$service" 2>"$revision/rollout-check.error" <<\'PY\'\n', 1)[1].split('\nPY\n', 1)[0]
+                '    if python3 - "$revision" "$service" "$capacity_helper" 2>"$revision/rollout-check.error" <<\'PY\'\n', 1)[1].split('\nPY\n', 1)[0]
             for file, change, marker in [('hpa-live.json', 'hpa', 'PAYMENT_HA_REPLICA_COUNT_MISMATCH'),
                                           ('pdb-live.json', 'pdb', 'PAYMENT_HA_PDB_MISMATCH'),
                                           ('live-deployment.json', 'affinity', 'PAYMENT_HA_AFFINITY_MISMATCH')]:
@@ -737,7 +747,7 @@ def payment_ha_fixture(root, bash, env, scripts, deployment, config):
                     wrong['spec']['template']['spec']['affinity'] = {'podAntiAffinity': {'requiredDuringSchedulingIgnoredDuringExecution': []}}
                 path.write_text(json.dumps(wrong))
                 try:
-                    checked = subprocess.run([sys.executable, '-I', '-c', check_source, str(snapshot), 'payment-service'], capture_output=True, text=True, timeout=15)
+                    checked = subprocess.run([sys.executable, '-I', '-c', check_source, str(snapshot), 'payment-service', str(SCRIPT.parent / 'k6-capacity-profile.py')], capture_output=True, text=True, timeout=15)
                     assert checked.returncode and marker in checked.stderr, checked.stdout + checked.stderr
                 finally:
                     path.write_bytes(original)
@@ -1000,7 +1010,7 @@ def booking_fixture(root, bash, env, scripts, deployment, config):
             reject({}, 'BOOKING_DATABASE_REBUILD_REQUIRED', 'recreate')
             command[3] = new_image
             check_source = SCRIPT.read_text(encoding='utf-8').split(
-                '    if python3 - "$revision" "$service" 2>"$revision/rollout-check.error" <<\'PY\'\n', 1)[1].split('\nPY\n', 1)[0]
+                '    if python3 - "$revision" "$service" "$capacity_helper" 2>"$revision/rollout-check.error" <<\'PY\'\n', 1)[1].split('\nPY\n', 1)[0]
             for name, change, marker in (
                 ('hpa-live.json', lambda d: d['spec'].update(minReplicas=2, maxReplicas=2), 'BOOKING_HA_REPLICA_COUNT_MISMATCH'),
                 ('pdb-live.json', lambda d: d['spec'].update(minAvailable=0), 'BOOKING_HA_PDB_MISMATCH'),
@@ -1013,7 +1023,7 @@ def booking_fixture(root, bash, env, scripts, deployment, config):
                 change(doc)
                 path.write_text(json.dumps(doc))
                 try:
-                    checked = subprocess.run([sys.executable, '-I', '-c', check_source, str(latest), 'booking-service'], capture_output=True, text=True, timeout=15)
+                    checked = subprocess.run([sys.executable, '-I', '-c', check_source, str(latest), 'booking-service', str(SCRIPT.parent / 'k6-capacity-profile.py')], capture_output=True, text=True, timeout=15)
                     assert checked.returncode and marker in checked.stderr, checked.stdout + checked.stderr
                 finally:
                     path.write_bytes(original)
@@ -1080,9 +1090,27 @@ def booking_fixture(root, bash, env, scripts, deployment, config):
             assert result.returncode == 0, result.stdout + result.stderr
             assert not (root / 'api/PodDisruptionBudget.json').exists()
             assert live('Deployment')['spec']['template']['spec']['affinity'] == {'nodeAffinity': pin}
+            # K6 adaptive HPA phải giữ desired đang chịu tải, không reset về min.
+            shutil.copytree(SCRIPT.parents[1] / 'k8s/profiles', deploy / 'k8s/profiles')
+            global_state = root / 'state/k8s'
+            (global_state / 'capacity-profile.env').write_text('K8S_CAPACITY_PROFILE=k6-full-flow\n')
+            (global_state / 'datastore-epoch.json').write_text(json.dumps({
+                'epoch': 'target-fixture', 'endpoints': {'PG_RW_HOST': 'writer.fixture', 'PG_RO_HOST': 'reader.fixture'}}))
+            command[3] = new_image
+            for desired_count in (5, 7):
+                (root / 'desired').write_text(str(desired_count))
+                result = run({'PG_WRITE_POOL_SIZE': '6', 'PG_READ_POOL_SIZE': '2'})
+                assert result.returncode == 0, 'BOOKING_ADAPTIVE_REJECTED: ' + result.stdout + result.stderr
+                assert live('Deployment')['spec']['replicas'] == desired_count
+                actual_hpa = live('HorizontalPodAutoscaler')['spec']
+                assert (actual_hpa['minReplicas'], actual_hpa['maxReplicas']) == (2, 7)
+                latest = state / (state / 'current').read_text().strip()
+                profile = json.loads((latest / 'capacity-profile.json').read_text())
+                assert profile['version'] == 2 and profile['maxReplicas'] == 7
+                assert base64.b64decode(live('Secret')['data']['PG_WRITE_POOL_SIZE']) == b'6'
         finally:
             server.shutdown()
-    print('Booking fixtures passed: PG contract, pre-env recreate guard, one-Pod policy, source overrides and exact old/new rollback.')
+    print('Booking fixtures passed: PG contract, adaptive HPA/replica ownership, source guards and old/new rollback.')
 
 
 def event_fixture(root, bash, env, scripts, deployment, config):
@@ -1299,9 +1327,48 @@ def event_fixture(root, bash, env, scripts, deployment, config):
             for name, original in immutable.items():
                 assert (state / name).read_bytes() == original
             assert live('Deployment')['spec']['replicas'] == 1
+            shutil.copytree(SCRIPT.parents[1] / 'k8s/profiles', deploy / 'k8s/profiles')
+            global_state = root / 'state/k8s'
+            (global_state / 'capacity-profile.env').write_text('K8S_CAPACITY_PROFILE=k6-full-flow\n')
+            (global_state / 'datastore-epoch.json').write_text(json.dumps({
+                'epoch': 'target-fixture', 'endpoints': {'PG_RW_HOST': 'writer.fixture', 'PG_RO_HOST': 'reader.fixture'}}))
+            capacity_pg = dict(pg, PG_WRITE_POOL_SIZE='2', PG_READ_POOL_SIZE='4')
+            result = run(capacity_pg)
+            assert result.returncode == 0, 'EVENT_SECONDARY_REJECTED: ' + result.stdout + result.stderr
+            first_capacity = state / (state / 'current').read_text().strip()
+            assert live('Deployment')['spec']['replicas'] == 4
+            pod = live('Deployment')['spec']['template']['spec']
+            assert pod['nodeSelector'] == {'flash-ticket.io/secondary-eligible': 'true'}
+            assert pod['containers'][0]['resources']['requests'] == {'cpu': '350m', 'memory': '512Mi'}
+            # Snapshot v1 application, cùng datastore epoch: rollback phải nhận live v2 hợp lệ.
+            prior = state / ('1796100000-' + SHA[:12] + '-2000')
+            shutil.copytree(first_capacity, prior)
+            metadata = json.loads((prior / 'capacity-profile.json').read_text())
+            metadata.update(version=1)
+            for key in ('minReplicas', 'maxReplicas', 'placementMode'):
+                metadata.pop(key)
+            (prior / 'capacity-profile.json').write_text(json.dumps(metadata))
+            document = json.loads((prior / 'deployment.json').read_text())
+            document['spec']['template']['metadata']['annotations']['flash-ticket/release'] = prior.name
+            previous_pod = document['spec']['template']['spec']
+            previous_pod['nodeSelector'] = {'flash-ticket/role': 'application'}
+            previous_pod.pop('tolerations', None)
+            previous_pod.get('affinity', {}).pop('nodeAffinity', None)
+            (prior / 'deployment.json').write_text(json.dumps(document))
+            saved_capacity = (prior / 'capacity-profile.json').read_bytes()
+            (state / 'previous').write_text(prior.name + '\n')
+            result = run(capacity_pg, 'rollback')
+            assert result.returncode == 0, 'EVENT_SECONDARY_ROLLBACK_REJECTED: ' + result.stdout + result.stderr
+            assert live('Deployment')['spec']['template']['spec']['nodeSelector'] == {'flash-ticket/role': 'application'}
+            assert (prior / 'capacity-profile.json').read_bytes() == saved_capacity
+            assert run(capacity_pg).returncode == 0
+            (root / 'fail-once').touch()
+            result = run(capacity_pg)
+            assert result.returncode and 'RESTORED_PREVIOUS' in result.stderr, result.stdout + result.stderr
+            assert live('Deployment')['spec']['template']['spec']['nodeSelector'] == {'flash-ticket.io/secondary-eligible': 'true'}
         finally:
             server.shutdown()
-    print('Event fixtures passed: PG routing, pool/source guards, recovery-1 and exact old/new image+config rollback.')
+    print('Event fixtures passed: PG routing, strict secondary placement and v1/v2 snapshot rollback.')
 
 
 def ticket_fixture(root, bash, env, scripts):

@@ -220,7 +220,7 @@ PY
     if [[ -f $revision/capacity-profile.json && -f $revision/hpa.json ]]; then
       kubectl -n "$namespace" get hpa "$service" -o json > "$revision/capacity-live-hpa.json" || return 1
     fi
-    if python3 - "$revision" "$service" 2>"$revision/rollout-check.error" <<'PY'
+    if python3 - "$revision" "$service" "$capacity_helper" 2>"$revision/rollout-check.error" <<'PY'
 import json, pathlib, sys, urllib.request
 root, service = pathlib.Path(sys.argv[1]), sys.argv[2]
 expected = (root / 'image').read_text().strip()
@@ -235,11 +235,18 @@ assert desired >= 1 and len(pods) == desired, 'REPLICA_COUNT_MISMATCH'
 capacity = json.loads((root / 'capacity-profile.json').read_text()) if (root / 'capacity-profile.json').is_file() else {}
 active_capacity = capacity.get('name') == 'k6-full-flow'
 if active_capacity:
-    assert desired == capacity['replicas'], 'CAPACITY_REPLICA_COUNT_MISMATCH'
-    assert deployment['spec']['template']['spec'].get('nodeSelector') == {'flash-ticket/role': 'application'}, 'CAPACITY_ROLE_MISMATCH'
+    import runpy
+    policy = runpy.run_path(sys.argv[3])
+    capacity_rule = policy['capacity_contract'](capacity, service)
+    assert capacity_rule['minReplicas'] <= desired <= capacity_rule['maxReplicas'], 'CAPACITY_REPLICA_COUNT_MISMATCH'
+    policy['check_placement'](deployment['spec']['template']['spec'], capacity_rule)
     if (root / 'hpa.json').is_file():
         actual_hpa = json.loads((root / 'capacity-live-hpa.json').read_text())['spec']
-        assert actual_hpa.get('minReplicas') == actual_hpa.get('maxReplicas') == desired, 'CAPACITY_HPA_MISMATCH'
+        assert (actual_hpa.get('minReplicas'), actual_hpa.get('maxReplicas')) == (capacity_rule['minReplicas'], capacity_rule['maxReplicas']), 'CAPACITY_HPA_MISMATCH'
+        if service == 'booking-service' and capacity.get('version') == 2 and capacity.get('phase') == 'final':
+            assert actual_hpa.get('metrics') == [{'type': 'Resource', 'resource': {'name': 'cpu', 'target': {'type': 'Utilization', 'averageUtilization': 60}}}], 'CAPACITY_HPA_METRIC_MISMATCH'
+            up = actual_hpa.get('behavior', {}).get('scaleUp', {})
+            assert up.get('stabilizationWindowSeconds') == 0 and up.get('policies') == [{'type': 'Pods', 'value': 2, 'periodSeconds': 30}], 'CAPACITY_HPA_BEHAVIOR_MISMATCH'
     if deployment['spec']['template']['spec'].get('affinity', {}).get('podAntiAffinity'):
         nodes = [p['spec'].get('nodeName') for p in pods]
         assert all(nodes) and len(set(nodes)) == desired, 'CAPACITY_NODE_PLACEMENT_MISMATCH'
@@ -249,10 +256,13 @@ if service == 'booking-service' and (root / 'pdb.json').is_file():
     pdb = json.loads((root / 'pdb-live.json').read_text())['spec']
     profile = json.loads((root / 'hpa.json').read_text())['spec']
     expected_replicas = profile.get('minReplicas')
-    assert (expected_replicas in ((capacity['replicas'],) if active_capacity else (1, 2)) and profile.get('maxReplicas') == expected_replicas
-            and desired == hpa.get('minReplicas') == hpa.get('maxReplicas') == expected_replicas), 'BOOKING_HA_REPLICA_COUNT_MISMATCH'
+    if active_capacity:
+        bounds = (capacity_rule['minReplicas'], capacity_rule['maxReplicas'])
+        assert (profile.get('minReplicas'), profile.get('maxReplicas')) == bounds and (hpa.get('minReplicas'), hpa.get('maxReplicas')) == bounds and bounds[0] <= desired <= bounds[1], 'BOOKING_HA_REPLICA_COUNT_MISMATCH'
+    else:
+        assert expected_replicas in (1, 2) and profile.get('maxReplicas') == expected_replicas and desired == hpa.get('minReplicas') == hpa.get('maxReplicas') == expected_replicas, 'BOOKING_HA_REPLICA_COUNT_MISMATCH'
     nodes = [p['spec'].get('nodeName') for p in pods]
-    assert all(nodes) and (not deployment['spec']['template']['spec'].get('affinity', {}).get('podAntiAffinity') or len(set(nodes)) == expected_replicas), 'BOOKING_HA_NODE_PLACEMENT_MISMATCH'
+    assert all(nodes) and (not deployment['spec']['template']['spec'].get('affinity', {}).get('podAntiAffinity') or len(set(nodes)) == desired), 'BOOKING_HA_NODE_PLACEMENT_MISMATCH'
     assert pdb.get('minAvailable') == 1 and pdb.get('selector') == selector and 'maxUnavailable' not in pdb, 'BOOKING_HA_PDB_MISMATCH'
 if service == 'payment-service' and (root / 'pdb.json').is_file():
     selector = {'matchLabels': {'app.kubernetes.io/name': 'payment-service'}}
@@ -446,13 +456,16 @@ if [[ $mode != rollback && -f $capacity_helper ]]; then
 fi
 if [[ $service == booking-service ]]; then
   # Contract kiá»ƒm láº¡i dÆ°á»›i global lock; khÃ´ng dÃ¹ng env-file má»›i Ä‘á»ƒ restore snapshot cÅ©.
-  python3 - "$target" "$previous" "$mode" "$image" "$sha" <<'PY'
+  python3 - "$target" "$previous" "$mode" "$image" "$sha" "$capacity_helper" <<'PY'
 import base64, binascii, json, pathlib, re, sys
 
 target = pathlib.Path(sys.argv[1])
 capacity = json.loads((target / 'capacity-profile.json').read_text()) if (target / 'capacity-profile.json').is_file() else {}
 active_capacity = capacity.get('name') == 'k6-full-flow'
-current, mode, requested_image, source_sha = sys.argv[2:]
+current, mode, requested_image, source_sha = sys.argv[2:6]
+if active_capacity:
+    import runpy
+    capacity_rule = runpy.run_path(sys.argv[6])['capacity_contract'](capacity, 'booking-service')
 pg_keys = {'PG_RW_HOST', 'PG_RO_HOST', 'PG_DB', 'PG_USER', 'PG_PASSWORD', 'PG_WRITE_POOL_SIZE', 'PG_READ_POOL_SIZE'}
 cache_policy = {
     'BOOKING_AVAILABILITY_CACHE_TTL': 'PT2S', 'BOOKING_BUYER_ORDERS_CACHE_TTL': 'PT10S',
@@ -580,7 +593,9 @@ try:
         selector = {'matchLabels': {'app.kubernetes.io/name': 'booking-service'}}
         pdb = load(target, 'pdb.json') if has_pdb else {}
         rule = {'labelSelector': selector, 'namespaces': ['flash-ticket'], 'topologyKey': 'kubernetes.io/hostname'}
-        if (not has_pdb or desired not in ((capacity['replicas'],) if active_capacity else ((1,) if new_format else (1, 2))) or profile.get('maxReplicas') != desired
+        valid_bounds = ((desired, profile.get('maxReplicas')) == (capacity_rule['minReplicas'], capacity_rule['maxReplicas'])
+                        if active_capacity else desired in ((1,) if new_format else (1, 2)) and profile.get('maxReplicas') == desired)
+        if (not has_pdb or not valid_bounds
                 or hpa.get('apiVersion') != 'autoscaling/v2' or hpa.get('kind') != 'HorizontalPodAutoscaler'
                 or hpa.get('metadata', {}).get('name') != 'booking-service' or hpa['metadata'].get('namespace') != 'flash-ticket'
                 or profile.get('scaleTargetRef') != {'apiVersion': 'apps/v1', 'kind': 'Deployment', 'name': 'booking-service'}
@@ -604,13 +619,17 @@ if [[ $service == event-service ]]; then
   # Chỉ quan sát drift trước apply; không tự xóa pinning/PDB ngoài quản lý.
   kubectl -n "$namespace" get pdb "$service" --ignore-not-found -o json > "$target/event-pdb-live.json"
   kubectl -n "$namespace" get deployment "$service" --ignore-not-found -o json > "$target/event-deployment-live.json"
-  python3 - "$target" "$previous" "$mode" <<'PY'
+  python3 - "$target" "$previous" "$mode" "$capacity_helper" <<'PY'
 import base64, binascii, json, pathlib, re, sys, urllib.parse
 
 target = pathlib.Path(sys.argv[1])
 capacity = json.loads((target / 'capacity-profile.json').read_text()) if (target / 'capacity-profile.json').is_file() else {}
 active_capacity = capacity.get('name') == 'k6-full-flow'
-current, mode = sys.argv[2:]
+current, mode = sys.argv[2:4]
+if active_capacity:
+    import runpy
+    policy = runpy.run_path(sys.argv[4])
+    capacity_rule = policy['capacity_contract'](capacity, 'event-service')
 prefix = 'EVENT_READ_REPLICA_'
 
 
@@ -713,13 +732,18 @@ try:
         rules = affinity.get('podAntiAffinity', {}).get('requiredDuringSchedulingIgnoredDuringExecution', [])
         application = json.loads(config.get('data', {}).get('SPRING_APPLICATION_JSON', '{}'))
         groups = application.get('management', {}).get('endpoint', {}).get('health', {}).get('group', {})
+        if active_capacity:
+            try:
+                policy['check_placement'](pod, capacity_rule)
+            except ValueError:
+                sys.exit('INVALID_EVENT_RECOVERY_PROFILE')
         if (deployment.get('kind') != 'Deployment' or deployment['metadata'].get('name') != 'event-service'
                 or deployment['metadata'].get('namespace') != 'flash-ticket' or deployment['spec'].get('selector') != selector
                 or deployment['spec']['template']['metadata'].get('labels', {}).get('app.kubernetes.io/name') != 'event-service'
                 or hpa.get('minReplicas') != (capacity['replicas'] if active_capacity else 1) or hpa.get('maxReplicas') != (capacity['replicas'] if active_capacity else 1)
                 or hpa_doc['metadata'].get('name') != 'event-service' or hpa_doc['metadata'].get('namespace') != 'flash-ticket'
                 or hpa.get('scaleTargetRef') != {'apiVersion': 'apps/v1', 'kind': 'Deployment', 'name': 'event-service'}
-                or pod.get('nodeName') or pod.get('nodeSelector', {}) != ({'flash-ticket/role': 'application'} if active_capacity else {}) or 'nodeAffinity' in affinity
+                or (not active_capacity and (pod.get('nodeName') or pod.get('nodeSelector', {}) or 'nodeAffinity' in affinity))
                 or deployment['spec'].get('strategy') not in ({'type': 'RollingUpdate', 'rollingUpdate': {'maxUnavailable': 0, 'maxSurge': 1}}, {'type': 'RollingUpdate', 'rollingUpdate': {'maxUnavailable': 0, 'maxSurge': '100%'}})
                 or deployment['spec'].get('minReadySeconds') != 75 or pod.get('terminationGracePeriodSeconds') != 180
                 or groups.get('readiness', {}).get('include') != ['readinessState', 'db']
@@ -730,7 +754,12 @@ try:
         live = (target / 'event-deployment-live.json').read_text().strip()
         if live:
             live_pod = json.loads(live)['spec']['template']['spec']
-            if live_pod.get('nodeName') or live_pod.get('nodeSelector', {}) not in ({}, {'flash-ticket/role': 'application'} if active_capacity else {}) or live_pod.get('affinity', {}).get('nodeAffinity'):
+            if active_capacity:
+                try:
+                    policy['check_placement'](live_pod, capacity_rule, allow_previous=True)
+                except ValueError:
+                    sys.exit('EVENT_NODE_PINNING_PRESENT')
+            elif live_pod.get('nodeName') or live_pod.get('nodeSelector', {}) or live_pod.get('affinity', {}).get('nodeAffinity'):
                 sys.exit('EVENT_NODE_PINNING_PRESENT')
 except (OSError, ValueError, KeyError, TypeError, binascii.Error):
     sys.exit('INVALID_EVENT_DB_CONFIG')

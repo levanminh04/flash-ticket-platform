@@ -4,6 +4,8 @@ import copy
 import importlib.util
 import json
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -44,36 +46,40 @@ class CapacityProfileTests(unittest.TestCase):
         if service in ('booking-service', 'event-service', 'payment-service', 'ticket-service'):
             values = {'PG_RW_HOST': '10.100.1.11', 'PG_RO_HOST': '10.80.1.147',
                       'PG_DB': 'fixture', 'PG_USER': 'fixture', 'PG_PASSWORD': 'fixture-not-secret'}
-            pools = {'booking-service': (10, 4), 'event-service': (2, 4),
+            pools = {'booking-service': (6, 2), 'event-service': (2, 4),
                      'payment-service': (8, 2), 'ticket-service': (6, 2)}[service]
             values.update(PG_WRITE_POOL_SIZE=str(pools[0]), PG_READ_POOL_SIZE=str(pools[1]))
             (root / 'secret-env.json').write_text(json.dumps({'data': {
                 key: base64.b64encode(value.encode()).decode() for key, value in values.items()}}))
         return root
 
-    def test_total_budget_and_fixed_targets(self):
-        profile = self.profile.load_profile(REPO)
-        targets = profile['targets']
-        self.assertEqual(sum(t['replicas'] for t in targets.values()), 23)
-        self.assertEqual(sum(t['replicas'] * t['cpuMilli'] for t in targets.values()), 8225)
-        self.assertEqual(sum(t['replicas'] * t['memoryRequestMi'] for t in targets.values()), 12320)
-        self.assertEqual(sum(t['replicas'] * t['memoryLimitMi'] for t in targets.values()), 23488)
-        self.assertEqual(sum(t['replicas'] * t.get('writerMax', 0) for t in targets.values()), 110)
-        self.assertEqual(sum(t['replicas'] * t.get('readerMax', 0) for t in targets.values()), 44)
+    def test_total_budget_and_adaptive_booking_targets(self):
+        targets = self.profile.load_profile(REPO)['targets']
+        for booking_count, expected in ((2, (21, 7025, 10784, 20416, 82, 32)),
+                                        (7, (26, 10025, 14624, 28096, 112, 42))):
+            selected = copy.deepcopy(targets)
+            selected['booking-service']['replicas'] = booking_count
+            actual = (sum(t['replicas'] for t in selected.values()),
+                      *(sum(t['replicas'] * t.get(field, 0) for t in selected.values())
+                        for field in ('cpuMilli', 'memoryRequestMi', 'memoryLimitMi', 'writerMax', 'readerMax')))
+            self.assertEqual(actual, expected)
+        self.assertEqual(targets['booking-service']['replicas'], 2)
+        self.assertEqual(targets['booking-service']['minReplicas'], 2)
+        self.assertEqual(targets['booking-service']['maxReplicas'], 7)
 
     def test_render_preserves_security_and_restricts_placement(self):
         root = self.revision('booking-service')
         before = json.loads((root / 'deployment.json').read_text())
         self.profile.render_revision(root, REPO, self.state, 'booking-service', self.sha, 'final')
         after = json.loads((root / 'deployment.json').read_text())
-        self.assertEqual(after['spec']['replicas'], 4)
+        self.assertEqual(after['spec']['replicas'], 2)
         pod = after['spec']['template']['spec']
         self.assertEqual(pod['nodeSelector'], {'flash-ticket/role': 'application'})
         self.assertNotIn('nodeName', pod)
         self.assertEqual(pod['containers'][0]['readinessProbe'], before['spec']['template']['spec']['containers'][0]['readinessProbe'])
         self.assertEqual(pod['containers'][0]['resources'], {'requests': {'cpu': '600m', 'memory': '768Mi'}, 'limits': {'memory': '1536Mi'}})
         hpa = json.loads((root / 'hpa.json').read_text())['spec']
-        self.assertEqual((hpa['minReplicas'], hpa['maxReplicas']), (4, 4))
+        self.assertEqual((hpa['minReplicas'], hpa['maxReplicas']), (2, 7))
         self.profile.check_revision_epoch(root, self.state)
 
     def test_all_services_render_reviewed_counts_without_topology_change(self):
@@ -91,7 +97,8 @@ class CapacityProfileTests(unittest.TestCase):
                 self.assertEqual(after['kind'], 'StatefulSet')
             if (root / 'hpa.json').exists():
                 hpa = json.loads((root / 'hpa.json').read_text())['spec']
-                self.assertEqual((hpa['minReplicas'], hpa['maxReplicas']), (bounds[0], bounds[0]), service)
+                self.assertEqual((hpa['minReplicas'], hpa['maxReplicas']),
+                                 (2, 7) if service == 'booking-service' else (bounds[0], bounds[0]), service)
 
     def test_deployments_roll_out_in_parallel_without_anti_affinity(self):
         for service in self.profile.LIMITS:
@@ -201,6 +208,176 @@ class CapacityProfileTests(unittest.TestCase):
         (root / 'secret-env.json').write_text(json.dumps(document))
         with self.assertRaisesRegex(ValueError, 'DATASTORE_ENDPOINT_EPOCH_MISMATCH'):
             self.profile.render_revision(root, REPO, self.state, 'payment-service', self.sha, 'final')
+
+    def test_secondary_services_prefer_limited_pool_without_changing_requests(self):
+        for service, cpu, memory, limit in (('assistant-service', '200m', '512Mi', '768Mi'),
+                                           ('user-service', '100m', '384Mi', '768Mi'),
+                                           ('event-service', '350m', '512Mi', '1024Mi')):
+            root = self.revision(service)
+            self.profile.render_revision(root, REPO, self.state, service, self.sha, 'final')
+            pod = json.loads((root / 'deployment.json').read_text())['spec']['template']['spec']
+            self.assertEqual(pod['nodeSelector'], {'flash-ticket.io/secondary-eligible': 'true'})
+            self.assertEqual(pod['tolerations'], [{'key': 'flash-ticket.io/dedicated', 'operator': 'Equal',
+                                                 'value': 'datastore', 'effect': 'NoSchedule'}])
+            self.assertEqual(pod['affinity']['nodeAffinity'], {
+                'preferredDuringSchedulingIgnoredDuringExecution': [{
+                    'weight': 100, 'preference': {'matchExpressions': [{
+                        'key': 'flash-ticket.io/secondary-pool', 'operator': 'In', 'values': ['limited']}]} }]})
+            self.assertEqual(pod['containers'][0]['resources'], {
+                'requests': {'cpu': cpu, 'memory': memory}, 'limits': {'memory': limit}})
+
+    def test_secondary_manifest_rerender_preserves_identity_and_runtime_contracts(self):
+        for service in ('assistant-service', 'user-service', 'event-service'):
+            with self.subTest(service=service):
+                root = self.revision(service)
+                path = root / 'deployment.json'
+                before = json.loads(path.read_text())
+                self.profile.render_revision(root, REPO, self.state, service, self.sha, 'final')
+                rendered = json.loads(path.read_text())
+                before_pod = before['spec']['template']['spec']
+                rendered_pod = rendered['spec']['template']['spec']
+                self.assertEqual(rendered['metadata'], before['metadata'])
+                self.assertEqual(rendered['spec']['selector'], before['spec']['selector'])
+                self.assertEqual(rendered['spec']['strategy'], before['spec']['strategy'])
+                expected_container = copy.deepcopy(before_pod['containers'][0])
+                expected_container.pop('resources')
+                actual_container = copy.deepcopy(rendered_pod['containers'][0])
+                actual_container.pop('resources')
+                self.assertEqual(actual_container, expected_container)
+                for key in ('securityContext', 'automountServiceAccountToken', 'terminationGracePeriodSeconds'):
+                    self.assertEqual(rendered_pod[key], before_pod[key])
+                self.assertEqual(rendered_pod.get('topologySpreadConstraints'), before_pod.get('topologySpreadConstraints'))
+                artifacts = {file.name: file.read_bytes() for file in root.iterdir()}
+                self.profile.render_revision(root, REPO, self.state, service, self.sha, 'final')
+                self.assertEqual({file.name: file.read_bytes() for file in root.iterdir()}, artifacts)
+
+    def test_secondary_policy_does_not_change_baseline_manifests(self):
+        (self.state / 'capacity-profile.env').write_text('K8S_CAPACITY_PROFILE=baseline\n')
+        for service in ('assistant-service', 'user-service', 'event-service'):
+            with self.subTest(service=service):
+                root = self.revision(service)
+                path = root / 'deployment.json'
+                before = json.loads(path.read_text())
+                self.profile.render_revision(root, REPO, self.state, service, self.sha, 'final')
+                self.assertEqual(json.loads(path.read_text()), before)
+                metadata = json.loads((root / 'capacity-profile.json').read_text())
+                self.assertEqual(metadata['name'], 'baseline')
+                self.assertNotIn('placementMode', metadata)
+
+    def test_main_services_do_not_acquire_datastore_toleration(self):
+        for service in ('booking-service', 'payment-service', 'ticket-service', 'api-gateway'):
+            root = self.revision(service)
+            self.profile.render_revision(root, REPO, self.state, service, self.sha, 'final')
+            pod = json.loads((root / 'deployment.json').read_text())['spec']['template']['spec']
+            self.assertEqual(pod['nodeSelector'], {'flash-ticket/role': 'application'})
+            self.assertFalse(pod.get('tolerations'))
+            self.assertFalse(pod.get('affinity', {}).get('nodeAffinity'))
+
+    def test_wildcard_toleration_is_rejected_before_render_write(self):
+        root = self.revision('event-service')
+        path = root / 'deployment.json'
+        document = json.loads(path.read_text())
+        document['spec']['template']['spec']['tolerations'] = [{'operator': 'Exists'}]
+        path.write_text(json.dumps(document))
+        before = path.read_bytes()
+        with self.assertRaisesRegex(ValueError, 'CAPACITY_.*PLACEMENT'):
+            self.profile.render_revision(root, REPO, self.state, 'event-service', self.sha, 'final')
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_booking_bootstrap_stays_single_then_restores_adaptive_final(self):
+        root = self.revision('booking-service')
+        (self.state.parent / 'maintenance').touch()
+        (self.state / 'maintenance-operation.json').write_text(json.dumps({
+            'phase': 'active', 'sha': self.sha, 'epoch': 'target-fixture', 'services': ['booking-service']}))
+        self.profile.render_revision(root, REPO, self.state, 'booking-service', self.sha, 'bootstrap')
+        hpa = json.loads((root / 'hpa.json').read_text())['spec']
+        self.assertEqual((hpa['minReplicas'], hpa['maxReplicas']), (1, 1))
+        self.profile.render_revision(root, REPO, self.state, 'booking-service', self.sha, 'final')
+        hpa = json.loads((root / 'hpa.json').read_text())['spec']
+        self.assertEqual((hpa['minReplicas'], hpa['maxReplicas']), (2, 7))
+
+    def test_capacity_contract_rejects_forged_adaptive_bounds(self):
+        root = self.revision('booking-service')
+        self.profile.render_revision(root, REPO, self.state, 'booking-service', self.sha, 'final')
+        metadata = json.loads((root / 'capacity-profile.json').read_text())
+        contract = self.profile.capacity_contract(metadata, 'booking-service')
+        self.assertEqual((contract['minReplicas'], contract['maxReplicas']), (2, 7))
+        self.assertEqual((contract['writerMax'], contract['readerMax']), (6, 2))
+        for field, value in (('maxReplicas', 8), ('minReplicas', 1), ('writerMax', 10),
+                             ('placementMode', 'secondary-preferred-v1'), ('version', True)):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                self.profile.capacity_contract({**metadata, field: value}, 'booking-service')
+
+    def test_baseline_booking_manifest_passes_real_admission(self):
+        (self.state / 'capacity-profile.env').write_text('K8S_CAPACITY_PROFILE=baseline\n')
+        root = self.revision('booking-service')
+        path = root / 'deployment.json'
+        deployment = json.loads(path.read_text())
+        deployment['spec']['template']['metadata'].setdefault('annotations', {})['flash-ticket/release'] = root.name
+        path.write_text(json.dumps(deployment))
+        secret_path = root / 'secret-env.json'
+        secret = json.loads(secret_path.read_text())
+        secret['data']['PG_WRITE_POOL_SIZE'] = base64.b64encode(b'5').decode()
+        secret_path.write_text(json.dumps(secret))
+        self.profile.render_revision(root, REPO, self.state, 'booking-service', self.sha, 'final')
+        source = (REPO / 'deploy/scripts/deploy-k8s-service.sh').read_text(encoding='utf-8')
+        section = source.split("if [[ $service == booking-service ]]; then\n  # Contract", 1)[1]
+        script = section.split("<<'PY'", 1)[1].split('\nPY\n', 1)[0]
+        accepted = subprocess.run([sys.executable, '-I', '-c', script, str(root), '', 'deploy',
+            (root / 'image').read_text(), self.sha, str(HELPER)], capture_output=True, text=True)
+        self.assertEqual(accepted.returncode, 0, accepted.stderr)
+        hpa = json.loads((root / 'hpa.json').read_text())['spec']
+        self.assertEqual((hpa['minReplicas'], hpa['maxReplicas']), (1, 1))
+        self.assertEqual(hpa['metrics'][0]['resource']['target']['averageUtilization'], 70)
+        self.assertEqual(hpa['behavior']['scaleUp']['policies'], [{'type': 'Pods', 'value': 1, 'periodSeconds': 60}])
+
+    def test_booking_admission_accepts_adaptive_hpa_and_rejects_wider_range(self):
+        root = self.revision('booking-service')
+        path = root / 'deployment.json'
+        document = json.loads(path.read_text())
+        document['spec']['template']['metadata'].setdefault('annotations', {})['flash-ticket/release'] = root.name
+        path.write_text(json.dumps(document))
+        self.profile.render_revision(root, REPO, self.state, 'booking-service', self.sha, 'final')
+        source = (REPO / 'deploy/scripts/deploy-k8s-service.sh').read_text(encoding='utf-8')
+        section = source.split("if [[ $service == booking-service ]]; then\n  # Contract", 1)[1]
+        script = section.split("<<'PY'", 1)[1].split('\nPY\n', 1)[0]
+        args = [sys.executable, '-I', '-c', script, str(root), '', 'deploy',
+                (root / 'image').read_text(), self.sha]
+        if '"$capacity_helper"' in section.split("<<'PY'", 1)[0]:
+            args.append(str(HELPER))
+        accepted = subprocess.run(args, capture_output=True, text=True)
+        self.assertEqual(accepted.returncode, 0, accepted.stderr)
+        hpa_path = root / 'hpa.json'
+        hpa = json.loads(hpa_path.read_text())
+        hpa['spec']['maxReplicas'] = 8
+        hpa_path.write_text(json.dumps(hpa))
+        rejected = subprocess.run(args, capture_output=True, text=True)
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn('INVALID_BOOKING_POD_HA', rejected.stderr)
+
+    def test_legacy_event_can_transition_back_from_reviewed_secondary_placement(self):
+        root = self.revision('event-service')
+        self.profile.render_revision(root, REPO, self.state, 'event-service', self.sha, 'final')
+        pod = json.loads((root / 'deployment.json').read_text())['spec']['template']['spec']
+        legacy = self.profile.capacity_contract({'name': 'k6-full-flow', 'version': 1,
+            'service': 'event-service', 'phase': 'final', 'replicas': 4,
+            'writerMax': 2, 'readerMax': 4}, 'event-service')
+        self.profile.check_placement(pod, legacy, allow_previous=True)
+        with self.assertRaises(ValueError):
+            self.profile.check_placement(pod, legacy)
+        pod['affinity']['nodeAffinity'] = {'requiredDuringSchedulingIgnoredDuringExecution': {'nodeSelectorTerms': []}}
+        with self.assertRaises(ValueError):
+            self.profile.check_placement(pod, legacy, allow_previous=True)
+
+    def test_legacy_capacity_contract_keeps_fixed_snapshot(self):
+        metadata = {'name': 'k6-full-flow', 'version': 1, 'service': 'booking-service',
+                    'phase': 'final', 'replicas': 4, 'writerMax': 10, 'readerMax': 4,
+                    'datastoreEpoch': 'target-fixture'}
+        saved = copy.deepcopy(metadata)
+        contract = self.profile.capacity_contract(metadata, 'booking-service')
+        self.assertEqual((contract['minReplicas'], contract['maxReplicas']), (4, 4))
+        self.assertEqual(contract['placement']['nodeSelector'], {'flash-ticket/role': 'application'})
+        self.assertEqual(metadata, saved)
 
     def test_gateway_removes_only_four_limiters_and_keeps_existing_json(self):
         root = self.revision('api-gateway')

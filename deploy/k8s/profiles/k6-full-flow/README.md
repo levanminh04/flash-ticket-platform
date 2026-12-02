@@ -1,0 +1,67 @@
+# Manifest của profile k6-full-flow
+
+Đây là profile cấu hình được renderer dùng khi tạo revision, **không phải** thư mục để chạy `kubectl apply -f` trực tiếp.
+
+## Nguồn cấu hình và manifest đầu ra
+
+- `profile.json`: replica, resource, pool và whitelist secondary workloads.
+- `../../../scripts/k6-capacity-profile.py`: render Deployment/HPA của revision, kiểm policy và datastore epoch; không gọi API cluster.
+- `../../../scripts/deploy-k8s-service.sh`: admission/apply/rollout/rollback dưới global deploy lock; không ghi đè replica đang do HPA quản lý.
+- [Runbook activation](../../../migration/k6-capacity/secondary-workloads.md): giới hạn node trước, eligibility sau, rồi rollout ba secondary service.
+
+Các manifest gốc tại `deploy/k8s/<service>/` giữ vai trò baseline. Profile chỉ thêm secondary placement cho **Assistant, User, Event**; không mở datastore cho Booking/Payment/Ticket/Gateway hoặc sửa baseline của ba service.
+
+## Placement được render cho ba secondary service
+
+Đoạn dưới là phần `spec.template.spec` của **manifest đầu ra**, không phải một manifest đầy đủ hoặc lệnh để apply độc lập:
+
+```yaml
+nodeSelector:
+  flash-ticket.io/secondary-eligible: "true"
+tolerations:
+  - key: flash-ticket.io/dedicated
+    operator: Equal
+    value: datastore
+    effect: NoSchedule
+affinity:
+  nodeAffinity:
+    preferredDuringSchedulingIgnoredDuringExecution:
+      - weight: 100
+        preference:
+          matchExpressions:
+            - key: flash-ticket.io/secondary-pool
+              operator: In
+              values: [limited]
+```
+
+- Datastore: ft176, ft197, ft205, ft254; chỉ được thêm eligibility/limited-pool sau khi helper và API xác nhận ngân sách.
+- Application fallback: ft0, ft12, ft126, ft183, ft243, ft7 được eligibility; không có preference limited-pool.
+- Giữ role và datastore taint hiện có. Không gán eligibility cho ft84/control-plane, không uncordon node đang cordoned.
+- Preferred affinity không ép mọi replica vào datastore hoặc tự di chuyển Pod đang chạy. Controller thay pod template và chờ rollout Assistant → User → Event; không xóa Pod hàng loạt để rebalance.
+
+| Service | Replica | CPU request/Pod | RAM request/limit |
+| --- | ---: | ---: | ---: |
+| Assistant | 1 | 200m | 512Mi / 768Mi |
+| User | 1 | 100m | 384Mi / 768Mi |
+| Event | 4 | 350m | 512Mi / 1024Mi |
+
+Giữ image digest, env/Secret reference, security context, probes/drain và RollingUpdate `maxUnavailable: 0`, `maxSurge: "100%"`. Replica surge/terminating cần tài nguyên bổ sung; không giảm requests để ép cả sáu replica vừa vào datastore.
+
+## Ngân sách node không phải resources.limits của mỗi Pod
+
+Ngân sách **tổng tất cả Kubernetes Pods trên mỗi datastore node**, kể cả system Pods: **500m CPU / 3Gi RAM**. Docker datastore, OS và k3s-agent phải ngoài hierarchy bị cap.
+
+`../../../scripts/datastore-pod-budget.py` sinh kubelet drop-in từ capacity thực từng node:
+
+- `systemReserved.cpu = capacityCpu − 500m` (node 2 CPU: `1500m`).
+- `systemReserved.memory = capacityMemoryBytes − 3221225472`.
+- `enforceNodeAllocatable: [pods]`; không thay driver/root hoặc eviction policy.
+- Persistent systemd `CPUQuota=50%` trên `kubepods.slice`, tương đương nửa **một CPU**.
+
+Không dùng Deployment, ResourceQuota namespace hoặc CPU limit từng container để thay cho trần tổng node. Kubelet reservation riêng không đủ tạo hard CPU quota. Phải xác minh API Allocatable, `cpu.max`, `memory.max`, persistent property, health datastore và system Pods trước khi mở placement.
+
+## Booking và vận hành
+
+Booking final trong profile này: HPA **2–7**, CPU target **60%**, tăng **2 Pods/30s**, writer/read pool **6/2**. YAML baseline giữ HPA **1/1**, CPU target **70%**, tăng **1 Pod/60s** để khớp admission baseline; renderer chỉ đổi sang adaptive khi chọn `k6-full-flow`. Deploy giữ desired hiện tại trong range; metadata v1 cũ vẫn giữ contract fixed của revision cũ khi rollback. Activation secondary không rollout lại Booking nếu cấu hình đã đúng.
+
+Commit source không tự thực hiện giới hạn host, gắn node labels hoặc activation. CD dùng profile có thể render placement mới; phải hoàn tất quota/eligibility bằng runbook trước khi triển khai các service. Không tự thêm node operations vào CI/CD. Bằng chứng local/fixture không chứng minh live rollout hoặc năng lực chịu tải.

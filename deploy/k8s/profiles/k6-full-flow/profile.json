@@ -1,11 +1,17 @@
 {
   "name": "k6-full-flow",
-  "version": 1,
+  "version": 2,
+  "secondaryWorkloads": {
+    "services": ["assistant-service", "user-service", "event-service"],
+    "budget": {"cpuMilli": 500, "memoryMi": 3072},
+    "selector": {"flash-ticket.io/secondary-eligible": "true"},
+    "preference": {"flash-ticket.io/secondary-pool": "limited"}
+  },
   "targets": {
     "api-gateway": {"replicas": 4, "cpuMilli": 350, "memoryRequestMi": 512, "memoryLimitMi": 1024, "writerMax": 0, "readerMax": 0},
     "event-service": {"replicas": 4, "cpuMilli": 350, "memoryRequestMi": 512, "memoryLimitMi": 1024, "writerMax": 2, "readerMax": 4},
     "booking-service": {
-      "replicas": 4, "cpuMilli": 600, "memoryRequestMi": 768, "memoryLimitMi": 1536, "writerMax": 10, "readerMax": 4,
+      "replicas": 2, "minReplicas": 2, "maxReplicas": 7, "cpuMilli": 600, "memoryRequestMi": 768, "memoryLimitMi": 1536, "writerMax": 6, "readerMax": 2,
       "environment": {"BOOKING_ACCEPT_PAYMENT_CONCURRENCY": "2", "BOOKING_OUTBOX_BATCH_SIZE": "100", "BOOKING_OUTBOX_POLL_INTERVAL": "PT0.02S"}
     },
     "payment-service": {
