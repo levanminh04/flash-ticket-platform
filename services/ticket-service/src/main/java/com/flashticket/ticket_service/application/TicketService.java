@@ -243,7 +243,25 @@ public class TicketService implements TicketOperations {
                       "EVENT_CANCELLED");
             } else {
               // All ticket inserts, completion, notification job, inbox and result outbox commit
-              // together.
+              // together. Chunking only changes JDBC round trips, not the transaction boundary.
+              String ticketInsertSql =
+                  "INSERT INTO ticket_schema.tbl_tickets(id,issuance_id,event_id,order_item_id,ordinal,holder_subject,ticket_type_id,sector_id,seat_id,display_snapshot,state,qr_token_ciphertext,qr_key_version,qr_token_hash) VALUES(?,?,?,?,?,?,?,?,?,?::jsonb,'VALID',?,?,?)";
+              int[] ticketInsertTypes = {
+                java.sql.Types.OTHER,
+                java.sql.Types.OTHER,
+                java.sql.Types.OTHER,
+                java.sql.Types.OTHER,
+                java.sql.Types.INTEGER,
+                java.sql.Types.VARCHAR,
+                java.sql.Types.OTHER,
+                java.sql.Types.OTHER,
+                java.sql.Types.OTHER,
+                java.sql.Types.VARCHAR,
+                java.sql.Types.BINARY,
+                java.sql.Types.VARCHAR,
+                java.sql.Types.VARCHAR
+              };
+              var ticketBatch = new ArrayList<Object[]>(64);
               for (var item : purchase.items())
                 for (int ordinal = 1; ordinal <= item.quantity(); ordinal++) {
                   UUID id = UUID.randomUUID();
@@ -259,22 +277,29 @@ public class TicketService implements TicketOperations {
                   display.put("seatLabel", seat == null ? null : seat.seatLabel());
                   display.put("rowName", seat == null ? null : seat.rowName());
                   display.put("seatNumber", seat == null ? null : seat.seatNumber());
-                  jdbc.update(
-                      "INSERT INTO ticket_schema.tbl_tickets(id,issuance_id,event_id,order_item_id,ordinal,holder_subject,ticket_type_id,sector_id,seat_id,display_snapshot,state,qr_token_ciphertext,qr_key_version,qr_token_hash) VALUES(?,?,?,?,?,?,?,?,?,?::jsonb,'VALID',?,?,?)",
-                      id,
-                      issuance.id(),
-                      purchase.eventId(),
-                      item.orderItemId(),
-                      ordinal,
-                      purchase.buyerSubject(),
-                      item.ticketTypeId(),
-                      item.sectorId(),
-                      seat == null ? null : seat.seatId(),
-                      json.writeValueAsString(display),
-                      sealed.ciphertext(),
-                      sealed.keyVersion(),
-                      sealed.hash());
+                  ticketBatch.add(
+                      new Object[] {
+                        id,
+                        issuance.id(),
+                        purchase.eventId(),
+                        item.orderItemId(),
+                        ordinal,
+                        purchase.buyerSubject(),
+                        item.ticketTypeId(),
+                        item.sectorId(),
+                        seat == null ? null : seat.seatId(),
+                        json.writeValueAsString(display),
+                        sealed.ciphertext(),
+                        sealed.keyVersion(),
+                        sealed.hash()
+                      });
+                  if (ticketBatch.size() == 64) {
+                    jdbc.batchUpdate(ticketInsertSql, ticketBatch, ticketInsertTypes);
+                    ticketBatch.clear();
+                  }
                 }
+              if (!ticketBatch.isEmpty())
+                jdbc.batchUpdate(ticketInsertSql, ticketBatch, ticketInsertTypes);
               verifyCounts(issuance);
               jdbc.update(
                   "UPDATE ticket_schema.tbl_issuances SET state='COMPLETED',completed_at=clock_timestamp(),row_version=row_version+1 WHERE id=? AND state='PENDING'",
@@ -318,22 +343,26 @@ public class TicketService implements TicketOperations {
   }
 
   private void verifyCounts(Issuance issuance) {
+    // One grouped read checks each expected item, unexpected items and the total ticket count.
+    var actualCounts = new HashMap<UUID, Long>();
+    long actualTotal = 0;
+    for (var row :
+        jdbc.queryForList(
+            "SELECT order_item_id, count(*) AS ticket_count FROM ticket_schema.tbl_tickets WHERE issuance_id=? GROUP BY order_item_id",
+            issuance.id())) {
+      UUID orderItemId = (UUID) row.get("order_item_id");
+      Number count = (Number) row.get("ticket_count");
+      if (orderItemId == null || count == null) throw new TicketProblem(503, "INCOMPLETE_ISSUANCE");
+      long itemCount = count.longValue();
+      actualCounts.put(orderItemId, itemCount);
+      actualTotal += itemCount;
+    }
     for (var item : issuance.purchase().items()) {
-      Integer count =
-          jdbc.queryForObject(
-              "SELECT count(*) FROM ticket_schema.tbl_tickets WHERE issuance_id=? AND order_item_id=?",
-              Integer.class,
-              issuance.id(),
-              item.orderItemId());
+      Long count = actualCounts.remove(item.orderItemId());
       if (count == null || count != item.quantity())
         throw new TicketProblem(503, "INCOMPLETE_ISSUANCE");
     }
-    Integer total =
-        jdbc.queryForObject(
-            "SELECT count(*) FROM ticket_schema.tbl_tickets WHERE issuance_id=?",
-            Integer.class,
-            issuance.id());
-    if (total == null || total != issuance.count())
+    if (!actualCounts.isEmpty() || actualTotal != issuance.count())
       throw new TicketProblem(503, "INCOMPLETE_ISSUANCE");
   }
 

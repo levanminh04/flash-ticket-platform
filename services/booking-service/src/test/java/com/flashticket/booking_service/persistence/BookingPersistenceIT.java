@@ -4842,6 +4842,271 @@ class BookingPersistenceIT {
     }
   }
 
+  private com.flashticket.booking_service.messaging.BookingOutboxWorker outboxWorker() {
+    var worker =
+        new com.flashticket.booking_service.messaging.BookingOutboxWorker(
+            messagingService,
+            context.getBean(com.flashticket.booking_service.mapper.OutboxMessageMapper.class),
+            relayRabbitTemplate);
+    org.springframework.test.util.ReflectionTestUtils.setField(worker, "batchSize", 20);
+    org.springframework.test.util.ReflectionTestUtils.setField(
+        worker, "confirmTimeout", Duration.ofSeconds(5));
+    org.springframework.test.util.ReflectionTestUtils.setField(worker, "exchange", RELAY_EXCHANGE);
+    return worker;
+  }
+
+  @Test
+  @Transactional(propagation = Propagation.NOT_SUPPORTED)
+  void claimsDisjointBookingWavesWithoutWaitingForLockedHead() throws Exception {
+    assertThatCode(
+            () ->
+                messagingService
+                    .getClass()
+                    .getMethod("claimBookingMessages", int.class, Duration.class))
+        .doesNotThrowAnyException();
+    var claim =
+        messagingService.getClass().getMethod("claimBookingMessages", int.class, Duration.class);
+    var repository =
+        context.getBean(
+            com.flashticket.booking_service.messaging.repository.OutboxMessageRepository.class);
+    var mapper = context.getBean(com.flashticket.booking_service.mapper.OutboxMessageMapper.class);
+    var ids = new ArrayList<UUID>();
+    try {
+      for (int index = 0; index < 4; index++) {
+        UUID id = UUID.randomUUID();
+        ids.add(id);
+        var row =
+            mapper.toEntity(
+                new Envelope<>(
+                    id,
+                    "booking.order-completed.v1",
+                    1,
+                    UUID.randomUUID(),
+                    "1",
+                    Instant.now().minusSeconds(60 - index),
+                    UUID.randomUUID(),
+                    null,
+                    null,
+                    new com.flashticket.booking_service.dto.message.OrderCompleted(
+                        UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(), 1)));
+        new TransactionTemplate(transactionManager)
+            .executeWithoutResult(status -> repository.save(row));
+      }
+      var locked = new CountDownLatch(1);
+      var release = new CountDownLatch(1);
+      try (var executor = Executors.newFixedThreadPool(2)) {
+        var head =
+            executor.submit(
+                () ->
+                    (Void)
+                        new TransactionTemplate(transactionManager)
+                            .execute(
+                                status -> {
+                                  repository.findLockedByMessageId(ids.getFirst()).orElseThrow();
+                                  locked.countDown();
+                                  try {
+                                    assertThat(release.await(10, TimeUnit.SECONDS)).isTrue();
+                                  } catch (InterruptedException interrupted) {
+                                    Thread.currentThread().interrupt();
+                                    throw new AssertionError(interrupted);
+                                  }
+                                  return null;
+                                }));
+        try {
+          assertThat(locked.await(5, TimeUnit.SECONDS)).isTrue();
+          var first =
+              executor.submit(
+                  () ->
+                      (List<OutboxMessage>)
+                          claim.invoke(messagingService, 2, Duration.ofMinutes(2)));
+          var firstClaim = first.get(5, TimeUnit.SECONDS);
+          assertThat(firstClaim)
+              .extracting(OutboxMessage::getMessageId)
+              .containsExactly(ids.get(1), ids.get(2));
+          var secondClaim =
+              (List<OutboxMessage>) claim.invoke(messagingService, 2, Duration.ofMinutes(2));
+          assertThat(secondClaim)
+              .extracting(OutboxMessage::getMessageId)
+              .containsExactly(ids.get(3));
+          for (var row : firstClaim) {
+            assertThat(row.getAttempts()).isEqualTo(1);
+            assertThat(row.getNextAttemptAt()).isAfter(Instant.now());
+            assertThat(
+                    mapper
+                        .toEnvelope(
+                            row, com.flashticket.booking_service.dto.message.OrderCompleted.class)
+                        .messageId())
+                .isEqualTo(row.getMessageId());
+          }
+        } finally {
+          release.countDown();
+        }
+        head.get(5, TimeUnit.SECONDS);
+      }
+    } finally {
+      for (var id : ids)
+        jdbc.update("delete from booking_schema.tbl_outbox_messages where message_id=?", id);
+    }
+  }
+
+  @Test
+  @Transactional(propagation = Propagation.NOT_SUPPORTED)
+  void rollsBackBookingClaimsAndFencesExpiredAttempts() throws Exception {
+    assertThatCode(
+            () ->
+                messagingService
+                    .getClass()
+                    .getMethod("claimBookingMessages", int.class, Duration.class))
+        .doesNotThrowAnyException();
+    var claim =
+        messagingService.getClass().getMethod("claimBookingMessages", int.class, Duration.class);
+    var mark =
+        messagingService.getClass().getMethod("markBookingMessagePublished", UUID.class, int.class);
+    var retry =
+        messagingService
+            .getClass()
+            .getMethod("rescheduleBookingMessage", UUID.class, int.class, String.class);
+    var repository =
+        context.getBean(
+            com.flashticket.booking_service.messaging.repository.OutboxMessageRepository.class);
+    var mapper = context.getBean(com.flashticket.booking_service.mapper.OutboxMessageMapper.class);
+    var ids = new ArrayList<UUID>();
+    try {
+      for (int index = 0; index < 2; index++) {
+        var id = UUID.randomUUID();
+        ids.add(id);
+        var row =
+            mapper.toEntity(
+                new Envelope<>(
+                    id,
+                    "booking.order-completed.v1",
+                    1,
+                    UUID.randomUUID(),
+                    "1",
+                    Instant.now().minusSeconds(60 - index),
+                    UUID.randomUUID(),
+                    null,
+                    null,
+                    new com.flashticket.booking_service.dto.message.OrderCompleted(
+                        UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(), 1)));
+        row.setAttempts(index == 0 ? 0 : Integer.MAX_VALUE);
+        new TransactionTemplate(transactionManager)
+            .executeWithoutResult(status -> repository.save(row));
+      }
+      assertThatThrownBy(() -> claim.invoke(messagingService, 2, Duration.ofMinutes(2)))
+          .hasCauseInstanceOf(ArithmeticException.class);
+      assertThat(repository.findById(ids.getFirst()).orElseThrow().getAttempts()).isZero();
+      assertThat(repository.findById(ids.getFirst()).orElseThrow().getNextAttemptAt())
+          .isBefore(Instant.now());
+      jdbc.update("delete from booking_schema.tbl_outbox_messages where message_id=?", ids.get(1));
+      var firstClaim =
+          (List<OutboxMessage>) claim.invoke(messagingService, 1, Duration.ofMinutes(2));
+      int firstAttempt = firstClaim.getFirst().getAttempts();
+      assertThat((List<?>) claim.invoke(messagingService, 1, Duration.ofMinutes(2))).isEmpty();
+      // Chỉ fixture làm lease hết hạn; worker không đổi deadline hoặc reset attempt.
+      jdbc.update(
+          "update booking_schema.tbl_outbox_messages set next_attempt_at=clock_timestamp()-interval '1 second' where message_id=?",
+          ids.getFirst());
+      var reclaimed =
+          (List<OutboxMessage>) claim.invoke(messagingService, 1, Duration.ofMinutes(2));
+      assertThat(reclaimed.getFirst().getAttempts()).isEqualTo(firstAttempt + 1);
+      var leaseDeadline = reclaimed.getFirst().getNextAttemptAt();
+      mark.invoke(messagingService, ids.getFirst(), firstAttempt);
+      retry.invoke(messagingService, ids.getFirst(), firstAttempt, "STALE_TEST");
+      var pending = repository.findById(ids.getFirst()).orElseThrow();
+      assertThat(pending.getPublishedAt()).isNull();
+      assertThat(pending.getNextAttemptAt()).isEqualTo(leaseDeadline);
+      assertThat(pending.getLastErrorCode()).isNull();
+      retry.invoke(messagingService, ids.getFirst(), firstAttempt + 1, "DEPENDENCY_TIMEOUT");
+      assertThat(repository.findById(ids.getFirst()).orElseThrow().getLastErrorCode())
+          .isEqualTo("DEPENDENCY_TIMEOUT");
+      mark.invoke(messagingService, ids.getFirst(), firstAttempt + 1);
+      var published = repository.findById(ids.getFirst()).orElseThrow();
+      assertThat(published.getPublishedAt()).isNotNull();
+      assertThat(published.getLastErrorCode()).isNull();
+    } finally {
+      for (var id : ids)
+        jdbc.update("delete from booking_schema.tbl_outbox_messages where message_id=?", id);
+    }
+  }
+
+  @Test
+  @Transactional(propagation = Propagation.NOT_SUPPORTED)
+  void handlesLateBookingMessagesWithoutRepeatingOrderEffects() throws Exception {
+    for (boolean cancelled : List.of(false, true)) {
+      try {
+        var config = seedOrderCreationConfiguration(SalesMode.QUANTITY, null, 20, 10);
+        var order =
+            orderService.createOrder("buyer", UUID.randomUUID(), createOrderRequest(config, 2));
+        var purchase = orderService.preparePurchaseSnapshot("buyer", order.getOrderId());
+        var charge = UUID.randomUUID();
+        var accept =
+            new Envelope<>(
+                UUID.randomUUID(),
+                "booking.accept-payment.v1",
+                1,
+                order.getOrderId(),
+                purchase.sourceOrderVersion(),
+                Instant.now(),
+                order.getOrderId(),
+                null,
+                null,
+                new AcceptPayment(
+                    order.getOrderId(),
+                    charge,
+                    UUID.randomUUID(),
+                    purchase.total(),
+                    purchase.currency(),
+                    purchase.sourceOrderVersion()));
+        orderService.acceptPayment(accept);
+        var oldClaim = messagingService.claimBookingMessages(1, Duration.ofMinutes(2)).getFirst();
+        if (cancelled)
+          jdbc.update(
+              "update booking_schema.tbl_event_sales_snapshots set event_status='CANCELLED' where event_id=?",
+              config.eventId());
+        var result =
+            new Envelope<>(
+                UUID.randomUUID(),
+                "ticket.issued.v1",
+                1,
+                order.getOrderId(),
+                purchase.sourceOrderVersion(),
+                Instant.now(),
+                order.getOrderId(),
+                null,
+                null,
+                new BookingIssuanceResult(
+                    order.getOrderId(),
+                    charge,
+                    UUID.randomUUID(),
+                    BookingIssuanceResult.State.COMPLETED,
+                    2,
+                    null));
+        orderService.processBookingIssuanceResult(result);
+        var terminalState = captureOrderCreationState(config.eventId());
+        messagingService.rescheduleBookingMessage(
+            oldClaim.getMessageId(), oldClaim.getAttempts(), "DEPENDENCY_TIMEOUT");
+        jdbc.update(
+            "update booking_schema.tbl_outbox_messages set next_attempt_at=clock_timestamp()-interval '1 second' where message_id=?",
+            oldClaim.getMessageId());
+        outboxWorker().publishDueBookingMessages();
+        orderService.acceptPayment(accept);
+        orderService.processBookingIssuanceResult(result);
+        assertThat(captureOrderCreationState(config.eventId())).isEqualTo(terminalState);
+        assertThat(
+                jdbc.queryForObject(
+                    "select lifecycle_state from booking_schema.tbl_orders where id=?",
+                    String.class,
+                    order.getOrderId()))
+            .isEqualTo(cancelled ? "CANCELLED" : "COMPLETED");
+      } finally {
+        jdbc.execute(
+            "truncate booking_schema.tbl_event_sales_snapshots, booking_schema.tbl_inbox_messages, booking_schema.tbl_outbox_messages cascade");
+        new RabbitAdmin(relayRabbitTemplate.getConnectionFactory()).purgeQueue(RELAY_QUEUE);
+      }
+    }
+  }
+
   @Test
   @Transactional(propagation = Propagation.NOT_SUPPORTED)
   void publishesPaymentDecisionWithConfirmAndPersistentEnvelope() throws Exception {
@@ -4878,7 +5143,7 @@ class BookingPersistenceIT {
               ("booking.payment-decision:" + message.messageId())
                   .getBytes(java.nio.charset.StandardCharsets.UTF_8));
 
-      messagingService.publishBookingMessage(responseId);
+      outboxWorker().publishDueBookingMessages();
       var received = relayRabbitTemplate.receive(RELAY_QUEUE, 5000);
       assertThat(received).isNotNull();
       assertThat(received.getMessageProperties().getHeaders())
@@ -4943,8 +5208,7 @@ class BookingPersistenceIT {
               ("booking.payment-decision:" + message.messageId())
                   .getBytes(java.nio.charset.StandardCharsets.UTF_8));
 
-      Object target =
-          org.springframework.test.util.AopTestUtils.getUltimateTargetObject(messagingService);
+      var target = outboxWorker();
       var originalTemplate =
           org.springframework.test.util.ReflectionTestUtils.getField(target, "rabbitTemplate");
       var originalTimeout =
@@ -4957,7 +5221,7 @@ class BookingPersistenceIT {
             new org.springframework.amqp.core.DirectExchange(RELAY_EXCHANGE + ".unroutable"));
         org.springframework.test.util.ReflectionTestUtils.setField(
             target, "exchange", RELAY_EXCHANGE + ".unroutable");
-        messagingService.publishBookingMessage(responseId);
+        target.publishDueBookingMessages();
         assertThat(
                 jdbc.queryForObject(
                     "select last_error_code from booking_schema.tbl_outbox_messages where message_id=?",
@@ -5006,7 +5270,7 @@ class BookingPersistenceIT {
           jdbc.update(
               "update booking_schema.tbl_outbox_messages set next_attempt_at=clock_timestamp() where message_id=?",
               responseId);
-          messagingService.publishBookingMessage(responseId);
+          target.publishDueBookingMessages();
         }
         assertThat(
                 jdbc.queryForObject(
@@ -5072,13 +5336,24 @@ class BookingPersistenceIT {
               ("booking.payment-decision:" + message.messageId())
                   .getBytes(java.nio.charset.StandardCharsets.UTF_8));
 
-      new TransactionTemplate(transactionManager)
-          .execute(
-              status -> {
-                messagingService.publishBookingMessage(responseId);
-                status.setRollbackOnly();
-                return null;
-              });
+      // Claim và ACK thật; cố ý không mark để mô phỏng crash ACK-trước-completion.
+      var claimed = messagingService.claimBookingMessages(1, Duration.ofMinutes(2)).getFirst();
+      var envelope =
+          context
+              .getBean(com.flashticket.booking_service.mapper.OutboxMessageMapper.class)
+              .toEnvelope(
+                  claimed, com.flashticket.booking_service.dto.message.PaymentDecision.class);
+      var correlation =
+          new org.springframework.amqp.rabbit.connection.CorrelationData(
+              UUID.randomUUID().toString());
+      var properties = new org.springframework.amqp.core.MessageProperties();
+      properties.setMessageId(claimed.getMessageId().toString());
+      var outgoing = relayRabbitTemplate.getMessageConverter().toMessage(envelope, properties);
+      relayRabbitTemplate.send(RELAY_EXCHANGE, claimed.getMessageType(), outgoing, correlation);
+      assertThat(correlation.getFuture().get(5, TimeUnit.SECONDS).ack()).isTrue();
+      jdbc.update(
+          "update booking_schema.tbl_outbox_messages set next_attempt_at=clock_timestamp()-interval '1 second' where message_id=?",
+          responseId);
       var first = relayRabbitTemplate.receive(RELAY_QUEUE, 5000);
       assertThat(
               jdbc.queryForObject(
@@ -5086,7 +5361,7 @@ class BookingPersistenceIT {
                   Boolean.class,
                   responseId))
           .isTrue();
-      messagingService.publishBookingMessage(responseId);
+      outboxWorker().publishDueBookingMessages();
       var second = relayRabbitTemplate.receive(RELAY_QUEUE, 5000);
       assertThat(first).isNotNull();
       assertThat(second).isNotNull();
@@ -5145,13 +5420,13 @@ class BookingPersistenceIT {
                   .getBytes(java.nio.charset.StandardCharsets.UTF_8));
 
       try (var executor = Executors.newFixedThreadPool(2)) {
-        var first = executor.submit(() -> messagingService.publishBookingMessage(responseId));
-        var second = executor.submit(() -> messagingService.publishBookingMessage(responseId));
+        var first = executor.submit(() -> outboxWorker().publishDueBookingMessages());
+        var second = executor.submit(() -> outboxWorker().publishDueBookingMessages());
         first.get(15, TimeUnit.SECONDS);
         second.get(15, TimeUnit.SECONDS);
       }
       assertThat(relayRabbitTemplate.receive(RELAY_QUEUE, 5000)).isNotNull();
-      messagingService.publishBookingMessage(responseId);
+      outboxWorker().publishDueBookingMessages();
       assertThat(relayRabbitTemplate.receive(RELAY_QUEUE, 200)).isNull();
       assertThat(
               jdbc.queryForObject(
@@ -5255,13 +5530,7 @@ class BookingPersistenceIT {
                             Integer.class,
                             responseId)
                         == 1);
-        var worker =
-            new com.flashticket.booking_service.messaging.BookingOutboxWorker(
-                context.getBean(
-                    com.flashticket.booking_service.messaging.repository.OutboxMessageRepository
-                        .class),
-                messagingService);
-        org.springframework.test.util.ReflectionTestUtils.setField(worker, "batchSize", 20);
+        var worker = outboxWorker();
         worker.publishDueBookingMessages();
         var received = relayRabbitTemplate.receive(RELAY_QUEUE, 5000);
         assertThat(received).isNotNull();
@@ -6908,10 +7177,7 @@ class BookingPersistenceIT {
                     .containsExactly(expectedIds.getFirst());
                 status.setRollbackOnly();
               });
-      var worker =
-          new com.flashticket.booking_service.messaging.BookingOutboxWorker(
-              outboxRepository, messagingService);
-      org.springframework.test.util.ReflectionTestUtils.setField(worker, "batchSize", 20);
+      var worker = outboxWorker();
       worker.publishDueBookingMessages();
       var types = new HashSet<String>();
       for (int i = 0; i < 2; i++) {
@@ -6948,12 +7214,26 @@ class BookingPersistenceIT {
       jdbc.update(
           "update booking_schema.tbl_outbox_messages set published_at=null,next_attempt_at=now()-interval '1 second' where message_id=?",
           responseId);
-      new TransactionTemplate(transactionManager)
-          .executeWithoutResult(
-              status -> {
-                messagingService.publishBookingMessage(responseId);
-                status.setRollbackOnly();
-              });
+      var claimed = messagingService.claimBookingMessages(1, Duration.ofMinutes(2)).getFirst();
+      var replayEnvelope =
+          context
+              .getBean(com.flashticket.booking_service.mapper.OutboxMessageMapper.class)
+              .toEnvelope(
+                  claimed, com.flashticket.booking_service.dto.message.OrderCompleted.class);
+      var replayCorrelation =
+          new org.springframework.amqp.rabbit.connection.CorrelationData(
+              UUID.randomUUID().toString());
+      var replayProperties = new org.springframework.amqp.core.MessageProperties();
+      replayProperties.setMessageId(responseId.toString());
+      relayRabbitTemplate.send(
+          RELAY_EXCHANGE,
+          claimed.getMessageType(),
+          relayRabbitTemplate.getMessageConverter().toMessage(replayEnvelope, replayProperties),
+          replayCorrelation);
+      assertThat(replayCorrelation.getFuture().get(5, TimeUnit.SECONDS).ack()).isTrue();
+      jdbc.update(
+          "update booking_schema.tbl_outbox_messages set next_attempt_at=clock_timestamp()-interval '1 second' where message_id=?",
+          responseId);
       var first = relayRabbitTemplate.receive(RELAY_QUEUE, 10000);
       assertThat(first).isNotNull();
       assertThat(
@@ -6962,7 +7242,7 @@ class BookingPersistenceIT {
                   java.sql.Timestamp.class,
                   responseId))
           .isNull();
-      messagingService.publishBookingMessage(responseId);
+      outboxWorker().publishDueBookingMessages();
       var second = relayRabbitTemplate.receive(RELAY_QUEUE, 10000);
       assertThat(second).isNotNull();
       assertThat(second.getMessageProperties().getMessageId())
@@ -6981,12 +7261,12 @@ class BookingPersistenceIT {
         jdbc.update(
             "update booking_schema.tbl_outbox_messages set published_at=null,next_attempt_at=now()-interval '1 second' where message_id=?",
             responseId);
-        messagingService.publishBookingMessage(responseId);
+        outboxWorker().publishDueBookingMessages();
         var pending =
             jdbc.queryForMap(
                 "select * from booking_schema.tbl_outbox_messages where message_id=?", responseId);
         assertThat(pending.get("published_at")).isNull();
-        assertThat(pending.get("attempts")).isEqualTo(1);
+        assertThat(pending.get("attempts")).isEqualTo(4);
         assertThat(pending.get("last_error_code")).isEqualTo("MESSAGE_PUBLISH_FAILED");
         assertThat(relayRabbitTemplate.receive(RELAY_QUEUE)).isNull();
       } finally {
@@ -6995,7 +7275,7 @@ class BookingPersistenceIT {
       jdbc.update(
           "update booking_schema.tbl_outbox_messages set next_attempt_at=now()-interval '1 second' where message_id=?",
           responseId);
-      messagingService.publishBookingMessage(responseId);
+      outboxWorker().publishDueBookingMessages();
       var retry = relayRabbitTemplate.receive(RELAY_QUEUE, 10000);
       assertThat(retry).isNotNull();
       assertThat(retry.getMessageProperties().getMessageId()).isEqualTo(responseId.toString());

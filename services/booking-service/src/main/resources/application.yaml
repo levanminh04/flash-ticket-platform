@@ -48,6 +48,8 @@ booking:
     enabled: true
     poll-interval: ${BOOKING_OUTBOX_POLL_INTERVAL:PT2S}
     batch-size: ${BOOKING_OUTBOX_BATCH_SIZE:20}
+    wave-size: ${BOOKING_OUTBOX_WAVE_SIZE:16}
+    claim-lease: ${BOOKING_OUTBOX_CLAIM_LEASE:PT2M}
     confirm-timeout: PT5S
     retry-delay: PT5S
   reservation:

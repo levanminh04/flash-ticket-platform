@@ -11,7 +11,6 @@ import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
 import lombok.RequiredArgsConstructor;
-import org.springframework.data.domain.PageRequest;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
@@ -54,8 +53,7 @@ public class MessagingServiceImpl implements MessagingService {
   public List<OutboxMessage> claimOutbox(Instant now, Instant leaseUntil, int limit) {
     if (!leaseUntil.isAfter(now) || limit < 1)
       throw new IllegalArgumentException("Invalid outbox claim");
-    var messages =
-        outboxMessageRepository.findDueForUpdate(now, PageRequest.of(0, Math.min(limit, 100)));
+    var messages = outboxMessageRepository.findDueForClaim(now, Math.min(limit, 100));
     for (var message : messages) {
       message.setAttempts(Math.addExact(message.getAttempts(), 1));
       message.setNextAttemptAt(leaseUntil);

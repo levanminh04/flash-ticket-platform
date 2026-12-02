@@ -74,12 +74,12 @@ public class PaymentSagaServiceImpl implements PaymentSagaService {
   @Transactional
   public void recordPaymentDecision(Envelope<PaymentDecision> incomingEnvelope) {
     var decision = incomingEnvelope.data();
-    var observedSnapshot =
+    var observedEventId =
         snapshots
-            .findById(decision.orderId())
+            .findEventIdByOrderId(decision.orderId())
             .orElseThrow(
                 () -> new ContractValidationException("orderId", "PAYMENT_SNAPSHOT_NOT_FOUND"));
-    var eventMarker = finance.findForUpdateByEventId(observedSnapshot.getEventId());
+    var eventMarker = finance.findForProcessingByEventId(observedEventId);
     var snapshot =
         snapshots
             .findForUpdateByOrderId(decision.orderId())
@@ -138,8 +138,8 @@ public class PaymentSagaServiceImpl implements PaymentSagaService {
   @Transactional
   public void recordIssuanceResult(Envelope<IssuanceResult> incomingEnvelope) {
     var result = incomingEnvelope.data();
-    var observedSnapshot = snapshots.findById(result.orderId()).orElseThrow();
-    var eventMarker = finance.findForUpdateByEventId(observedSnapshot.getEventId());
+    var observedEventId = snapshots.findEventIdByOrderId(result.orderId()).orElseThrow();
+    var eventMarker = finance.findForProcessingByEventId(observedEventId);
     var snapshot = snapshots.findForUpdateByOrderId(result.orderId()).orElseThrow();
     var saga = paymentSagaRepository.findForUpdateByOrderId(result.orderId()).orElseThrow();
     var confirmation = confirmations.findById(result.orderId()).orElseThrow();
@@ -220,12 +220,12 @@ public class PaymentSagaServiceImpl implements PaymentSagaService {
   @Transactional
   public void recordOrderCompleted(Envelope<OrderCompleted> incomingEnvelope) {
     var result = incomingEnvelope.data();
-    var observedSnapshot =
+    var observedEventId =
         snapshots
-            .findById(result.orderId())
+            .findEventIdByOrderId(result.orderId())
             .orElseThrow(
                 () -> new ContractValidationException("orderId", "PAYMENT_SNAPSHOT_NOT_FOUND"));
-    var eventMarker = finance.findForUpdateByEventId(observedSnapshot.getEventId());
+    var eventMarker = finance.findForProcessingByEventId(observedEventId);
     var snapshot =
         snapshots
             .findForUpdateByOrderId(result.orderId())
@@ -326,7 +326,7 @@ public class PaymentSagaServiceImpl implements PaymentSagaService {
     // Entity snapshot có inverse one-to-one Saga; chỉ lấy scalar trước finance/snapshot lock
     // để không hydrate Saga với version cũ trong lúc worker khác đang commit.
     var observedEventId = snapshots.findEventIdByOrderId(orderId).orElseThrow();
-    var eventMarker = finance.findForUpdateByEventId(observedEventId);
+    var eventMarker = finance.findForProcessingByEventId(observedEventId);
     var snapshot = snapshots.findForUpdateByOrderId(orderId).orElseThrow();
     var saga = paymentSagaRepository.findForUpdateByOrderId(orderId).orElseThrow();
     if ((saga.getState() != PaymentSagaState.WAITING_BOOKING

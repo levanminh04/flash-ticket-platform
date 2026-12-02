@@ -121,6 +121,7 @@ ticket:
     failed-result-routing-key: ${TICKET_FAILED_RESULT_ROUTING_KEY:ticket.issuance-result.v1}
   outbox:
     batch-size: ${TICKET_OUTBOX_BATCH_SIZE:20}
+    wave-size: ${TICKET_OUTBOX_WAVE_SIZE:16}
     poll-delay: ${TICKET_OUTBOX_POLL_DELAY:1s}
     confirm-timeout: ${TICKET_OUTBOX_CONFIRM_TIMEOUT:5s}
     claim-lease: ${TICKET_OUTBOX_CLAIM_LEASE:30s}
