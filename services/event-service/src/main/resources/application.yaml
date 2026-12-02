@@ -5,6 +5,13 @@ server:
     max-swallow-size: ${EVENT_IMAGES_MAX_REQUEST_BYTES:6291456}B
   port: ${EVENT_SERVICE_PORT:8086}
 
+cache:
+  invalidation-outbox:
+    worker-enabled: ${EVENT_CACHE_INVALIDATION_WORKER_ENABLED:true}
+    poll-interval: ${EVENT_CACHE_INVALIDATION_POLL_INTERVAL:PT0.2S}
+    batch-size: ${EVENT_CACHE_INVALIDATION_BATCH_SIZE:20}
+    claim-lease: ${EVENT_CACHE_INVALIDATION_CLAIM_LEASE:PT30S}
+
 spring:
   application:
     name: event-service

@@ -2,6 +2,7 @@ package com.flashticket.event_service.application;
 
 import com.flashticket.event_service.api.EventViews;
 import com.flashticket.event_service.application.event.PublicEventDataChangedEvent;
+import com.flashticket.event_service.cache.CacheInvalidationOutbox;
 import com.flashticket.event_service.redis.service.RedisService;
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.math.BigDecimal;
@@ -26,6 +27,7 @@ public class EventPublicCacheService {
   private final EventService eventService;
   private final RedisService redisService;
   private final JsonMapper jsonMapper;
+  private final CacheInvalidationOutbox cacheInvalidationOutbox;
 
   @Value("${event.public-cache.enabled:true}")
   private boolean enabled;
@@ -52,10 +54,14 @@ public class EventPublicCacheService {
       value = "EI_EXPOSE_REP2",
       justification = "Shares Spring-managed services and JsonMapper without exposing them.")
   public EventPublicCacheService(
-      EventService eventService, RedisService redisService, JsonMapper jsonMapper) {
+      EventService eventService,
+      RedisService redisService,
+      JsonMapper jsonMapper,
+      CacheInvalidationOutbox cacheInvalidationOutbox) {
     this.eventService = eventService;
     this.redisService = redisService;
     this.jsonMapper = jsonMapper;
+    this.cacheInvalidationOutbox = cacheInvalidationOutbox;
   }
 
   public EventViews.Page<?> listPublic(
@@ -375,20 +381,9 @@ public class EventPublicCacheService {
     }
   }
 
-  @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT, fallbackExecution = false)
-  public void invalidateAfterCommit(PublicEventDataChangedEvent event) {
-    invalidatePublicCache();
-  }
-
-  public void invalidatePublicCache() {
+  @TransactionalEventListener(phase = TransactionPhase.BEFORE_COMMIT, fallbackExecution = false)
+  public void enqueuePublicCacheInvalidation(PublicEventDataChangedEvent event) {
     if (!enabled) return;
-    try {
-      redisService.set(keyPrefix + "generation", UUID.randomUUID().toString());
-    } catch (DataAccessException exception) {
-      // DB đã commit; Redis lỗi không thể rollback nghiệp vụ, payload còn TTL dự phòng.
-      log.warn(
-          "Event public cache operation=invalidate errorType={}",
-          exception.getClass().getSimpleName());
-    }
+    cacheInvalidationOutbox.enqueue(List.of(keyPrefix + "generation"));
   }
 }

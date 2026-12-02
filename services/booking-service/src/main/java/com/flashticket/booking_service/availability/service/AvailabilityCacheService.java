@@ -1,9 +1,11 @@
 package com.flashticket.booking_service.availability.service;
 
 import com.flashticket.booking_service.availability.event.AvailabilityChangedEvent;
+import com.flashticket.booking_service.cache.CacheInvalidationOutbox;
 import com.flashticket.booking_service.dto.response.Availability;
 import com.flashticket.booking_service.redis.service.RedisService;
 import java.time.Duration;
+import java.util.List;
 import java.util.UUID;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -22,6 +24,7 @@ public class AvailabilityCacheService {
   private final AvailabilityService availabilityService;
   private final RedisService redisService;
   private final JsonMapper jsonMapper;
+  private final CacheInvalidationOutbox cacheInvalidationOutbox;
 
   @Value("${booking.availability-cache.ttl:PT2S}")
   private Duration cacheTtl;
@@ -84,18 +87,9 @@ public class AvailabilityCacheService {
     return availability;
   }
 
-  @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT, fallbackExecution = false)
-  public void invalidateAvailabilityCache(AvailabilityChangedEvent event) {
-    try {
-      // Inventory đã commit; đổi namespace để GET mới không dùng JSON của reader cũ.
-      redisService.set(
-          keyPrefix + event.getEventId() + ":generation", UUID.randomUUID().toString());
-    } catch (DataAccessException exception) {
-      // DB đã commit; lỗi Redis không thể rollback inventory, TTL là dự phòng hiện tại.
-      log.warn(
-          "Availability cache operation=invalidate eventId={} errorType={}",
-          event.getEventId(),
-          exception.getClass().getSimpleName());
-    }
+  @TransactionalEventListener(phase = TransactionPhase.BEFORE_COMMIT, fallbackExecution = false)
+  public void enqueueAvailabilityInvalidation(AvailabilityChangedEvent event) {
+    // Nghĩa vụ đổi namespace phải commit/rollback cùng inventory; Redis chạy ở worker.
+    cacheInvalidationOutbox.enqueue(List.of(keyPrefix + event.getEventId() + ":generation"));
   }
 }

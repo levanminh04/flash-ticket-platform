@@ -1,6 +1,13 @@
 server:
   port: ${PAYMENT_SERVICE_PORT:8083}
 
+cache:
+  invalidation-outbox:
+    worker-enabled: ${PAYMENT_CACHE_INVALIDATION_WORKER_ENABLED:true}
+    poll-interval: ${PAYMENT_CACHE_INVALIDATION_POLL_INTERVAL:PT0.2S}
+    batch-size: ${PAYMENT_CACHE_INVALIDATION_BATCH_SIZE:20}
+    claim-lease: ${PAYMENT_CACHE_INVALIDATION_CLAIM_LEASE:PT30S}
+
 spring:
   application:
     name: payment-service

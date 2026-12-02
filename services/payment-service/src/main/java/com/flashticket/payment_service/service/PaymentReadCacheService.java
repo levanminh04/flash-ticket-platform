@@ -1,11 +1,13 @@
 package com.flashticket.payment_service.service;
 
+import com.flashticket.payment_service.cache.CacheInvalidationOutbox;
 import com.flashticket.payment_service.dto.response.*;
 import com.flashticket.payment_service.entity.enums.RefundState;
 import com.flashticket.payment_service.event.*;
 import com.flashticket.payment_service.redis.service.RedisService;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Base64;
 import java.util.UUID;
 import lombok.RequiredArgsConstructor;
@@ -27,6 +29,7 @@ public class PaymentReadCacheService {
   private final FinanceService financeService;
   private final RedisService redisService;
   private final JsonMapper jsonMapper;
+  private final CacheInvalidationOutbox cacheInvalidationOutbox;
 
   @Value("${payment.read-cache.key-prefix:flash-ticket:dev:payment:client-read:v1:}")
   private String keyPrefix;
@@ -253,44 +256,37 @@ public class PaymentReadCacheService {
     return response;
   }
 
-  @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT, fallbackExecution = false)
-  public void invalidatePaymentCaches(PaymentChangedEvent event) {
+  @TransactionalEventListener(phase = TransactionPhase.BEFORE_COMMIT, fallbackExecution = false)
+  public void enqueuePaymentInvalidation(PaymentChangedEvent event) {
+    var generationKeys = new ArrayList<String>();
     if (paymentStatusTtl.isPositive())
-      invalidateGeneration(keyPrefix + "order:" + event.getOrderId() + ":generation");
+      generationKeys.add(keyPrefix + "order:" + event.getOrderId() + ":generation");
     if (reconciliationTtl.isPositive())
-      invalidateGeneration(
-          keyPrefix + "event:" + event.getEventId() + ":reconciliation:generation");
+      generationKeys.add(keyPrefix + "event:" + event.getEventId() + ":reconciliation:generation");
+    cacheInvalidationOutbox.enqueue(generationKeys);
   }
 
-  @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT, fallbackExecution = false)
-  public void invalidateRefundCaches(RefundChangedEvent event) {
+  @TransactionalEventListener(phase = TransactionPhase.BEFORE_COMMIT, fallbackExecution = false)
+  public void enqueueRefundInvalidation(RefundChangedEvent event) {
+    var generationKeys = new ArrayList<String>();
     if (paymentStatusTtl.isPositive())
-      invalidateGeneration(keyPrefix + "order:" + event.getOrderId() + ":generation");
-    if (refundListTtl.isPositive()) invalidateGeneration(keyPrefix + "refunds:generation");
+      generationKeys.add(keyPrefix + "order:" + event.getOrderId() + ":generation");
+    if (refundListTtl.isPositive()) generationKeys.add(keyPrefix + "refunds:generation");
     if (refundProgressTtl.isPositive())
-      invalidateGeneration(
-          keyPrefix + "event:" + event.getEventId() + ":refund-progress:generation");
+      generationKeys.add(keyPrefix + "event:" + event.getEventId() + ":refund-progress:generation");
     if (reconciliationTtl.isPositive())
-      invalidateGeneration(
-          keyPrefix + "event:" + event.getEventId() + ":reconciliation:generation");
+      generationKeys.add(keyPrefix + "event:" + event.getEventId() + ":reconciliation:generation");
+    // Một event tạo một job cho đủ targets; không catch lỗi ghi job trước commit.
+    cacheInvalidationOutbox.enqueue(generationKeys);
   }
 
-  @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT, fallbackExecution = false)
-  public void invalidateEventCaches(EventPaymentChangedEvent event) {
+  @TransactionalEventListener(phase = TransactionPhase.BEFORE_COMMIT, fallbackExecution = false)
+  public void enqueueEventInvalidation(EventPaymentChangedEvent event) {
+    var generationKeys = new ArrayList<String>();
     if (refundProgressTtl.isPositive())
-      invalidateGeneration(
-          keyPrefix + "event:" + event.getEventId() + ":refund-progress:generation");
+      generationKeys.add(keyPrefix + "event:" + event.getEventId() + ":refund-progress:generation");
     if (reconciliationTtl.isPositive())
-      invalidateGeneration(
-          keyPrefix + "event:" + event.getEventId() + ":reconciliation:generation");
-  }
-
-  private void invalidateGeneration(String generationKey) {
-    try {
-      // Mỗi target bắt lỗi riêng: một key lỗi không bỏ các namespace còn lại sau commit.
-      redisService.set(generationKey, UUID.randomUUID().toString());
-    } catch (DataAccessException ex) {
-      log.warn("Payment cache invalidation unavailable: {}", ex.getClass().getSimpleName());
-    }
+      generationKeys.add(keyPrefix + "event:" + event.getEventId() + ":reconciliation:generation");
+    cacheInvalidationOutbox.enqueue(generationKeys);
   }
 }

@@ -1,19 +1,26 @@
 package com.flashticket.event_service.application;
 
 import com.flashticket.event_service.api.EventViews;
+import com.flashticket.event_service.application.event.PublicEventDataChangedEvent;
 import com.flashticket.event_service.integration.EventImageStorage;
 import com.flashticket.event_service.persistence.EventRepository;
 import com.flashticket.event_service.web.EventProblem;
 import java.net.URI;
 import java.util.UUID;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.annotation.Propagation;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.multipart.MultipartFile;
 
 @Service
 public class VenueService {
   private final EventRepository repository;
   private final EventImageStorage storage;
-  private final EventPublicCacheService publicCacheService;
+  private final TransactionTemplate transactionTemplate;
+  private final ApplicationEventPublisher eventPublisher;
 
   @edu.umd.cs.findbugs.annotations.SuppressFBWarnings(
       value = "EI_EXPOSE_REP2",
@@ -22,12 +29,15 @@ public class VenueService {
   public VenueService(
       EventRepository repository,
       EventImageStorage storage,
-      EventPublicCacheService publicCacheService) {
+      PlatformTransactionManager transactionManager,
+      ApplicationEventPublisher eventPublisher) {
     this.repository = repository;
     this.storage = storage;
-    this.publicCacheService = publicCacheService;
+    this.transactionTemplate = new TransactionTemplate(transactionManager);
+    this.eventPublisher = eventPublisher;
   }
 
+  @Transactional(propagation = Propagation.NEVER)
   public EventViews.Venue create(
       String name, String address, String description, String googleMapsUrl, MultipartFile image) {
     UUID id = UUID.randomUUID();
@@ -35,14 +45,19 @@ public class VenueService {
     String cleanAddress = requiredText(address, 500, "address");
     String cleanDescription = text(description, 2000, "description");
     String cleanMapsUrl = mapsUrl(googleMapsUrl);
-    var createdVenue =
-        repository.createVenue(
-            id, cleanName, cleanAddress, cleanDescription, cleanMapsUrl, upload(id, image));
-    // JDBC đã autocommit; không giữ transaction trong lúc upload hoặc gọi Redis.
-    publicCacheService.invalidatePublicCache();
-    return createdVenue;
+    // Upload hoàn tất trước khi mượn connection cho TX SQL + cache job.
+    String imageReference = upload(id, image);
+    return transactionTemplate.execute(
+        status -> {
+          var createdVenue =
+              repository.createVenue(
+                  id, cleanName, cleanAddress, cleanDescription, cleanMapsUrl, imageReference);
+          eventPublisher.publishEvent(new PublicEventDataChangedEvent());
+          return createdVenue;
+        });
   }
 
+  @Transactional(propagation = Propagation.NEVER)
   public EventViews.Venue update(
       UUID id,
       String name,
@@ -55,13 +70,18 @@ public class VenueService {
     String cleanDescription = text(description, 2000, "description");
     String cleanMapsUrl = mapsUrl(googleMapsUrl);
     if (image != null && !repository.venueExists(id)) throw missing();
-    var updatedVenue =
-        repository
-            .updateVenue(
-                id, cleanName, cleanAddress, cleanDescription, cleanMapsUrl, upload(id, image))
-            .orElseThrow(VenueService::missing);
-    publicCacheService.invalidatePublicCache();
-    return updatedVenue;
+    String imageReference = upload(id, image);
+    return transactionTemplate.execute(
+        status -> {
+          var updatedVenue =
+              repository
+                  .updateVenue(
+                      id, cleanName, cleanAddress, cleanDescription, cleanMapsUrl, imageReference)
+                  .orElseThrow(VenueService::missing);
+          // BEFORE_COMMIT ghi job trong chính TX JDBC/JPA này, không SQL autocommit → job riêng.
+          eventPublisher.publishEvent(new PublicEventDataChangedEvent());
+          return updatedVenue;
+        });
   }
 
   private String upload(UUID id, MultipartFile image) {

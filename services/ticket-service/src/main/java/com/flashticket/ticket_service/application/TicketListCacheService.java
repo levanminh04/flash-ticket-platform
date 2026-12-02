@@ -1,12 +1,14 @@
 package com.flashticket.ticket_service.application;
 
 import com.flashticket.ticket_service.application.event.BuyerTicketsChangedEvent;
+import com.flashticket.ticket_service.cache.CacheInvalidationOutbox;
 import com.flashticket.ticket_service.redis.service.RedisService;
 import com.flashticket.ticket_service.web.TicketOperations;
 import com.flashticket.ticket_service.web.TicketViews;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Base64;
+import java.util.List;
 import java.util.UUID;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -28,6 +30,7 @@ public class TicketListCacheService {
   private final TicketOperations operations;
   private final RedisService redisService;
   private final JsonMapper jsonMapper;
+  private final CacheInvalidationOutbox cacheInvalidationOutbox;
 
   @Value("${ticket.buyer-tickets-cache.ttl:PT10S}")
   private Duration cacheTtl;
@@ -94,21 +97,14 @@ public class TicketListCacheService {
     return tickets;
   }
 
-  @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT, fallbackExecution = false)
-  public void invalidateBuyerTicketsCache(BuyerTicketsChangedEvent event) {
+  @TransactionalEventListener(phase = TransactionPhase.BEFORE_COMMIT, fallbackExecution = false)
+  public void enqueueBuyerTicketsInvalidation(BuyerTicketsChangedEvent event) {
     if (cacheTtl.isZero() || cacheTtl.isNegative()) return;
     String buyerKey =
         keyPrefix
             + Base64.getUrlEncoder()
                 .withoutPadding()
                 .encodeToString(event.getBuyerSubject().getBytes(StandardCharsets.UTF_8));
-    try {
-      redisService.set(buyerKey + ":generation", UUID.randomUUID().toString());
-    } catch (DataAccessException exception) {
-      // DB đã commit; không báo như nghiệp vụ thất bại chỉ vì Redis không đổi được generation.
-      log.warn(
-          "Buyer tickets cache operation=invalidate errorType={}",
-          exception.getClass().getSimpleName());
-    }
+    cacheInvalidationOutbox.enqueue(List.of(buyerKey + ":generation"));
   }
 }
