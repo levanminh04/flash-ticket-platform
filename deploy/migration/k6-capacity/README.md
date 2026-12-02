@@ -47,3 +47,10 @@
 - Contract tests local kiểm YAML/Compose interpolation bằng inventory fake, resource budgets, seed guards và maintenance routing text. Không chạy datastore/Traefik, không xác nhận volume/digest/CA/ACL/network/data và không chứng minh production admission.
 - Ghi mốc vận hành thực ở evidence riêng chỉ sau khi chạy, có host/namespace/lệnh/exit/checkpoints và NOT RUN rõ. Không đưa secret/cookie/ACME key/business payload vào evidence.
 - Provider/SMTP campaign do phiên k6 chốt riêng. Không chạy load thật, fake IPN hoặc mass email từ task này. Infra ready không đồng nghĩa Saga/issued/completed đã nghiệm thu.
+
+## Bổ sung 02/12/2026: secondary workloads (không phải nhật ký migration)
+
+Quy trình riêng: [budget node, activation và rollback](secondary-workloads.md).
+Profile v2 giữ Booking HPA2–7/pool6/2; chỉ Assistant/User/Event dùng secondary placement.
+Ngân sách mỗi datastore là500m/3Gi, bao gồm system Pods; không áp tự động từ CD.
+Các mục lịch sử phía trên không phải bằng chứng rằng activation này đã chạy.

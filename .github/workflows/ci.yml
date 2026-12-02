@@ -84,6 +84,9 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/rollout-hooks-venv"
           "$RUNNER_TEMP/rollout-hooks-venv/bin/pip" install --disable-pip-version-check PyYAML==6.0.3
           "$RUNNER_TEMP/rollout-hooks-venv/bin/python" .github/scripts/test-k8s-rollout-hooks.py
+          "$RUNNER_TEMP/rollout-hooks-venv/bin/python" .github/scripts/test-k6-capacity-profile.py
+          "$RUNNER_TEMP/rollout-hooks-venv/bin/python" .github/scripts/test-datastore-pod-budget.py
+          "$RUNNER_TEMP/rollout-hooks-venv/bin/python" .github/scripts/test-secondary-workloads-activation.py
       - name: Workflow syntax
         run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12 -color=false
       - name: Kubernetes resource schemas
