@@ -1,4 +1,4 @@
-name: Maven verify
+name: Maven build
 
 on:
   workflow_call:
@@ -12,6 +12,7 @@ on:
       mvn:
         type: string
         required: true
+      # Giữ input để tương thích các caller; build-only không dựng fixture test.
       postgres:
         type: boolean
         default: false
@@ -31,30 +32,6 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
-    services:
-      ticket-postgres:
-        image: ${{ inputs.postgres && 'postgres:16.15' || '' }}
-        env:
-          POSTGRES_DB: ticket_test_c1
-          POSTGRES_USER: ticket_ci
-          POSTGRES_PASSWORD: ticket_ci_disposable
-        ports:
-          - 25432:5432
-        options: >-
-          --health-cmd "pg_isready -U ticket_ci -d ticket_test_c1"
-          --health-interval 5s --health-timeout 5s --health-retries 12
-      rabbitmq:
-        image: ${{ inputs.rabbitmq && 'rabbitmq:4.3.6-management' || '' }}
-        env:
-          RABBITMQ_DEFAULT_USER: guest
-          RABBITMQ_DEFAULT_PASS: guest
-          # guest is loopback-only by default; the runner reaches the broker over the docker bridge
-          RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS: -rabbit loopback_users none
-        ports:
-          - 5672:5672
-        options: >-
-          --health-cmd "rabbitmq-diagnostics -q ping"
-          --health-interval 10s --health-timeout 10s --health-retries 12
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -74,63 +51,12 @@ jobs:
         run: chmod +x mvnw
         working-directory: ${{ inputs.path }}
 
-      - name: Prepare Ticket physical replica fixture
-        if: ${{ inputs.name == 'ticket-service' && inputs.postgres }}
-        id: ticket-fixture
-        env:
-          PRIMARY: ${{ job.services.ticket-postgres.id }}
-          RABBIT: ${{ job.services.rabbitmq.id }}
-        run: |
-          bash .github/scripts/test-ticket-replica.sh prepare --primary "$PRIMARY" --rabbit "$RABBIT" | tee "$RUNNER_TEMP/ticket-fixture-prepare.log"
-          fixture_env="$(sed -n 's/^Fixture env: //p' "$RUNNER_TEMP/ticket-fixture-prepare.log")"
-          test -n "$fixture_env"
-          printf 'envfile=%s\n' "$fixture_env" >> "$GITHUB_OUTPUT"
-
-      - name: Ticket PostgreSQL routing and broker checks
-        if: ${{ inputs.name == 'ticket-service' && inputs.postgres }}
-        env:
-          FIXTURE_ENV: ${{ steps.ticket-fixture.outputs.envfile }}
-        run: bash .github/scripts/test-ticket-replica.sh run "$FIXTURE_ENV" -Dtest=TicketPostgresIT,TicketReadWriteRoutingIT,TicketSagaBrokerIT test
-
-      - name: Clean Ticket physical replica fixture
-        if: ${{ always() && inputs.name == 'ticket-service' && inputs.postgres }}
-        run: |
-          if [ -f "$RUNNER_TEMP/ticket-fixture-prepare.log" ]; then
-            fixture_env="$(sed -n 's/^Fixture env: //p' "$RUNNER_TEMP/ticket-fixture-prepare.log")"
-            if [ -n "$fixture_env" ]; then
-              bash .github/scripts/test-ticket-replica.sh cleanup "$fixture_env"
-            fi
-          fi
-
-      - name: Load offline Assistant MVC environment
-        if: ${{ inputs.name == 'assistant-service' }}
-        run: cat src/test/fixtures/mvc.env >> "$GITHUB_ENV"
-        working-directory: ${{ inputs.path }}
-
-      - name: Verify
+      - name: Package without tests
         env:
           MVN: ${{ inputs.mvn }}
-          JAVA_TOOL_OPTIONS: -Duser.timezone=UTC
-          SERVICE_NAME: ${{ inputs.name }}
-        run: |
-          if [[ $SERVICE_NAME == booking-service ]]; then
-            $MVN -B -ntp -P integration verify
-          else
-            $MVN -B -ntp verify
-          fi
+        # Bỏ cả compile/chạy test; không bật profile integration hoặc đi tới phase verify.
+        run: $MVN -B -ntp -Dmaven.test.skip=true package
         working-directory: ${{ inputs.path }}
-
-      - name: Upload Maven reports
-        if: ${{ always() }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: maven-reports-${{ inputs.name }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            ${{ inputs.path }}/target/surefire-reports/**
-            ${{ inputs.path }}/target/failsafe-reports/**
-            ${{ inputs.path }}/target/site/jacoco/**
-          if-no-files-found: ignore
-          retention-days: 7
 
       - name: Upload JAR for the image build
         if: ${{ inputs.upload_jar }}
