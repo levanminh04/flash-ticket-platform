@@ -9,6 +9,11 @@ import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 
 public interface EventFinanceSnapshotRepository extends JpaRepository<EventFinanceSnapshot, UUID> {
+  @Lock(LockModeType.PESSIMISTIC_READ)
+  @Query("select e from EventFinanceSnapshot e where e.eventId = :eventId")
+  java.util.Optional<EventFinanceSnapshot> findForProcessingByEventId(
+      @Param("eventId") UUID eventId);
+
   @Lock(LockModeType.PESSIMISTIC_WRITE)
   @Query("select e from EventFinanceSnapshot e where e.eventId = :eventId")
   java.util.Optional<EventFinanceSnapshot> findForUpdateByEventId(@Param("eventId") UUID eventId);

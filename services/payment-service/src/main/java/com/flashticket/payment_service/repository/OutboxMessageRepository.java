@@ -9,11 +9,20 @@ import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 
 public interface OutboxMessageRepository extends JpaRepository<OutboxMessage, UUID> {
-  @Lock(LockModeType.PESSIMISTIC_WRITE)
   @Query(
-      "select m from OutboxMessage m where m.publishedAt is null and m.nextAttemptAt <= :dueAt order by m.nextAttemptAt, m.messageId")
-  java.util.List<OutboxMessage> findDueForUpdate(
-      @Param("dueAt") java.time.Instant dueAt, org.springframework.data.domain.Pageable pageable);
+      value =
+          """
+      SELECT m.*
+      FROM payment_schema.tbl_outbox_messages AS m
+      WHERE m.published_at IS NULL
+        AND m.next_attempt_at <= :dueAt
+      ORDER BY m.next_attempt_at, m.message_id
+      LIMIT :limit
+      FOR UPDATE OF m SKIP LOCKED
+      """,
+      nativeQuery = true)
+  java.util.List<OutboxMessage> findDueForClaim(
+      @Param("dueAt") java.time.Instant dueAt, @Param("limit") int limit);
 
   @Lock(LockModeType.PESSIMISTIC_WRITE)
   @Query("select m from OutboxMessage m where m.messageId = :messageId")
