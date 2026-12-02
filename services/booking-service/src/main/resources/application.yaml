@@ -56,6 +56,13 @@ booking:
     hold-duration: PT15M
     lock-timeout: 5s
 
+cache:
+  invalidation-outbox:
+    worker-enabled: ${BOOKING_CACHE_INVALIDATION_WORKER_ENABLED:true}
+    poll-interval: ${BOOKING_CACHE_INVALIDATION_POLL_INTERVAL:PT0.2S}
+    batch-size: ${BOOKING_CACHE_INVALIDATION_BATCH_SIZE:20}
+    claim-lease: ${BOOKING_CACHE_INVALIDATION_CLAIM_LEASE:PT30S}
+
 spring:
   application:
     name: booking-service

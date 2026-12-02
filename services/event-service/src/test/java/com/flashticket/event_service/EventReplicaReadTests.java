@@ -55,7 +55,8 @@ import org.testcontainers.utility.MountableFile;
     properties = {
       "spring.autoconfigure.exclude=org.springframework.boot.amqp.autoconfigure.RabbitAutoConfiguration",
       "spring.jpa.hibernate.ddl-auto=none",
-      "event.outbox.enabled=false"
+      "event.outbox.enabled=false",
+      "cache.invalidation-outbox.worker-enabled=false"
     })
 @AutoConfigureMockMvc
 @Testcontainers
@@ -136,6 +137,7 @@ class EventReplicaReadTests {
               assertThat(redisTemplate.opsForValue().get(prefix + "generation")).isEqualTo(initial);
               return publishedId;
             });
+    drainCacheInvalidations();
     String publishedGeneration = redisTemplate.opsForValue().get(prefix + "generation");
     assertThat(publishedGeneration).isNotEqualTo(initial);
     var published = service.readAdmin(id);
@@ -151,15 +153,18 @@ class EventReplicaReadTests {
         });
     assertThat(service.readAdmin(id).status()).isEqualTo("PUBLISHED");
     cancellations.cancel(id, "admin", published.rowVersion(), false);
+    drainCacheInvalidations();
     String cancelledGeneration = redisTemplate.opsForValue().get(prefix + "generation");
     assertThat(cancelledGeneration).isNotEqualTo(publishedGeneration);
     cancellations.cancel(id, "admin", service.readAdmin(id).rowVersion(), false);
     assertThat(redisTemplate.opsForValue().get(prefix + "generation"))
         .isEqualTo(cancelledGeneration);
     UUID ownerId = createPublishedEvent("Organizer cancellation");
+    drainCacheInvalidations();
     String beforeOwnerCancel = redisTemplate.opsForValue().get(prefix + "generation");
     cancellations.cancel(
         ownerId, "owner-a", service.readAdmin(ownerId).rowVersion(), true, java.time.Instant.now());
+    drainCacheInvalidations();
     assertThat(redisTemplate.opsForValue().get(prefix + "generation"))
         .isNotEqualTo(beforeOwnerCancel);
     UUID reviewId = createPublishedEvent("Cancellation approval");
@@ -170,9 +175,11 @@ class EventReplicaReadTests {
             new CancellationCommands.Request(
                 service.readAdmin(reviewId).rowVersion(), "Fixture cancellation"),
             java.time.Instant.now());
+    drainCacheInvalidations();
     String beforeReview = redisTemplate.opsForValue().get(prefix + "generation");
     cancellations.review(
         requested.requestId(), "admin", service.readAdmin(reviewId).rowVersion(), true, null);
+    drainCacheInvalidations();
     assertThat(redisTemplate.opsForValue().get(prefix + "generation")).isNotEqualTo(beforeReview);
     assertThat(service.readAdmin(reviewId).status()).isEqualTo("CANCELLED");
   }
@@ -186,6 +193,7 @@ class EventReplicaReadTests {
     publicCacheService.homeDiscovery();
     publicCacheService.venues();
     String prefix = (String) ReflectionTestUtils.getField(publicCacheService, "keyPrefix");
+    drainCacheInvalidations();
     String previous = redisTemplate.opsForValue().get(prefix + "generation");
     doAnswer(
             invocation -> {
@@ -205,6 +213,7 @@ class EventReplicaReadTests {
         .when(redisService)
         .set(eq(prefix + "generation"), anyString());
     venues.update(VENUE, "Updated cache venue", null, null, null, null);
+    drainCacheInvalidations();
     assertThat(redisTemplate.opsForValue().get(prefix + "generation")).isNotEqualTo(previous);
     reset(redisService);
     awaitReplay();
@@ -231,6 +240,7 @@ class EventReplicaReadTests {
         .isInstanceOf(EventProblem.class);
     assertThat(redisTemplate.opsForValue().get(prefix + "generation")).isEqualTo(beforeFailure);
     venues.create("Created venue", "Address", null, null, null);
+    drainCacheInvalidations();
     assertThat(redisTemplate.opsForValue().get(prefix + "generation")).isNotEqualTo(beforeFailure);
   }
 
@@ -275,8 +285,27 @@ class EventReplicaReadTests {
           .isEqualTo(4);
       assertThat(venues.create("Redis failed venue", "Address", null, null, null).name())
           .isEqualTo("Redis failed venue");
+      var worker =
+          context.getBean(com.flashticket.event_service.cache.CacheInvalidationWorker.class);
+      Object target = org.springframework.test.util.AopTestUtils.getUltimateTargetObject(worker);
+      var executor =
+          (java.util.concurrent.ExecutorService)
+              org.springframework.test.util.ReflectionTestUtils.getField(target, "executor");
+      org.springframework.test.util.ReflectionTestUtils.setField(target, "workerEnabled", true);
+      try {
+        worker.dispatchInvalidations();
+        executor.submit(() -> {}).get(10, java.util.concurrent.TimeUnit.SECONDS);
+      } finally {
+        org.springframework.test.util.ReflectionTestUtils.setField(target, "workerEnabled", false);
+      }
+      assertThat(
+              jdbc.queryForObject(
+                  "SELECT count(*) FROM event_schema.tbl_cache_invalidation_jobs WHERE last_error_code='REDIS_UNAVAILABLE'",
+                  Long.class))
+          .isPositive();
     } finally {
       doCallRealMethod().when(redisService).set(eq(prefix + "generation"), anyString());
+      drainCacheInvalidations();
     }
   }
 
@@ -311,7 +340,11 @@ class EventReplicaReadTests {
       for (String mode : List.of("bypass", "miss", "hit")) {
         ReflectionTestUtils.setField(publicCacheService, "enabled", !mode.equals("bypass"));
         for (int warmup = 0; warmup < 20; warmup++) {
-          if (mode.equals("miss")) publicCacheService.invalidatePublicCache();
+          if (mode.equals("miss"))
+            redisService.set(
+                (String) ReflectionTestUtils.getField(publicCacheService, "keyPrefix")
+                    + "generation",
+                UUID.randomUUID().toString());
           operation.get();
         }
         Object expected = operation.get();
@@ -331,7 +364,11 @@ class EventReplicaReadTests {
         long[] timings = new long[100];
         long groupStarted = System.nanoTime();
         for (int sample = 0; sample < timings.length; sample++) {
-          if (mode.equals("miss")) publicCacheService.invalidatePublicCache();
+          if (mode.equals("miss"))
+            redisService.set(
+                (String) ReflectionTestUtils.getField(publicCacheService, "keyPrefix")
+                    + "generation",
+                UUID.randomUUID().toString());
           long started = System.nanoTime();
           Object actual = operation.get();
           timings[sample] = System.nanoTime() - started;
@@ -465,7 +502,16 @@ class EventReplicaReadTests {
       primary.copyFileToContainer(
           MountableFile.forHostPath(root.resolve("services/99-table-prefix.sql")),
           "/tmp/prefix.sql");
-      for (String file : List.of("/tmp/event.sql", "/tmp/prefix.sql")) {
+      try (var connection =
+              DriverManager.getConnection(primary.getJdbcUrl(), "bootstrap", "isolated-bootstrap");
+          var statement = connection.createStatement()) {
+        statement.execute("CREATE ROLE event_app NOLOGIN");
+      }
+      primary.copyFileToContainer(
+          MountableFile.forHostPath(
+              root.resolve("deploy/migration/cache-invalidation-outbox/event.sql")),
+          "/tmp/cache-outbox.sql");
+      for (String file : List.of("/tmp/event.sql", "/tmp/prefix.sql", "/tmp/cache-outbox.sql")) {
         var result =
             primary.execInContainer(
                 "psql", "-U", "bootstrap", "-d", "event_db", "-v", "ON_ERROR_STOP=1", "-f", file);
@@ -519,8 +565,41 @@ class EventReplicaReadTests {
     if (originalTimeZone != null) TimeZone.setDefault(originalTimeZone);
   }
 
+  private void drainCacheInvalidations() {
+    var worker = context.getBean(com.flashticket.event_service.cache.CacheInvalidationWorker.class);
+    Object target = org.springframework.test.util.AopTestUtils.getUltimateTargetObject(worker);
+    var executor =
+        (java.util.concurrent.ExecutorService)
+            org.springframework.test.util.ReflectionTestUtils.getField(target, "executor");
+    var writer =
+        new org.springframework.jdbc.core.JdbcTemplate(
+            context.getBean("writeDs", javax.sql.DataSource.class));
+    org.awaitility.Awaitility.await()
+        .atMost(java.time.Duration.ofSeconds(10))
+        .untilAsserted(
+            () -> {
+              org.springframework.test.util.ReflectionTestUtils.setField(
+                  target, "workerEnabled", true);
+              try {
+                worker.dispatchInvalidations();
+                // Barrier cùng executor: kiểm DB sau khi batch thật đã kết thúc, không dựa vào
+                // sleep.
+                executor.submit(() -> {}).get(10, java.util.concurrent.TimeUnit.SECONDS);
+              } finally {
+                org.springframework.test.util.ReflectionTestUtils.setField(
+                    target, "workerEnabled", false);
+              }
+              assertThat(
+                      writer.queryForObject(
+                          "select count(*) from event_schema.tbl_cache_invalidation_jobs",
+                          Long.class))
+                  .isZero();
+            });
+  }
+
   @BeforeEach
   void resetFixture() throws Exception {
+    drainCacheInvalidations();
     reset(events, requests, maps, redisService, jdbc);
     ReflectionTestUtils.setField(publicCacheService, "enabled", true);
     ReflectionTestUtils.setField(
@@ -536,7 +615,7 @@ class EventReplicaReadTests {
             DriverManager.getConnection(primary.getJdbcUrl(), "bootstrap", "isolated-bootstrap");
         var statement = connection.createStatement()) {
       statement.execute(
-          "TRUNCATE event_schema.tbl_events,event_schema.tbl_categories,event_schema.tbl_venues,event_schema.tbl_outbox_messages CASCADE");
+          "TRUNCATE event_schema.tbl_cache_invalidation_jobs,event_schema.tbl_events,event_schema.tbl_categories,event_schema.tbl_venues,event_schema.tbl_outbox_messages CASCADE");
       statement.execute(
           "INSERT INTO event_schema.tbl_venues(id,name,address) VALUES ('"
               + VENUE

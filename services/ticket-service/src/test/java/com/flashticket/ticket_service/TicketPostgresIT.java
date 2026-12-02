@@ -55,7 +55,7 @@ class TicketPostgresIT {
     if (schemaInitialized) return;
     // DB test sống qua nhiều lượt Maven; reset cả domain/bảng một lần cho mỗi JVM mới.
     jdbc.execute("DROP SCHEMA IF EXISTS ticket_schema CASCADE");
-    jdbc.execute("CREATE SCHEMA ticket_schema");
+    jdbc.execute("CREATE SCHEMA ticket_schema AUTHORIZATION ticket_owner");
     String ddl = Files.readString(Path.of("../../docs/architecture/data/postgres/40-ticket.sql"));
     ddl =
         ddl.replaceAll("(?m)^\\\\.*$", "")
@@ -80,6 +80,13 @@ class TicketPostgresIT {
           new org.springframework.core.io.ByteArrayResource(
               ddl.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
     }
+    jdbc.execute(
+        "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='ticket_app') THEN CREATE ROLE ticket_app NOLOGIN; END IF; END $$");
+    try (var connection = ds.getConnection()) {
+      org.springframework.jdbc.datasource.init.ScriptUtils.executeSqlScript(
+          connection,
+          new FileSystemResource("../../deploy/migration/cache-invalidation-outbox/ticket.sql"));
+    }
     schemaInitialized = true;
   }
 
@@ -91,7 +98,7 @@ class TicketPostgresIT {
   @BeforeEach
   void setup() throws Exception {
     jdbc.execute(
-        "TRUNCATE ticket_schema.tbl_checkin_attempts,ticket_schema.tbl_ticket_deliveries,ticket_schema.tbl_tickets,ticket_schema.tbl_issuances,ticket_schema.tbl_event_access_snapshots,ticket_schema.tbl_inbox_messages,ticket_schema.tbl_outbox_messages CASCADE");
+        "TRUNCATE ticket_schema.tbl_cache_invalidation_jobs,ticket_schema.tbl_checkin_attempts,ticket_schema.tbl_ticket_deliveries,ticket_schema.tbl_tickets,ticket_schema.tbl_issuances,ticket_schema.tbl_event_access_snapshots,ticket_schema.tbl_inbox_messages,ticket_schema.tbl_outbox_messages CASCADE");
     var ring = temp.resolve("ring.json");
     Files.writeString(
         ring, "{\"keys\":{\"v1\":\"" + Base64.getEncoder().encodeToString(new byte[32]) + "\"}}");

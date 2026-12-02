@@ -1,6 +1,6 @@
 package com.flashticket.event_service.application.event;
 
-/** Yêu cầu đổi generation public cache sau khi transaction ghi commit. */
+/** Ghi job cùng transaction nghiệp vụ; worker đổi generation public cache sau commit. */
 public final class PublicEventDataChangedEvent {
   public PublicEventDataChangedEvent() {}
 }

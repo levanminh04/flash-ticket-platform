@@ -87,7 +87,13 @@ class TicketLocalConfigurationTests {
         runner
             .withUserConfiguration(
                 com.flashticket.ticket_service.redis.service.RedisService.class,
-                com.flashticket.ticket_service.application.TicketListCacheService.class)
+                com.flashticket.ticket_service.application.TicketListCacheService.class,
+                com.flashticket.ticket_service.cache.CacheInvalidationOutbox.class)
+            .withBean(
+                com.flashticket.ticket_service.cache.CacheInvalidationJobRepository.class,
+                () ->
+                    org.mockito.Mockito.mock(
+                        com.flashticket.ticket_service.cache.CacheInvalidationJobRepository.class))
             .withBean(
                 com.flashticket.ticket_service.web.TicketOperations.class,
                 () ->

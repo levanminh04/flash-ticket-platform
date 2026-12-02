@@ -239,6 +239,9 @@ class BookingCacheExpiryIT {
             BuyerOrdersCacheService.class,
             SalesStatisticsCacheService.class,
             SalesSummaryCacheService.class)
+        .withBean(
+            com.flashticket.booking_service.cache.CacheInvalidationOutbox.class,
+            () -> mock(com.flashticket.booking_service.cache.CacheInvalidationOutbox.class))
         .withBean(RedisService.class, () -> redisService)
         .withBean(OrderService.class, () -> orderService)
         .withBean(AvailabilityService.class, () -> availabilityService)

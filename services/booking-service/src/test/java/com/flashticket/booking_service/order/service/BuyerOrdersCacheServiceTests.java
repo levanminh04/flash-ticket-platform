@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
+import com.flashticket.booking_service.cache.CacheInvalidationOutbox;
 import com.flashticket.booking_service.dto.response.OrderItemView;
 import com.flashticket.booking_service.dto.response.OrderPage;
 import com.flashticket.booking_service.dto.response.OrderView;
@@ -18,6 +19,7 @@ import java.time.Duration;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -36,6 +38,7 @@ class BuyerOrdersCacheServiceTests {
   private static final String BUYER_KEY = PREFIX + "YnV5ZXI";
   private static final Duration TTL = Duration.ofSeconds(10);
   @Mock OrderService orderService;
+  @Mock CacheInvalidationOutbox invalidations;
   @Mock StringRedisTemplate stringRedisTemplate;
   @Mock ValueOperations<String, String> values;
   JsonMapper jsonMapper;
@@ -69,7 +72,7 @@ class BuyerOrdersCacheServiceTests {
     jsonMapper = jsonMapper();
     cacheService =
         new BuyerOrdersCacheService(
-            orderService, new RedisService(stringRedisTemplate), jsonMapper);
+            orderService, new RedisService(stringRedisTemplate), jsonMapper, invalidations);
     ReflectionTestUtils.setField(cacheService, "cacheTtl", TTL);
     ReflectionTestUtils.setField(cacheService, "keyPrefix", PREFIX);
   }
@@ -153,7 +156,11 @@ class BuyerOrdersCacheServiceTests {
     cacheService.getOrders("buyer", OrderState.COMPLETED, 1, 5);
     cacheService.getOrders("other", null, 0, 10);
     clearInvocations(orderService);
-    cacheService.invalidateBuyerOrdersCache(new BuyerOrdersChangedEvent("buyer"));
+    cacheService.enqueueBuyerOrdersInvalidation(new BuyerOrdersChangedEvent("buyer"));
+    verify(invalidations).enqueue(List.of(BUYER_KEY + ":generation"));
+    assertThat(redis.get(BUYER_KEY + ":generation")).isEqualTo("old");
+    // Worker đổi token sau commit; enqueue riêng không được ghi Redis.
+    values.set(BUYER_KEY + ":generation", UUID.randomUUID().toString());
     assertThat(redis.get(BUYER_KEY + ":generation")).isNotEqualTo("old");
     assertThat(redis.get(otherKey + ":generation")).isEqualTo("other-generation");
     cacheService.getOrders("buyer", null, 0, 10);
@@ -191,7 +198,8 @@ class BuyerOrdersCacheServiceTests {
     when(orderService.getOrders("buyer", null, 0, 10))
         .thenAnswer(
             call -> {
-              cacheService.invalidateBuyerOrdersCache(new BuyerOrdersChangedEvent("buyer"));
+              // Worker có thể đổi namespace trong khi reader đang đọc DB.
+              values.set(BUYER_KEY + ":generation", UUID.randomUUID().toString());
               return orderPage;
             })
         .thenReturn(fresh);
@@ -239,12 +247,12 @@ class BuyerOrdersCacheServiceTests {
             eq(BUYER_KEY + ":data:initialized-by-other-request:state:ALL:page:0:size:10"),
             anyString(),
             eq(TTL));
-    doThrow(new RedisConnectionFailureException("test-only"))
-        .when(values)
-        .set(anyString(), anyString());
-    assertThatCode(
-            () -> cacheService.invalidateBuyerOrdersCache(new BuyerOrdersChangedEvent("buyer")))
-        .doesNotThrowAnyException();
+    var failure =
+        new org.springframework.dao.DataAccessResourceFailureException("outbox unavailable");
+    doThrow(failure).when(invalidations).enqueue(List.of(BUYER_KEY + ":generation"));
+    assertThatThrownBy(
+            () -> cacheService.enqueueBuyerOrdersInvalidation(new BuyerOrdersChangedEvent("buyer")))
+        .isSameAs(failure);
     reset(stringRedisTemplate, values);
     for (var ttl : List.of(Duration.ZERO, Duration.ofSeconds(-1))) {
       ReflectionTestUtils.setField(cacheService, "cacheTtl", ttl);

@@ -88,6 +88,15 @@ ssh ft84 'bash /opt/flash-ticket-app/operations/secondary-20261202-01/bundle/dep
 - Rollback quota không bị chặn bởi TCP backend probe trước phục hồi; sau đó vẫn phải kiểm health/API/cgroup thực. Nếu còn lỗi hoặc ownership conflict thì trạng thái `rollback-needs-input`, không báo thành công và không retry apply.
 - Checkpoint `phase=active` mới là activation qua kiểm chứng của controller. `prepared/preflight` không phải đã triển khai; `rolled-back` không phải activation. Không dùng checkpoint cũ khác epoch/source/inventory hoặc tự sửa snapshot để qua guard.
 
+## Admission CD và chẩn đoán cấu hình
+
+- CD kiểm v2 Assistant/User/Event dưới cùng global lock, trước Secret/apply/delete/set-last-applied/registry preparation. Không có checkpoint `active` → `SECONDARY_ACTIVATION_REQUIRED`; nhiều active → `SECONDARY_ACTIVATION_AMBIGUOUS`; không chọn operation tùy ý. Không chờ600s hoặc restore workload cũ khi chưa mutation.
+- Checkpoint mới ghi `clusterUID` (UID namespace kube-system), epoch đầy đủ, bindings10node và hashes. CD so profile checksum với frozen profile được bảo vệ; đối chiếu UID/IP/role/capacity/Ready/pressure/cordon, eligibility10node, limited-pool và Allocatable500m/3Gi của4datastore. Checkpoint cũ thiếu clusterUID không tự hợp lệ; không sửa tay checkpoint hay gắn label để vượt gate.
+- Directory operations/bundle0700, files0600, không symlink. Rollback/restore v2 dùng cùng admission; v1/baseline và non-secondary giữ epoch/contract cũ, không cần activation v2.
+- API hiện tại không xác minh lại hard CPU cgroup; active checkpoint là bằng chứng kiểm host trước đó của controller, không phải bằng chứng persistence mới. Không thêm SSH hoặc node mutation vào CD.
+- Booking10/4 dưới profile mới tiếp tục bị chặn trước apply, nhưng báo `CAPACITY_POOL_EXPECTED_TARGET` kèm service, key và expected6/2; không log actual/credential. Đồng bộ nguồn env-file/`ENV_BOOKING` phải được duyệt riêng, không gán env/CLI tạm hoặc patch Secret để né guard.
+- Giới hạn: workflow có thể đã ghi host env-file trước khi gọi deploy script; gate này chỉ bảo vệ mutation Kubernetes. Source fix chưa publish không sửa run CD hoặc production hiện tại.
+
 ## Kiểm thử, giới hạn runtime
 
 CI dùng venv PyYAML hiện có cho capacity/profile; node/activation dùng stdlib. Fixture kiểm real temp files/JSON Patch/checkpoint, thay riêng boundary systemctl/Docker/kubectl/SSH. Linux có hai test khóa thật (node-local và global deploy); Windows skip đúng hai test đó.

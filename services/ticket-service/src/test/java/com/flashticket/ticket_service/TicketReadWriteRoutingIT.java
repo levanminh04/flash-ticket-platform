@@ -78,6 +78,10 @@ class TicketReadWriteRoutingIT {
   @MockitoBean JwtDecoder decoder;
   @MockitoBean JavaMailSender mail;
   @MockitoBean RabbitTemplate rabbit;
+  // Không để scheduler gọi transaction-manager spy trong lúc test đang cấu hình stubbing.
+  // Các ca invalidation vẫn gọi dispatcher/worker thật một cách tường minh.
+  @MockitoBean org.springframework.scheduling.TaskScheduler taskScheduler;
+
   @TempDir Path temp;
   private TicketPostgresIT fixture;
   private final List<Map<String, Object>> observations = new ArrayList<>();
@@ -168,12 +172,47 @@ class TicketReadWriteRoutingIT {
   @DynamicPropertySource
   static void properties(DynamicPropertyRegistry registry) throws Exception {
     fixtureProperties().forEach((key, value) -> registry.add(key, () -> value));
+    registry.add("cache.invalidation-outbox.worker-enabled", () -> false);
+  }
+
+  private void drainCacheInvalidations() {
+    var worker =
+        context.getBean(com.flashticket.ticket_service.cache.CacheInvalidationWorker.class);
+    Object target = org.springframework.test.util.AopTestUtils.getUltimateTargetObject(worker);
+    var executor =
+        (java.util.concurrent.ExecutorService)
+            org.springframework.test.util.ReflectionTestUtils.getField(target, "executor");
+    var writer =
+        new org.springframework.jdbc.core.JdbcTemplate(
+            context.getBean("writeDs", javax.sql.DataSource.class));
+    org.awaitility.Awaitility.await()
+        .atMost(java.time.Duration.ofSeconds(10))
+        .untilAsserted(
+            () -> {
+              org.springframework.test.util.ReflectionTestUtils.setField(
+                  target, "workerEnabled", true);
+              try {
+                worker.dispatchInvalidations();
+                // Barrier cùng executor: kiểm DB sau khi batch thật đã kết thúc, không dựa vào
+                // sleep.
+                executor.submit(() -> {}).get(10, java.util.concurrent.TimeUnit.SECONDS);
+              } finally {
+                org.springframework.test.util.ReflectionTestUtils.setField(
+                    target, "workerEnabled", false);
+              }
+              assertThat(
+                      writer.queryForObject(
+                          "select count(*) from ticket_schema.tbl_cache_invalidation_jobs",
+                          Long.class))
+                  .isZero();
+            });
   }
 
   @BeforeEach
   void seedAndObserveTransactions() throws Exception {
     org.springframework.test.util.ReflectionTestUtils.setField(
         ticketListCacheService, "cacheTtl", Duration.ZERO);
+    drainCacheInvalidations();
     reset(redisService);
     fixture = new TicketPostgresIT();
     fixture.temp = temp;
@@ -462,6 +501,7 @@ class TicketReadWriteRoutingIT {
               verifyNoInteractions(redisService);
               return null;
             });
+    drainCacheInvalidations();
     verify(redisService).set(anyString(), anyString());
     clearInvocations(redisService);
     UUID ticketId =
@@ -483,6 +523,7 @@ class TicketReadWriteRoutingIT {
               verifyNoInteractions(redisService);
               return null;
             });
+    drainCacheInvalidations();
     verify(redisService).set(anyString(), anyString());
   }
 
@@ -583,7 +624,27 @@ class TicketReadWriteRoutingIT {
                 Integer.class,
                 ticketId))
         .isEqualTo(1);
+    var worker =
+        context.getBean(com.flashticket.ticket_service.cache.CacheInvalidationWorker.class);
+    Object target = org.springframework.test.util.AopTestUtils.getUltimateTargetObject(worker);
+    var executor =
+        (java.util.concurrent.ExecutorService)
+            org.springframework.test.util.ReflectionTestUtils.getField(target, "executor");
+    org.springframework.test.util.ReflectionTestUtils.setField(target, "workerEnabled", true);
+    try {
+      worker.dispatchInvalidations();
+      executor.submit(() -> {}).get(10, java.util.concurrent.TimeUnit.SECONDS);
+    } finally {
+      org.springframework.test.util.ReflectionTestUtils.setField(target, "workerEnabled", false);
+    }
     verify(redisService).set(anyString(), anyString());
+    assertThat(
+            TicketPostgresIT.jdbc.queryForObject(
+                "SELECT last_error_code FROM ticket_schema.tbl_cache_invalidation_jobs",
+                String.class))
+        .isEqualTo("REDIS_UNAVAILABLE");
+    reset(redisService);
+    drainCacheInvalidations();
   }
 
   @Test

@@ -76,6 +76,7 @@ class PaymentReadCacheIT {
   @DynamicPropertySource
   static void properties(DynamicPropertyRegistry registry) throws Exception {
     PaymentPostgresFixture.registerProperties(registry, true);
+    registry.add("cache.invalidation-outbox.worker-enabled", () -> false);
     registry.add("spring.data.redis.host", redis::getHost);
     registry.add("spring.data.redis.port", () -> redis.getMappedPort(6379));
     registry.add("spring.data.redis.username", () -> "");
@@ -91,8 +92,42 @@ class PaymentReadCacheIT {
     registry.add("payment.read-cache.reconciliation-ttl", () -> "PT30S");
   }
 
+  private void drainCacheInvalidations() {
+    var worker =
+        context.getBean(com.flashticket.payment_service.cache.CacheInvalidationWorker.class);
+    Object target = org.springframework.test.util.AopTestUtils.getUltimateTargetObject(worker);
+    var executor =
+        (java.util.concurrent.ExecutorService)
+            org.springframework.test.util.ReflectionTestUtils.getField(target, "executor");
+    var writer =
+        new org.springframework.jdbc.core.JdbcTemplate(
+            context.getBean("writeDs", javax.sql.DataSource.class));
+    org.awaitility.Awaitility.await()
+        .atMost(java.time.Duration.ofSeconds(10))
+        .untilAsserted(
+            () -> {
+              org.springframework.test.util.ReflectionTestUtils.setField(
+                  target, "workerEnabled", true);
+              try {
+                worker.dispatchInvalidations();
+                // Barrier cùng executor: kiểm DB sau khi batch thật đã kết thúc, không dựa vào
+                // sleep.
+                executor.submit(() -> {}).get(10, java.util.concurrent.TimeUnit.SECONDS);
+              } finally {
+                org.springframework.test.util.ReflectionTestUtils.setField(
+                    target, "workerEnabled", false);
+              }
+              assertThat(
+                      writer.queryForObject(
+                          "select count(*) from payment_schema.tbl_cache_invalidation_jobs",
+                          Long.class))
+                  .isZero();
+            });
+  }
+
   @BeforeEach
   void setUp() throws Exception {
+    drainCacheInvalidations();
     PaymentPostgresFixture.resetDatabase();
     reset(
         redisService,
@@ -134,6 +169,7 @@ class PaymentReadCacheIT {
           context.publishEvent(new PaymentChangedEvent(order, event));
           assertThat(redisService.get(key)).isEqualTo("initial");
         });
+    drainCacheInvalidations();
     var committed = redisService.get(key);
     assertThat(committed).isNotEqualTo("initial");
     assertThatCode(() -> UUID.fromString(committed)).doesNotThrowAnyException();
@@ -283,25 +319,32 @@ class PaymentReadCacheIT {
                     .path("data")
                     .toString(),
                 com.flashticket.payment_service.dto.response.PaymentStart.class);
+    drainCacheInvalidations();
     assertThat(redisService.get(key)).isNotEqualTo("before-create");
     assertThat(cache.getPayment(purchase.orderId(), null, "buyer-1").latestAttempt().attemptState())
         .isEqualTo(PaymentAttemptState.PENDING);
+    drainCacheInvalidations();
     var createdGeneration = redisService.get(key);
     payment.createPayment(
         new CreatePaymentRequest(purchase.orderId(), "127.0.0.1"),
         new MockHttpServletRequest(),
         "buyer-1",
         requestKey);
+    drainCacheInvalidations();
     assertThat(redisService.get(key)).isEqualTo(createdGeneration);
     assertThat(payment.handleIPN(Map.of())).contains("97");
+    drainCacheInvalidations();
     assertThat(redisService.get(key)).isEqualTo(createdGeneration);
     var ipn = PaymentPostgresFixture.signedIpn(attempt);
     assertThat(payment.handleIPN(ipn)).contains("00");
+    drainCacheInvalidations();
     assertThat(redisService.get(key)).isNotEqualTo(createdGeneration);
     assertThat(cache.getPayment(purchase.orderId(), null, "buyer-1").latestAttempt().attemptState())
         .isEqualTo(PaymentAttemptState.SUCCEEDED);
+    drainCacheInvalidations();
     var ipnGeneration = redisService.get(key);
     assertThat(payment.handleIPN(ipn)).contains("02");
+    drainCacheInvalidations();
     assertThat(redisService.get(key)).isEqualTo(ipnGeneration);
     var charge =
         context
@@ -327,14 +370,19 @@ class PaymentReadCacheIT {
                 Instant.now(),
                 PaymentDecisionOutcome.ACCEPTED,
                 charge));
+    drainCacheInvalidations();
     var beforeLedger = redisService.get(ledgerKey);
     context.getBean(PaymentSagaService.class).recordPaymentDecision(decision);
+    drainCacheInvalidations();
     assertThat(redisService.get(key)).isNotEqualTo(ipnGeneration);
+    drainCacheInvalidations();
     assertThat(redisService.get(ledgerKey)).isNotEqualTo(beforeLedger);
     assertThat(cache.getPayment(purchase.orderId(), null, "buyer-1").acceptedChargeId())
         .isEqualTo(charge);
+    drainCacheInvalidations();
     var decisionGeneration = redisService.get(key);
     context.getBean(PaymentSagaService.class).recordPaymentDecision(decision);
+    drainCacheInvalidations();
     assertThat(redisService.get(key)).isEqualTo(decisionGeneration);
   }
 
@@ -353,6 +401,7 @@ class PaymentReadCacheIT {
       cache.getPayment(order, null, "buyer-1");
       cache.getRefunds(RefundState.FAILED, 0, 1);
       var key = keyPrefix + "order:" + order + ":generation";
+      drainCacheInvalidations();
       var beforeCreate = redisService.get(key);
       var refund =
           tx.execute(
@@ -361,8 +410,10 @@ class PaymentReadCacheIT {
                       context.getBean(ChargeRepository.class).findById(chargeId).orElseThrow(),
                       RefundReason.EVENT_CANCELLED,
                       Instant.now()));
+      drainCacheInvalidations();
       assertThat(redisService.get(key)).isNotEqualTo(beforeCreate);
       assertThat(cache.getPayment(order, null, "buyer-1").refunds()).hasSize(1);
+      drainCacheInvalidations();
       var createdGeneration = redisService.get(key);
       tx.executeWithoutResult(
           status ->
@@ -370,6 +421,7 @@ class PaymentReadCacheIT {
                   context.getBean(ChargeRepository.class).findById(chargeId).orElseThrow(),
                   RefundReason.EVENT_CANCELLED,
                   Instant.now()));
+      drainCacheInvalidations();
       assertThat(redisService.get(key)).isEqualTo(createdGeneration);
       jdbc.update(
           "update payment_schema.tbl_refunds set state='FAILED' where id=?", refund.getId());
@@ -388,22 +440,28 @@ class PaymentReadCacheIT {
             .isEqualTo(RefundState.SUCCEEDED);
       } else {
         refunds.retryRefund(refund.getId());
+        drainCacheInvalidations();
         var retryGeneration = redisService.get(key);
         assertThat(retryGeneration).isNotEqualTo(createdGeneration);
         refunds.retryRefund(refund.getId());
+        drainCacheInvalidations();
         assertThat(redisService.get(key)).isEqualTo(retryGeneration);
         refunds.pollRefund(refund.getId());
+        drainCacheInvalidations();
         assertThat(redisService.get(key)).isNotEqualTo(retryGeneration);
       }
+      drainCacheInvalidations();
       PaymentPostgresFixture.awaitReplay();
       assertThat(cache.getRefunds(RefundState.FAILED, 0, 1).totalElements()).isZero();
       assertThat(cache.getPayment(order, null, "buyer-1").refunds().getFirst().state())
           .isEqualTo(RefundState.SUCCEEDED);
+      drainCacheInvalidations();
       var completed = redisService.get(key);
       if (manual)
         refunds.settleRefundManually(
             refund.getId(), new ManualSettlementRequest("manual-reference"), "admin");
       else refunds.sendRefund(refund.getId());
+      drainCacheInvalidations();
       assertThat(redisService.get(key)).isEqualTo(completed);
     }
     // Các nhánh Saga đều dùng ensureRefund; state guard replay không tạo refund lần hai.
@@ -491,6 +549,7 @@ class PaymentReadCacheIT {
             order);
         context.getBean(PaymentSagaService.class).recoverSaga(order);
       }
+      drainCacheInvalidations();
       assertThat(redisService.get(key)).as(reason).isNotEqualTo("before");
       assertThat(
               jdbc.queryForObject(
@@ -538,9 +597,12 @@ class PaymentReadCacheIT {
             null,
             cancellationData);
     refunds.recordEventCancellation(cancellation);
+    drainCacheInvalidations();
     assertThat(redisService.get(progressKey)).isNotEqualTo("before");
+    drainCacheInvalidations();
     var first = redisService.get(progressKey);
     refunds.recordEventCancellation(cancellation);
+    drainCacheInvalidations();
     assertThat(redisService.get(progressKey)).isEqualTo(first);
     var run =
         jdbc.queryForObject(
@@ -552,6 +614,7 @@ class PaymentReadCacheIT {
     PaymentPostgresFixture.psql(true, "select pg_wal_replay_pause()");
     try {
       refunds.selectEventRefundOrders(run, 1);
+      drainCacheInvalidations();
       assertThat(redisService.get(progressKey)).isNotEqualTo(first);
       // Đổi token không xóa replica lag: standby vẫn có thể trả snapshot cũ.
       assertThat(cache.getEventRefundProgress(event).selectedOrderCount()).isZero();
@@ -561,18 +624,23 @@ class PaymentReadCacheIT {
     }
     redisService.clear(progressKey);
     assertThat(cache.getEventRefundProgress(event).selectedOrderCount()).isEqualTo(1);
+    drainCacheInvalidations();
     var selected = redisService.get(progressKey);
     refunds.selectEventRefundOrders(run, 1); // Batch cuối rỗng sau một trang đầy.
+    drainCacheInvalidations();
     assertThat(redisService.get(progressKey)).isNotEqualTo(selected);
     PaymentPostgresFixture.awaitReplay();
     assertThat(cache.getEventRefundProgress(event).selectionComplete()).isTrue();
+    drainCacheInvalidations();
     var completeSelection = redisService.get(progressKey);
     refunds.selectEventRefundOrders(run, 1);
+    drainCacheInvalidations();
     assertThat(redisService.get(progressKey)).isEqualTo(completeSelection);
     var refund =
         jdbc.queryForObject(
             "select id from payment_schema.tbl_refunds where order_id=?", UUID.class, order);
     refunds.sendRefund(refund);
+    drainCacheInvalidations();
     assertThat(redisService.get(progressKey)).isNotEqualTo(completeSelection);
     PaymentPostgresFixture.awaitReplay();
     var completed = cache.getEventRefundProgress(event);
@@ -602,9 +670,12 @@ class PaymentReadCacheIT {
             new FinanceConfiguration(
                 event, "owner-a", Instant.now().minusSeconds(3600), "0.075", "1", "VND"));
     finance.recordFinanceConfiguration(configuration);
+    drainCacheInvalidations();
     assertThat(redisService.get(key)).isNotEqualTo("before");
+    drainCacheInvalidations();
     var inserted = redisService.get(key);
     finance.recordFinanceConfiguration(configuration);
+    drainCacheInvalidations();
     assertThat(redisService.get(key)).isEqualTo(inserted);
     finance.recordFinanceConfiguration(
         new Envelope<>(
@@ -619,6 +690,7 @@ class PaymentReadCacheIT {
             null,
             new FinanceConfiguration(
                 event, "ignored-old-version", Instant.now(), "0.075", "1", "VND")));
+    drainCacheInvalidations();
     assertThat(redisService.get(key)).isEqualTo(inserted);
     var payload = cache.getReconciliation(event, "owner-a", false);
     var dataKey =
@@ -648,6 +720,26 @@ class PaymentReadCacheIT {
               null,
               new FinanceConfiguration(
                   event, "owner-b", payload.eventEndsAt(), "0.075", "2", "VND")));
+      var worker =
+          context.getBean(com.flashticket.payment_service.cache.CacheInvalidationWorker.class);
+      Object target = org.springframework.test.util.AopTestUtils.getUltimateTargetObject(worker);
+      var executor =
+          (java.util.concurrent.ExecutorService)
+              org.springframework.test.util.ReflectionTestUtils.getField(target, "executor");
+      org.springframework.test.util.ReflectionTestUtils.setField(target, "workerEnabled", true);
+      try {
+        worker.dispatchInvalidations();
+        executor.submit(() -> {}).get(10, java.util.concurrent.TimeUnit.SECONDS);
+      } finally {
+        org.springframework.test.util.ReflectionTestUtils.setField(target, "workerEnabled", false);
+      }
+      assertThat(
+              context
+                  .getBean(JdbcTemplate.class)
+                  .queryForObject(
+                      "SELECT count(*) FROM payment_schema.tbl_cache_invalidation_jobs WHERE last_error_code='REDIS_UNAVAILABLE'",
+                      Long.class))
+          .isPositive();
       assertThat(redisService.get(key)).isEqualTo(inserted);
       assertThat(redisService.get(dataKey)).isNotNull();
       var observations =
@@ -668,11 +760,14 @@ class PaymentReadCacheIT {
       PaymentPostgresFixture.psql(true, "select pg_wal_replay_resume()");
       PaymentPostgresFixture.awaitReplay();
     }
+    drainCacheInvalidations();
     assertThat(cache.getReconciliation(event, "owner-b", false).organizerSubject())
         .isEqualTo("owner-b");
     finance.confirmReconciliation(
         event, new ReconciliationRequest("verified local fixture"), "admin");
+    drainCacheInvalidations();
     assertThat(redisService.get(key)).isNotEqualTo(inserted);
+    drainCacheInvalidations();
     var reconciled = redisService.get(key);
     assertThat(cache.getReconciliation(event, "owner-b", false).reconciledAt()).isNotNull();
     finance.recordFinanceConfiguration(
@@ -687,8 +782,10 @@ class PaymentReadCacheIT {
             null,
             null,
             new FinanceConfiguration(event, "ignored", payload.eventEndsAt(), "0.1", "3", "VND")));
+    drainCacheInvalidations();
     assertThat(redisService.get(key)).isEqualTo(reconciled);
     finance.markEventPaid(event, "admin");
+    drainCacheInvalidations();
     assertThat(redisService.get(key)).isNotEqualTo(reconciled);
     assertThat(cache.getReconciliation(event, "owner-b", false).paidAt()).isNotNull();
   }
@@ -927,6 +1024,8 @@ class PaymentReadCacheIT {
                 .getReconciliation(configuredEvent, "owner", false)
                 .organizerSubject())
         .isEqualTo("owner");
+    doCallRealMethod().when(redisService).set(anyString(), anyString());
+    drainCacheInvalidations();
     assertThat(context.containsBean("redisHealthContributor")).isFalse();
   }
 }

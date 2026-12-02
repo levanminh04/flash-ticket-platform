@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
+import com.flashticket.payment_service.cache.CacheInvalidationOutbox;
 import com.flashticket.payment_service.dto.response.*;
 import com.flashticket.payment_service.entity.enums.*;
 import com.flashticket.payment_service.event.*;
@@ -28,6 +29,7 @@ import tools.jackson.databind.json.JsonMapper;
 @ExtendWith(MockitoExtension.class)
 class PaymentReadCacheServiceTests {
   @Mock PaymentService paymentService;
+  @Mock CacheInvalidationOutbox invalidations;
   @Mock RefundService refundService;
   @Mock FinanceService financeService;
   @Mock StringRedisTemplate stringRedisTemplate;
@@ -42,7 +44,7 @@ class PaymentReadCacheServiceTests {
     redisService = new RedisService(stringRedisTemplate);
     cacheService =
         new PaymentReadCacheService(
-            paymentService, refundService, financeService, redisService, jsonMapper);
+            paymentService, refundService, financeService, redisService, jsonMapper, invalidations);
     ReflectionTestUtils.setField(cacheService, "keyPrefix", "test:");
     ReflectionTestUtils.setField(cacheService, "paymentStatusTtl", Duration.ofSeconds(2));
     ReflectionTestUtils.setField(cacheService, "refundListTtl", Duration.ofSeconds(10));
@@ -290,16 +292,17 @@ class PaymentReadCacheServiceTests {
       cacheService.getRefunds(RefundState.FAILED, 0, 20);
       cacheService.getEventRefundProgress(event);
       cacheService.getReconciliation(event, "owner", false);
-      cacheService.invalidatePaymentCaches(new PaymentChangedEvent(order, event));
-      cacheService.invalidateRefundCaches(new RefundChangedEvent(order, event));
-      cacheService.invalidateEventCaches(new EventPaymentChangedEvent(event));
+      cacheService.enqueuePaymentInvalidation(new PaymentChangedEvent(order, event));
+      cacheService.enqueueRefundInvalidation(new RefundChangedEvent(order, event));
+      cacheService.enqueueEventInvalidation(new EventPaymentChangedEvent(event));
     }
     verifyNoInteractions(stringRedisTemplate);
     ReflectionTestUtils.setField(cacheService, "refundListTtl", Duration.ofSeconds(10));
-    cacheService.invalidateRefundCaches(
+    cacheService.enqueueRefundInvalidation(
         new RefundChangedEvent(UUID.randomUUID(), UUID.randomUUID()));
-    verify(values).set(eq("test:refunds:generation"), anyString());
-    verify(values, times(1)).set(anyString(), anyString());
+    verify(invalidations).enqueue(List.of("test:refunds:generation"));
+    verify(invalidations, times(6)).enqueue(List.of());
+    verifyNoInteractions(stringRedisTemplate);
   }
 
   @Test
@@ -377,7 +380,8 @@ class PaymentReadCacheServiceTests {
     when(paymentService.getPayment(order, null, "buyer"))
         .thenAnswer(
             call -> {
-              cacheService.invalidatePaymentCaches(new PaymentChangedEvent(order, event));
+              // Worker đổi token trong lúc reader đang đọc DB.
+              values.set(generationKey, UUID.randomUUID().toString());
               return response;
             });
     assertThat(cacheService.getPayment(order, null, "buyer")).isEqualTo(response);
@@ -391,22 +395,25 @@ class PaymentReadCacheServiceTests {
   }
 
   @Test
-  void invalidatesAllTargetsWhenOneRedisOperationFails() {
+  void enqueuesAllTargetsAndPropagatesOutboxFailure() {
     var order = UUID.randomUUID();
     var event = UUID.randomUUID();
     var orderKey = "test:order:" + order + ":generation";
     var progressKey = "test:event:" + event + ":refund-progress:generation";
     var ledgerKey = "test:event:" + event + ":reconciliation:generation";
-    doThrow(new DataAccessResourceFailureException("test"))
-        .when(values)
-        .set(eq(orderKey), anyString());
-    cacheService.invalidatePaymentCaches(new PaymentChangedEvent(order, event));
-    cacheService.invalidateRefundCaches(new RefundChangedEvent(order, event));
-    cacheService.invalidateEventCaches(new EventPaymentChangedEvent(event));
-    verify(values, times(2)).set(eq(orderKey), anyString());
-    verify(values).set(eq("test:refunds:generation"), anyString());
-    verify(values, times(2)).set(eq(progressKey), anyString());
-    verify(values, times(3)).set(eq(ledgerKey), anyString());
+    cacheService.enqueuePaymentInvalidation(new PaymentChangedEvent(order, event));
+    cacheService.enqueueRefundInvalidation(new RefundChangedEvent(order, event));
+    cacheService.enqueueEventInvalidation(new EventPaymentChangedEvent(event));
+    verify(invalidations).enqueue(List.of(orderKey, ledgerKey));
+    var refundKeys = List.of(orderKey, "test:refunds:generation", progressKey, ledgerKey);
+    verify(invalidations).enqueue(refundKeys);
+    verify(invalidations).enqueue(List.of(progressKey, ledgerKey));
+    verifyNoInteractions(stringRedisTemplate);
+    var failure = new DataAccessResourceFailureException("outbox unavailable");
+    doThrow(failure).when(invalidations).enqueue(refundKeys);
+    assertThatThrownBy(
+            () -> cacheService.enqueueRefundInvalidation(new RefundChangedEvent(order, event)))
+        .isSameAs(failure);
   }
 
   @Test

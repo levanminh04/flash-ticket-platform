@@ -7,6 +7,8 @@ import static org.mockito.Mockito.*;
 import com.flashticket.event_service.api.EventViews;
 import com.flashticket.event_service.application.EventPublicCacheService;
 import com.flashticket.event_service.application.EventService;
+import com.flashticket.event_service.application.event.PublicEventDataChangedEvent;
+import com.flashticket.event_service.cache.CacheInvalidationOutbox;
 import com.flashticket.event_service.config.EventJsonConfig;
 import com.flashticket.event_service.redis.service.RedisService;
 import com.flashticket.event_service.web.EventProblem;
@@ -28,6 +30,7 @@ class EventPublicCacheServiceTests {
   private RedisService redis;
   private JsonMapper json;
   private EventPublicCacheService cache;
+  private CacheInvalidationOutbox invalidations;
   private Map<String, String> store;
 
   @BeforeEach
@@ -39,7 +42,8 @@ class EventPublicCacheServiceTests {
         .withConfiguration(AutoConfigurations.of(JacksonAutoConfiguration.class))
         .withUserConfiguration(EventJsonConfig.class)
         .run(context -> json = context.getBean(JsonMapper.class));
-    cache = new EventPublicCacheService(events, redis, json);
+    invalidations = mock(CacheInvalidationOutbox.class);
+    cache = new EventPublicCacheService(events, redis, json, invalidations);
     ReflectionTestUtils.setField(cache, "enabled", true);
     ReflectionTestUtils.setField(cache, "keyPrefix", "fixture:event:");
     for (String field : List.of("listTtl", "detailTtl", "homeTtl", "categoriesTtl", "venuesTtl"))
@@ -131,7 +135,8 @@ class EventPublicCacheServiceTests {
             detail.images(),
             detail.ticketTypes(),
             seatMap);
-    cache.invalidatePublicCache();
+    // Tạo cache miss cho serializer; worker được kiểm trong integration test.
+    store.put("fixture:event:generation", UUID.randomUUID().toString());
     when(events.readPublic(id)).thenReturn(withMap);
     assertThat(cache.readPublic(id)).isEqualTo(withMap);
     // SeatLayout là bean không có value-equality; so dữ liệu JSON sau roundtrip.
@@ -144,7 +149,7 @@ class EventPublicCacheServiceTests {
     var optionalHome =
         new EventViews.HomeDiscovery(1, List.of(optionalCard), List.of(), List.of(), List.of());
     when(events.homeDiscovery()).thenReturn(optionalHome);
-    cache.invalidatePublicCache();
+    store.put("fixture:event:generation", UUID.randomUUID().toString());
     assertThat(cache.homeDiscovery()).isEqualTo(optionalHome);
     assertThat(cache.homeDiscovery()).isEqualTo(optionalHome);
     verify(events, times(2)).homeDiscovery();
@@ -212,7 +217,8 @@ class EventPublicCacheServiceTests {
     when(events.homeDiscovery())
         .thenAnswer(
             i -> {
-              cache.invalidatePublicCache();
+              // Worker đổi namespace trong lúc reader đang đọc DB.
+              store.put("fixture:event:generation", UUID.randomUUID().toString());
               return response;
             });
     assertThat(cache.homeDiscovery()).isEqualTo(response);
@@ -285,8 +291,8 @@ class EventPublicCacheServiceTests {
     cache.homeDiscovery();
     cache.readPublic(UUID.randomUUID());
     cache.listPublic(null, null, null, null, null, null, false, 20, null, false, true);
-    cache.invalidatePublicCache();
-    verifyNoInteractions(redis);
+    cache.enqueuePublicCacheInvalidation(new PublicEventDataChangedEvent());
+    verifyNoInteractions(redis, invalidations);
     ReflectionTestUtils.setField(cache, "enabled", true);
     ReflectionTestUtils.setField(cache, "categoriesTtl", Duration.ZERO);
     cache.categories();

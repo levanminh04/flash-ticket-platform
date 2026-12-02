@@ -78,4 +78,10 @@ public class PaymentReadRepositoryTestConfiguration {
   OutboxMessageRepository outboxMessageRepository() {
     return mock(OutboxMessageRepository.class);
   }
+
+  @Bean
+  com.flashticket.payment_service.cache.CacheInvalidationJobRepository
+      cacheInvalidationJobRepository() {
+    return mock(com.flashticket.payment_service.cache.CacheInvalidationJobRepository.class);
+  }
 }

@@ -35,6 +35,13 @@ app:
         connectTimeout: 5
         socketTimeout: 5
 
+cache:
+  invalidation-outbox:
+    worker-enabled: ${TICKET_CACHE_INVALIDATION_WORKER_ENABLED:true}
+    poll-interval: ${TICKET_CACHE_INVALIDATION_POLL_INTERVAL:PT0.2S}
+    batch-size: ${TICKET_CACHE_INVALIDATION_BATCH_SIZE:20}
+    claim-lease: ${TICKET_CACHE_INVALIDATION_CLAIM_LEASE:PT30S}
+
 spring:
   application:
     name: ticket-service

@@ -40,7 +40,7 @@ def apply_patch(document, operations):
 
 class ClusterFixture:
     """Only the external subprocess boundary is replaced; checkpoints/patches are real."""
-    def __init__(self, test):
+    def __init__(self, test, epoch=None):
         self.test, self.nodes, self.configs, self.facts = test, {}, {}, {}
         self.fail_inspect = None
         self.bad_api_budget = False
@@ -65,7 +65,7 @@ class ClusterFixture:
         state = self.root / 'state/k8s'
         state.mkdir(parents=True)
         (state / 'capacity-profile.env').write_text('K8S_CAPACITY_PROFILE=k6-full-flow\n')
-        (state / 'datastore-epoch.json').write_text(json.dumps({'epoch': 'fixture-epoch', 'endpoints': {'PG_RW_HOST': '10.0.0.1'}}))
+        (state / 'datastore-epoch.json').write_text(json.dumps(epoch or {'epoch': 'fixture-epoch', 'endpoints': {'PG_RW_HOST': '10.0.0.1'}}))
         (state / 'event-service').mkdir()
         self.pointer = state / 'event-service/current'
         self.pointer.write_text('1790000000-aaaaaaaaaaaa-1\n')
@@ -97,7 +97,7 @@ class ClusterFixture:
                 application_nodes.append({'name': name, 'uid': node['metadata']['uid']})
         self.inventory = {'version': 1, 'operation': 'fixture-operation', 'clusterUID': 'cluster-fixture',
             'exclusiveWindow': True, 'nodes': inventory_nodes, 'applicationNodes': application_nodes,
-            'backendEndpoints': [{'host': '10.0.0.1', 'port': 5432}]}
+            'backendEndpoints': [{'host': next(iter(epoch['endpoints'].values())) if epoch else '10.0.0.1', 'port': 5432}]}
         self.before_nodes = copy.deepcopy(self.nodes)
         test.module['command'] = self.command
         self.actor = test.module['Activation'](self.inventory, REPO, self.root, SCRIPT)
@@ -378,6 +378,121 @@ class ActivationTests(unittest.TestCase):
         self.assertEqual(fixture.actor.saved['phase'], 'rolled-back')
         self.assertEqual(fixture.workloads, fixture.before_workloads)
         self.assertEqual(fixture.nodes, fixture.before_nodes)
+
+    def admission_fixture(self):
+        fixture = ClusterFixture(self)
+        mock.patch.object(self.module['time'], 'sleep', return_value=None).start()
+        fixture.actor.apply()
+        policy = self.module['POLICY']
+        self.assertTrue(callable(policy.get('check_secondary_admission')), 'missing activation admission')
+        metadata = {'name': 'k6-full-flow', 'version': 2, 'phase': 'final',
+            'service': 'event-service', 'replicas': 4, 'minReplicas': 4, 'maxReplicas': 4,
+            'writerMax': 2, 'readerMax': 4, 'placementMode': 'secondary-preferred-v1',
+            'datastoreEpoch': 'fixture-epoch'}
+        return fixture, policy, metadata
+
+    def test_cd_accepts_real_active_checkpoint_and_equivalent_node_quantities(self):
+        fixture, policy, metadata = self.admission_fixture()
+        saved = json.loads(fixture.actor.path.read_text())
+        self.assertEqual(saved['clusterUID'], 'cluster-fixture')
+        fixture.nodes['ft176']['status']['allocatable'] = {'cpu': '0.5', 'memory': '3Gi'}
+        policy['check_secondary_admission'](metadata, saved, list(fixture.nodes.values()),
+            'cluster-fixture', fixture.actor.epoch, fixture.actor.hashes['deploy/k8s/profiles/k6-full-flow/profile.json'])
+
+    def test_cd_rejects_unactivated_checkpoint_and_node_drift(self):
+        fixture, policy, metadata = self.admission_fixture()
+        profile_hash = fixture.actor.hashes['deploy/k8s/profiles/k6-full-flow/profile.json']
+        for mutation in ('preflight', 'failed', 'rolled-back', 'rollback-needs-input', 'missing-cluster',
+                'cluster', 'epoch', 'hash', 'binding', 'uid', 'ip', 'role', 'eligible',
+                'pool', 'taint', 'extra-taint', 'application-taint', 'cpu', 'memory', 'pressure', 'cordon', 'control', 'extra-eligible'):
+            saved, nodes = copy.deepcopy(fixture.actor.saved), copy.deepcopy(fixture.nodes)
+            node = nodes['ft176']
+            if mutation in ('preflight', 'failed', 'rolled-back', 'rollback-needs-input'): saved['phase'] = mutation
+            if mutation == 'missing-cluster': saved.pop('clusterUID', None)
+            if mutation == 'cluster': saved['clusterUID'] = 'other-cluster'
+            if mutation == 'epoch': saved['epoch']['epoch'] = 'other-epoch'
+            if mutation == 'hash': saved['hashes']['deploy/k8s/profiles/k6-full-flow/profile.json'] = '0' * 64
+            if mutation == 'binding': saved['bindings'].pop('ft7')
+            if mutation == 'uid': node['metadata']['uid'] = 'replaced-node'
+            if mutation == 'ip': node['status']['addresses'] = []
+            if mutation == 'role': node['metadata']['labels']['flash-ticket/role'] = 'application'
+            if mutation == 'eligible': nodes['ft7']['metadata']['labels'].pop('flash-ticket.io/secondary-eligible')
+            if mutation == 'pool': nodes['ft7']['metadata']['labels']['flash-ticket.io/secondary-pool'] = 'limited'
+            if mutation == 'taint': node['spec']['taints'] = []
+            if mutation == 'extra-taint': node['spec']['taints'].append({'key': 'maintenance', 'effect': 'NoSchedule'})
+            if mutation == 'application-taint': nodes['ft7']['spec']['taints'] = [{'key': 'maintenance', 'effect': 'NoExecute'}]
+            if mutation == 'cpu': node['status']['allocatable']['cpu'] = '2'
+            if mutation == 'memory': node['status']['allocatable']['memory'] = '4Gi'
+            if mutation == 'pressure': node['status']['conditions'][1]['status'] = 'True'
+            if mutation == 'cordon': node['spec']['unschedulable'] = True
+            if mutation == 'control': node['metadata']['labels']['node-role.kubernetes.io/control-plane'] = 'true'
+            if mutation == 'extra-eligible':
+                nodes['ft84'] = copy.deepcopy(node)
+                nodes['ft84']['metadata']['name'] = 'ft84'
+            with self.subTest(mutation=mutation), self.assertRaisesRegex(ValueError, 'SECONDARY_'):
+                policy['check_secondary_admission'](metadata, saved, list(nodes.values()),
+                    'cluster-fixture', fixture.actor.epoch, profile_hash)
+
+    def test_admission_files_require_unique_protected_untampered_activation(self):
+        fixture, policy, metadata = self.admission_fixture()
+        revision = self.root / 'revision'
+        revision.mkdir(mode=0o700)
+        for name, document in (('capacity-profile.json', metadata),
+                ('secondary-nodes.json', {'items': list(fixture.nodes.values())}),
+                ('secondary-cluster.json', {'metadata': {'uid': 'cluster-fixture'}})):
+            (revision / name).write_text(json.dumps(document))
+        operations = fixture.root / 'operations'
+        # Fixture executes embedded Python, so emulate the Bash entrypoint's umask077.
+        for path in (operations, *operations.rglob('*')):
+            path.chmod(0o700 if path.is_dir() else 0o600)
+        check = lambda: policy['check_secondary_files'](revision, fixture.actor.state, REPO, fixture.root)
+        check()
+        original = fixture.actor.path.read_bytes()
+        for phase in ('preflight', 'failed', 'rolled-back', 'rollback-needs-input'):
+            saved = json.loads(original)
+            saved['phase'] = phase
+            fixture.actor.path.write_text(json.dumps(saved))
+            with self.subTest(phase=phase), self.assertRaisesRegex(ValueError, 'SECONDARY_ACTIVATION_REQUIRED'):
+                check()
+        fixture.actor.path.write_bytes(original)
+        import shutil
+        duplicate = operations / 'duplicate'
+        shutil.copytree(fixture.actor.root, duplicate)
+        with self.assertRaisesRegex(ValueError, 'SECONDARY_ACTIVATION_AMBIGUOUS'):
+            check()
+        shutil.rmtree(duplicate)
+        frozen = fixture.actor.root / 'bundle/deploy/k8s/profiles/k6-full-flow/profile.json'
+        frozen.write_text('{}')
+        with self.assertRaisesRegex(ValueError, 'SECONDARY_PROFILE_MISMATCH'):
+            check()
+        frozen.write_bytes((REPO / 'deploy/k8s/profiles/k6-full-flow/profile.json').read_bytes())
+        # Malformed local checkpoint must fail closed without a raw Python traceback.
+        for document in ([], {'phase': 'active', 'format': 1, 'bindings': {name: [] for name in fixture.nodes}},
+                {**json.loads(original), 'hashes': []}):
+            fixture.actor.path.write_text(json.dumps(document))
+            result = subprocess.run([sys.executable, '-I', str(REPO / 'deploy/scripts/k6-capacity-profile.py'),
+                'secondary-check', str(revision), str(fixture.actor.state), str(REPO), str(fixture.root)],
+                capture_output=True, text=True, timeout=15)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn('Traceback', result.stderr)
+            self.assertRegex(result.stderr, r'^(SECONDARY_CHECKPOINT_INVALID|CAPACITY_PROFILE_REJECTED)\n$')
+        fixture.actor.path.write_bytes(original)
+        if os.name == 'posix':
+            alias = self.root / 'alias'
+            alias.symlink_to(self.root, target_is_directory=True)
+            with self.assertRaisesRegex(ValueError, 'SECONDARY_CHECKPOINT_PATH_REJECTED'):
+                policy['check_secondary_files'](revision, fixture.actor.state, REPO, alias / 'app')
+            alias.unlink()
+            fixture.actor.path.chmod(0o644)
+            with self.assertRaisesRegex(ValueError, 'SECONDARY_CHECKPOINT_PATH_REJECTED'):
+                check()
+            fixture.actor.path.chmod(0o600)
+            fixture.actor.path.unlink()
+            outside = self.root / 'external-checkpoint.json'
+            outside.write_bytes(original)
+            fixture.actor.path.symlink_to(outside)
+            with self.assertRaisesRegex(ValueError, 'SECONDARY_CHECKPOINT_PATH_REJECTED'):
+                check()
 
     def test_failed_ssh_preflight_cannot_change_any_node_or_workload(self):
         fixture = ClusterFixture(self)
