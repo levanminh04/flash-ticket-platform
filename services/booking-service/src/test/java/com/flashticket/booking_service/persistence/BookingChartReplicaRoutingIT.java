@@ -1543,6 +1543,8 @@ class BookingChartReplicaRoutingIT {
                             context.getBean(JsonMapper.class)));
                 org.mockito.Mockito.doAnswer(
                         invocation -> {
+                          assertThat(TransactionSynchronizationManager.isActualTransactionActive())
+                              .isFalse();
                           org.springframework.amqp.rabbit.connection.CorrelationData correlation =
                               invocation.getArgument(3);
                           correlation
@@ -1590,14 +1592,40 @@ class BookingChartReplicaRoutingIT {
                 factory.set(context.getBean(EntityManagerFactory.class));
                 var publisher =
                     context.getBean(
-                        com.flashticket.booking_service.messaging.service.MessagingService.class);
-                publisher.publishBookingMessage(id);
-                publisher.publishBookingMessage(id);
+                        com.flashticket.booking_service.messaging.BookingOutboxWorker.class);
+                publisher.publishDueBookingMessages();
+                publisher.publishDueBookingMessages();
                 assertThat(observations).isNotEmpty();
                 for (var observed : observations)
                   assertThat(observed.getFirst()).isEqualTo("false");
+                var service =
+                    context.getBean(
+                        com.flashticket.booking_service.messaging.service.MessagingService.class);
+                var stored =
+                    new TransactionTemplate(context.getBean(PlatformTransactionManager.class))
+                        .execute(status -> repository.findLockedByMessageId(id).orElseThrow());
+                assertThat(stored.getPublishedAt()).isNotNull();
+                // Retry cũng phải lấy physical writer, không chỉ claim/mark.
+                new TransactionTemplate(context.getBean(PlatformTransactionManager.class))
+                    .executeWithoutResult(
+                        status -> {
+                          var locked = repository.findLockedByMessageId(id).orElseThrow();
+                          locked.setPublishedAt(null);
+                          repository.save(locked);
+                        });
+                service.rescheduleBookingMessage(id, stored.getAttempts(), "DEPENDENCY_TIMEOUT");
+                new TransactionTemplate(context.getBean(PlatformTransactionManager.class))
+                    .executeWithoutResult(
+                        status ->
+                            assertThat(
+                                    repository
+                                        .findLockedByMessageId(id)
+                                        .orElseThrow()
+                                        .getLastErrorCode())
+                                .isEqualTo("DEPENDENCY_TIMEOUT"));
+                for (var observed : observations)
+                  assertThat(observed.getFirst()).isEqualTo("false");
                 factory.set(null);
-                assertThat(repository.findById(id).orElseThrow().getPublishedAt()).isNotNull();
                 verify(rabbit)
                     .send(
                         eq("business.ex"),
@@ -1935,7 +1963,8 @@ class BookingChartReplicaRoutingIT {
             com.flashticket.booking_service.availability.service.impl.AvailabilityServiceImpl.class,
             com.flashticket.booking_service.availability.service.AvailabilityCacheService.class,
             com.flashticket.booking_service.promotion.service.impl.PromotionServiceImpl.class,
-            com.flashticket.booking_service.messaging.service.impl.MessagingServiceImpl.class)
+            com.flashticket.booking_service.messaging.service.impl.MessagingServiceImpl.class,
+            com.flashticket.booking_service.messaging.BookingOutboxWorker.class)
         .withBean(SimpleMeterRegistry.class)
         .withBean(
             org.springframework.amqp.rabbit.core.RabbitTemplate.class,

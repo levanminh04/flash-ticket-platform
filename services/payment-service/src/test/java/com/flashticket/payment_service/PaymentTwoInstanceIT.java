@@ -173,6 +173,411 @@ class PaymentTwoInstanceIT {
   }
 
   @Test
+  void sharesFinanceMarkerAcrossOrdersAndSerializesSameOrder() throws Exception {
+    UUID event = UUID.randomUUID();
+    var orders = new java.util.ArrayList<UUID>();
+    for (int index = 0; index < 2; index++) {
+      var purchase = PaymentPostgresFixture.purchase(first, event, "buyer-1");
+      when(first
+              .getBean(BookingPurchaseClient.class)
+              .preparePurchaseSnapshot(purchase.orderId(), "buyer-1"))
+          .thenReturn(purchase);
+      var start =
+          first
+              .getBean(PaymentService.class)
+              .createPayment(
+                  new CreatePaymentRequest(purchase.orderId(), null),
+                  new MockHttpServletRequest(),
+                  "buyer-1",
+                  UUID.randomUUID());
+      first.getBean(PaymentService.class).handleIPN(PaymentPostgresFixture.signedIpn(start));
+      orders.add(purchase.orderId());
+    }
+    jdbc.update(
+        "insert into payment_schema.tbl_event_finance_snapshots(event_id,organizer_subject,event_ends_at,fee_rate,source_fee_version,received_at) values (?,'organizer-1',now(),0.075,1,now())",
+        event);
+    jdbc.update(
+        "update payment_schema.tbl_payment_sagas set next_attempt_at=now()-interval '1 second'");
+    var held = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    var transaction =
+        new org.springframework.transaction.support.TransactionTemplate(
+            first.getBean(org.springframework.transaction.PlatformTransactionManager.class));
+    try (var pool = Executors.newFixedThreadPool(2)) {
+      var holder =
+          pool.submit(
+              () ->
+                  (Void)
+                      transaction.execute(
+                          status -> {
+                            first.getBean(PaymentSagaService.class).recoverSaga(orders.getFirst());
+                            held.countDown();
+                            try {
+                              assertThat(release.await(15, TimeUnit.SECONDS)).isTrue();
+                            } catch (InterruptedException interrupted) {
+                              Thread.currentThread().interrupt();
+                              throw new AssertionError(interrupted);
+                            }
+                            return null;
+                          }));
+      try {
+        assertThat(held.await(5, TimeUnit.SECONDS)).isTrue();
+        var other =
+            pool.submit(
+                () -> {
+                  second.getBean(PaymentSagaService.class).recoverSaga(orders.get(1));
+                  return null;
+                });
+        assertThatCode(() -> other.get(5, TimeUnit.SECONDS)).doesNotThrowAnyException();
+        var same =
+            pool.submit(
+                () -> {
+                  second.getBean(PaymentSagaService.class).recoverSaga(orders.getFirst());
+                  return null;
+                });
+        assertThatThrownBy(() -> same.get(200, TimeUnit.MILLISECONDS))
+            .isInstanceOf(java.util.concurrent.TimeoutException.class);
+        release.countDown();
+        same.get(5, TimeUnit.SECONDS);
+      } finally {
+        release.countDown();
+      }
+      holder.get(5, TimeUnit.SECONDS);
+    }
+    // Lệnh gốc chưa published: recovery chỉ cập nhật lịch, không nhân thêm outbox.
+    assertThat(
+            jdbc.queryForObject(
+                "select count(*) from payment_schema.tbl_outbox_messages", Integer.class))
+        .isEqualTo(2);
+  }
+
+  @Test
+  void keepsFinanceWritersExclusiveAgainstSagaProcessing() throws Exception {
+    UUID event = UUID.randomUUID();
+    PaymentPostgresFixture.seedConfirmedOrder(first, event, "organizer-1");
+    var repository = first.getBean(EventFinanceSnapshotRepository.class);
+    var managerA = first.getBean(org.springframework.transaction.PlatformTransactionManager.class);
+    var managerB = second.getBean(org.springframework.transaction.PlatformTransactionManager.class);
+    for (boolean writerFirst : List.of(true, false)) {
+      var locked = new CountDownLatch(1);
+      var release = new CountDownLatch(1);
+      var done = new CountDownLatch(1);
+      try (var pool = Executors.newFixedThreadPool(2)) {
+        var holder =
+            pool.submit(
+                () -> {
+                  var manager = writerFirst ? managerA : managerB;
+                  var repo =
+                      writerFirst
+                          ? first.getBean(EventFinanceSnapshotRepository.class)
+                          : second.getBean(EventFinanceSnapshotRepository.class);
+                  return (Void)
+                      new org.springframework.transaction.support.TransactionTemplate(manager)
+                          .execute(
+                              status -> {
+                                if (writerFirst) repo.findForUpdateByEventId(event).orElseThrow();
+                                else repo.findForProcessingByEventId(event).orElseThrow();
+                                locked.countDown();
+                                try {
+                                  assertThat(release.await(10, TimeUnit.SECONDS)).isTrue();
+                                } catch (InterruptedException interrupted) {
+                                  Thread.currentThread().interrupt();
+                                  throw new AssertionError(interrupted);
+                                }
+                                return null;
+                              });
+                });
+        try {
+          assertThat(locked.await(5, TimeUnit.SECONDS)).isTrue();
+          var contender =
+              pool.submit(
+                  () -> {
+                    var manager = writerFirst ? managerB : managerA;
+                    var repo =
+                        writerFirst
+                            ? second.getBean(EventFinanceSnapshotRepository.class)
+                            : first.getBean(EventFinanceSnapshotRepository.class);
+                    new org.springframework.transaction.support.TransactionTemplate(manager)
+                        .executeWithoutResult(
+                            status -> {
+                              if (writerFirst) repo.findForProcessingByEventId(event).orElseThrow();
+                              else repo.findForUpdateByEventId(event).orElseThrow();
+                            });
+                    done.countDown();
+                  });
+          assertThat(done.await(200, TimeUnit.MILLISECONDS)).isFalse();
+          release.countDown();
+          holder.get(5, TimeUnit.SECONDS);
+          contender.get(5, TimeUnit.SECONDS);
+          assertThat(done.getCount()).isZero();
+        } finally {
+          release.countDown();
+        }
+      }
+    }
+  }
+
+  @Test
+  void preservesMissingFinanceMarkerSemanticsAcrossSagaStages() throws Exception {
+    UUID event = UUID.randomUUID();
+    UUID order = PaymentPostgresFixture.seedConfirmedOrder(first, event, "organizer-1");
+    jdbc.update("delete from payment_schema.tbl_event_finance_snapshots where event_id=?", event);
+    jdbc.update(
+        "update payment_schema.tbl_payment_sagas set state='WAITING_BOOKING',next_attempt_at=now()-interval '1 second' where order_id=?",
+        order);
+    var charge =
+        jdbc.queryForObject(
+            "select charge_id from payment_schema.tbl_payment_sagas where order_id=?",
+            UUID.class,
+            order);
+    var purchase =
+        first.getBean(OrderPaymentSnapshotRepository.class).findById(order).orElseThrow();
+    var decision =
+        new Envelope<>(
+            UUID.randomUUID(),
+            "booking.payment-decision.v1",
+            1,
+            order,
+            "1",
+            Instant.now(),
+            order,
+            null,
+            null,
+            new PaymentDecision(
+                order, charge, Instant.now(), PaymentDecisionOutcome.ACCEPTED, charge));
+    first.getBean(PaymentSagaService.class).recordPaymentDecision(decision);
+    assertThat(
+            jdbc.queryForObject(
+                "select count(*) from payment_schema.tbl_event_finance_snapshots where event_id=?",
+                Integer.class,
+                event))
+        .isZero();
+    UUID issuance = UUID.randomUUID();
+    var result =
+        new Envelope<>(
+            UUID.randomUUID(),
+            "ticket.issuance-result.v1",
+            1,
+            order,
+            "1",
+            Instant.now(),
+            order,
+            null,
+            null,
+            new IssuanceResult(order, charge, issuance, IssuanceState.COMPLETED, 1, null));
+    first.getBean(PaymentSagaService.class).recordIssuanceResult(result);
+    assertThat(
+            jdbc.queryForObject(
+                "select count(*) from payment_schema.tbl_event_finance_snapshots where event_id=?",
+                Integer.class,
+                event))
+        .isZero();
+    var completion =
+        new Envelope<>(
+            UUID.randomUUID(),
+            "booking.order-completed.v1",
+            1,
+            order,
+            purchase.getSourceOrderVersion().toString(),
+            Instant.now(),
+            order,
+            null,
+            null,
+            new OrderCompleted(order, charge, issuance, 1));
+    first.getBean(PaymentSagaService.class).recordOrderCompleted(completion);
+    jdbc.update(
+        "update payment_schema.tbl_payment_sagas set next_attempt_at=now()-interval '1 second' where order_id=?",
+        order);
+    first.getBean(PaymentSagaService.class).recoverSaga(order);
+    assertThat(
+            jdbc.queryForObject(
+                "select count(*) from payment_schema.tbl_event_finance_snapshots where event_id=?",
+                Integer.class,
+                event))
+        .isZero();
+    assertThat(first.getBean(PaymentSagaRepository.class).findById(order).orElseThrow().getState())
+        .isEqualTo(com.flashticket.payment_service.entity.enums.PaymentSagaState.COMPLETED);
+  }
+
+  @Test
+  void skipsLockedPaymentOutboxHeadAndCommitsDisjointClaims() throws Exception {
+    var repository = first.getBean(OutboxMessageRepository.class);
+    var transaction =
+        new org.springframework.transaction.support.TransactionTemplate(
+            first.getBean(org.springframework.transaction.PlatformTransactionManager.class));
+    var ids = new java.util.ArrayList<UUID>();
+    var now = Instant.now();
+    for (int index = 0; index < 4; index++) {
+      var id = UUID.randomUUID();
+      ids.add(id);
+      var envelope =
+          new Envelope<>(
+              id,
+              "booking.accept-payment.v1",
+              1,
+              UUID.randomUUID(),
+              "1",
+              now.minusSeconds(60 - index),
+              UUID.randomUUID(),
+              null,
+              null,
+              java.util.Map.of("fixture", true));
+      var row =
+          com.flashticket.payment_service.entity.OutboxMessage.pending(
+              envelope, codec.toTree(envelope));
+      transaction.executeWithoutResult(status -> repository.save(row));
+    }
+    var locked = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    try (var pool = Executors.newFixedThreadPool(2)) {
+      var head =
+          pool.submit(
+              () ->
+                  (Void)
+                      transaction.execute(
+                          status -> {
+                            repository.findForUpdateByMessageId(ids.getFirst()).orElseThrow();
+                            locked.countDown();
+                            try {
+                              assertThat(release.await(10, TimeUnit.SECONDS)).isTrue();
+                            } catch (InterruptedException interrupted) {
+                              Thread.currentThread().interrupt();
+                              throw new AssertionError(interrupted);
+                            }
+                            return null;
+                          }));
+      try {
+        assertThat(locked.await(5, TimeUnit.SECONDS)).isTrue();
+        var claim =
+            pool.submit(
+                () ->
+                    second
+                        .getBean(MessagingService.class)
+                        .claimOutbox(now, now.plusSeconds(30), 2));
+        assertThatCode(() -> claim.get(5, TimeUnit.SECONDS)).doesNotThrowAnyException();
+        var firstClaim = claim.get(5, TimeUnit.SECONDS);
+        assertThat(firstClaim)
+            .extracting(com.flashticket.payment_service.entity.OutboxMessage::getMessageId)
+            .containsExactly(ids.get(1), ids.get(2));
+        var secondClaim =
+            first.getBean(MessagingService.class).claimOutbox(now, now.plusSeconds(30), 2);
+        assertThat(secondClaim)
+            .extracting(com.flashticket.payment_service.entity.OutboxMessage::getMessageId)
+            .containsExactly(ids.get(3));
+        assertThat(firstClaim.getFirst().getPayload().get("data").get("fixture").asBoolean())
+            .isTrue();
+      } finally {
+        release.countDown();
+      }
+      head.get(5, TimeUnit.SECONDS);
+    }
+    // Overflow phải rollback cả attempt và lease của các row trước nó.
+    for (int index = 0; index < ids.size(); index++)
+      jdbc.update(
+          "update payment_schema.tbl_outbox_messages set attempts=0,next_attempt_at=? where message_id=?",
+          java.sql.Timestamp.from(now.minusSeconds(10 - index)),
+          ids.get(index));
+    jdbc.update(
+        "update payment_schema.tbl_outbox_messages set attempts=? where message_id=?",
+        Integer.MAX_VALUE,
+        ids.get(1));
+    assertThatThrownBy(
+            () -> second.getBean(MessagingService.class).claimOutbox(now, now.plusSeconds(30), 4))
+        .isInstanceOf(ArithmeticException.class);
+    assertThat(
+            jdbc.queryForObject(
+                "select attempts from payment_schema.tbl_outbox_messages where message_id=?",
+                Integer.class,
+                ids.getFirst()))
+        .isZero();
+    assertThat(
+            jdbc.queryForObject(
+                    "select next_attempt_at from payment_schema.tbl_outbox_messages where message_id=?",
+                    java.sql.Timestamp.class,
+                    ids.getFirst())
+                .toInstant())
+        .isBefore(now);
+  }
+
+  @Test
+  void recoversConfirmedButUnmarkedPaymentMessagesWithAttemptFencing() throws Exception {
+    var id = UUID.randomUUID();
+    var now = Instant.now();
+    var envelope =
+        new Envelope<>(
+            id,
+            "booking.accept-payment.v1",
+            1,
+            UUID.randomUUID(),
+            "1",
+            now.minusSeconds(1),
+            UUID.randomUUID(),
+            null,
+            null,
+            java.util.Map.of("fixture", true));
+    var transaction =
+        new org.springframework.transaction.support.TransactionTemplate(
+            first.getBean(org.springframework.transaction.PlatformTransactionManager.class));
+    transaction.executeWithoutResult(
+        status ->
+            first
+                .getBean(OutboxMessageRepository.class)
+                .save(
+                    com.flashticket.payment_service.entity.OutboxMessage.pending(
+                        envelope, codec.toTree(envelope))));
+    var messaging = first.getBean(MessagingService.class);
+    var claimed = messaging.claimOutbox(now, now.plusSeconds(10), 1).getFirst();
+    var rabbit = first.getBean(RabbitTemplate.class);
+    var admin = new RabbitAdmin(rabbit.getConnectionFactory());
+    String queue = "payment.claim.capture." + UUID.randomUUID();
+    admin.declareQueue(new Queue(queue, true));
+    admin.declareBinding(
+        new Binding(
+            queue,
+            Binding.DestinationType.QUEUE,
+            "payment.gov156.test.v1",
+            claimed.getMessageType(),
+            null));
+    try {
+      var properties = new MessageProperties();
+      properties.setMessageId(id.toString());
+      var correlation = new CorrelationData(UUID.randomUUID().toString());
+      rabbit.send(
+          "payment.gov156.test.v1",
+          claimed.getMessageType(),
+          new Message(claimed.getPayload().toString().getBytes(StandardCharsets.UTF_8), properties),
+          correlation);
+      assertThat(correlation.getFuture().get(5, TimeUnit.SECONDS).isAck()).isTrue();
+      assertThat(correlation.getReturned()).isNull();
+      assertThat(rabbit.receive(queue, 5000).getMessageProperties().getMessageId())
+          .isEqualTo(id.toString());
+      var reclaimed =
+          second
+              .getBean(MessagingService.class)
+              .claimOutbox(now.plusSeconds(11), now.plusSeconds(30), 1)
+              .getFirst();
+      messaging.markPublished(id, claimed.getAttempts(), now);
+      messaging.rescheduleOutbox(id, claimed.getAttempts(), now, "STALE");
+      transaction.executeWithoutResult(
+          status -> {
+            var stored =
+                first
+                    .getBean(OutboxMessageRepository.class)
+                    .findForUpdateByMessageId(id)
+                    .orElseThrow();
+            assertThat(stored.getPublishedAt()).isNull();
+            assertThat(stored.getLastErrorCode()).isNull();
+            assertThat(stored.getAttempts()).isEqualTo(reclaimed.getAttempts());
+          });
+      second
+          .getBean(MessagingService.class)
+          .markPublished(id, reclaimed.getAttempts(), now.plusSeconds(12));
+    } finally {
+      admin.deleteQueue(queue);
+    }
+  }
+
+  @Test
   void twoWorkersFenceClaimsAndAllowStableIdRedelivery() throws Exception {
     var primaryRead =
         new org.springframework.transaction.support.TransactionTemplate(

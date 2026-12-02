@@ -496,6 +496,183 @@ class PaymentFlowIntegrationTest {
   }
 
   @Test
+  void acceptsOrderCompletionBeforeRelayStoresPublicationMark() throws Exception {
+    var started =
+        payments.createPayment(
+            new CreatePaymentRequest(orderId, null),
+            new MockHttpServletRequest(),
+            "buyer-1",
+            requestKey);
+    ipn.put("vnp_TxnRef", started.attemptId().toString());
+    ipn.put(
+        "vnp_SecureHash",
+        VNPayUtil.hmacSHA512(
+            "fixture-secret",
+            ipn.entrySet().stream()
+                .map(e -> e.getKey() + "=" + e.getValue())
+                .collect(java.util.stream.Collectors.joining("&"))));
+    payments.handleIPN(ipn);
+    var charge = charges.findAll().getFirst();
+    sagas.recordPaymentDecision(
+        new Envelope<>(
+            UUID.randomUUID(),
+            "booking.payment-decision.v1",
+            1,
+            orderId,
+            "1",
+            Instant.now(),
+            orderId,
+            null,
+            null,
+            new PaymentDecision(
+                orderId,
+                charge.getId(),
+                Instant.now(),
+                PaymentDecisionOutcome.ACCEPTED,
+                charge.getId())));
+    var result =
+        new Envelope<>(
+            UUID.randomUUID(),
+            "ticket.issuance-result.v1",
+            1,
+            orderId,
+            "1",
+            Instant.now(),
+            orderId,
+            null,
+            null,
+            new IssuanceResult(
+                orderId, charge.getId(), issuanceId, IssuanceState.COMPLETED, 1, null));
+    sagas.recordIssuanceResult(result);
+    var notification =
+        outbox
+            .findFirstByAggregateIdAndMessageTypeOrderByOccurredAtDescMessageIdDesc(
+                orderId, "ticket.issued.v1")
+            .orElseThrow();
+    assertThat(notification.getPublishedAt()).isNull();
+    var completed =
+        new Envelope<>(
+            UUID.randomUUID(),
+            "booking.order-completed.v1",
+            1,
+            orderId,
+            "1",
+            Instant.now(),
+            orderId,
+            null,
+            null,
+            new OrderCompleted(orderId, charge.getId(), issuanceId, 1));
+    sagas.recordOrderCompleted(completed);
+    assertThat(sagaRepository.findById(orderId).orElseThrow().getState())
+        .isEqualTo(PaymentSagaState.COMPLETED);
+    assertThat(outbox.findById(notification.getMessageId()).orElseThrow().getPublishedAt())
+        .isNull();
+  }
+
+  @Test
+  void rejectsConflictingLateResultsWithoutReopeningCompletedSaga() throws Exception {
+    var started =
+        payments.createPayment(
+            new CreatePaymentRequest(orderId, null),
+            new MockHttpServletRequest(),
+            "buyer-1",
+            requestKey);
+    ipn.put("vnp_TxnRef", started.attemptId().toString());
+    ipn.put(
+        "vnp_SecureHash",
+        VNPayUtil.hmacSHA512(
+            "fixture-secret",
+            ipn.entrySet().stream()
+                .map(e -> e.getKey() + "=" + e.getValue())
+                .collect(java.util.stream.Collectors.joining("&"))));
+    payments.handleIPN(ipn);
+    var charge = charges.findAll().getFirst();
+    sagas.recordPaymentDecision(
+        new Envelope<>(
+            UUID.randomUUID(),
+            "booking.payment-decision.v1",
+            1,
+            orderId,
+            "1",
+            Instant.now(),
+            orderId,
+            null,
+            null,
+            new PaymentDecision(
+                orderId,
+                charge.getId(),
+                Instant.now(),
+                PaymentDecisionOutcome.ACCEPTED,
+                charge.getId())));
+    var completedResult =
+        new Envelope<>(
+            UUID.randomUUID(),
+            "ticket.issuance-result.v1",
+            1,
+            orderId,
+            "1",
+            Instant.now(),
+            orderId,
+            null,
+            null,
+            new IssuanceResult(
+                orderId, charge.getId(), issuanceId, IssuanceState.COMPLETED, 1, null));
+    sagas.recordIssuanceResult(completedResult);
+    var completion =
+        new Envelope<>(
+            UUID.randomUUID(),
+            "booking.order-completed.v1",
+            1,
+            orderId,
+            "1",
+            Instant.now(),
+            orderId,
+            null,
+            null,
+            new OrderCompleted(orderId, charge.getId(), issuanceId, 1));
+    sagas.recordOrderCompleted(completion);
+    var beforeOutbox = outbox.count();
+    var beforeRefunds = refunds.count();
+    var lateFailure =
+        new Envelope<>(
+            UUID.randomUUID(),
+            "ticket.issuance-result.v1",
+            1,
+            orderId,
+            "1",
+            Instant.now(),
+            orderId,
+            null,
+            null,
+            new IssuanceResult(
+                orderId,
+                charge.getId(),
+                UUID.randomUUID(),
+                IssuanceState.FAILED,
+                0,
+                "LATE_FAILURE"));
+    assertThatThrownBy(() -> sagas.recordIssuanceResult(lateFailure))
+        .isInstanceOf(ContractValidationException.class);
+    sagas.recordPaymentDecision(
+        new Envelope<>(
+            UUID.randomUUID(),
+            "booking.payment-decision.v1",
+            1,
+            orderId,
+            "1",
+            Instant.now(),
+            orderId,
+            null,
+            null,
+            new PaymentDecision(
+                orderId, charge.getId(), Instant.now(), PaymentDecisionOutcome.LATE, null)));
+    assertThat(sagaRepository.findById(orderId).orElseThrow().getState())
+        .isEqualTo(PaymentSagaState.COMPLETED);
+    assertThat(outbox.count()).isEqualTo(beforeOutbox);
+    assertThat(refunds.count()).isEqualTo(beforeRefunds);
+  }
+
+  @Test
   void rejectsMismatchedOrReplayedSagaResults() {
     var started =
         payments.createPayment(

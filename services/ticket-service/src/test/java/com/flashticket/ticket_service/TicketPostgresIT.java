@@ -780,6 +780,296 @@ class TicketPostgresIT {
   }
 
   @Test
+  void pipelinesTicketConfirmsWithIndependentOutcomes() throws Exception {
+    service.issue(issue());
+    UUID original =
+        jdbc.queryForObject("SELECT message_id FROM ticket_schema.tbl_outbox_messages", UUID.class);
+    for (int index = 1; index < 5; index++)
+      jdbc.update(
+          "INSERT INTO ticket_schema.tbl_outbox_messages(message_id,aggregate_id,aggregate_version,message_type,schema_version,payload,occurred_at,correlation_id,causation_id,traceparent,next_attempt_at) SELECT ?,aggregate_id,aggregate_version,message_type,schema_version,payload,occurred_at+(? * interval '1 second'),correlation_id,causation_id,traceparent,next_attempt_at FROM ticket_schema.tbl_outbox_messages WHERE message_id=?",
+          UUID.randomUUID(),
+          index,
+          original);
+    var rabbit =
+        org.mockito.Mockito.mock(org.springframework.amqp.rabbit.core.RabbitTemplate.class);
+    org.mockito.Mockito.when(rabbit.getExchange()).thenReturn("business.ex");
+    var sent = new ArrayList<org.springframework.amqp.rabbit.connection.CorrelationData>();
+    var ids = new ArrayList<String>();
+    org.mockito.Mockito.doAnswer(
+            invocation -> {
+              assertThat(
+                      org.springframework.transaction.support.TransactionSynchronizationManager
+                          .isActualTransactionActive())
+                  .isFalse();
+              var outgoing = invocation.getArgument(2, org.springframework.amqp.core.Message.class);
+              var correlation =
+                  invocation.getArgument(
+                      3, org.springframework.amqp.rabbit.connection.CorrelationData.class);
+              assertThat(correlation.getId())
+                  .isNotEqualTo(outgoing.getMessageProperties().getMessageId());
+              sent.add(correlation);
+              ids.add(outgoing.getMessageProperties().getMessageId());
+              if (sent.size() == 4)
+                throw new org.springframework.amqp.AmqpConnectException(
+                    new java.net.ConnectException("test unavailable"));
+              if (sent.size() == 3)
+                correlation.setReturned(
+                    new org.springframework.amqp.core.ReturnedMessage(
+                        outgoing, 312, "NO_ROUTE", "business.ex", "ticket.issued.v1"));
+              if (sent.size() == 5)
+                for (int index = 0; index < sent.size(); index++)
+                  if (index != 3)
+                    sent.get(index)
+                        .getFuture()
+                        .complete(
+                            new org.springframework.amqp.rabbit.connection.CorrelationData.Confirm(
+                                index != 1, null));
+              return null;
+            })
+        .when(rabbit)
+        .send(
+            org.mockito.ArgumentMatchers.anyString(),
+            org.mockito.ArgumentMatchers.anyString(),
+            org.mockito.ArgumentMatchers.any(org.springframework.amqp.core.Message.class),
+            org.mockito.ArgumentMatchers.any(
+                org.springframework.amqp.rabbit.connection.CorrelationData.class));
+    var publisher =
+        new com.flashticket.ticket_service.worker.TicketOutboxPublisher(
+            jdbc,
+            JSON,
+            new JdbcTransactionManager(jdbc.getDataSource()),
+            rabbit,
+            java.time.Duration.ofMillis(200),
+            java.time.Duration.ofSeconds(30),
+            saga());
+    assertThat(publisher.publishBatch(20)).isEqualTo(2);
+    assertThat(sent).hasSize(5);
+    assertThat(
+            jdbc.queryForObject(
+                "SELECT count(*) FROM ticket_schema.tbl_outbox_messages WHERE published_at IS NOT NULL",
+                Integer.class))
+        .isEqualTo(2);
+    assertThat(
+            jdbc.queryForObject(
+                "SELECT last_error_code FROM ticket_schema.tbl_outbox_messages WHERE message_id=?",
+                String.class,
+                UUID.fromString(ids.get(1))))
+        .isEqualTo("BROKER_NACK");
+    assertThat(
+            jdbc.queryForObject(
+                "SELECT last_error_code FROM ticket_schema.tbl_outbox_messages WHERE message_id=?",
+                String.class,
+                UUID.fromString(ids.get(2))))
+        .isEqualTo("UNROUTABLE");
+    assertThat(
+            jdbc.queryForObject(
+                "SELECT last_error_code FROM ticket_schema.tbl_outbox_messages WHERE message_id=?",
+                String.class,
+                UUID.fromString(ids.get(3))))
+        .isEqualTo("BROKER_UNAVAILABLE");
+  }
+
+  @Test
+  void claimsDisjointTicketWavesAndFencesStaleCompletion() throws Exception {
+    service.issue(issue());
+    UUID original =
+        jdbc.queryForObject("SELECT message_id FROM ticket_schema.tbl_outbox_messages", UUID.class);
+    var ids = new ArrayList<UUID>();
+    ids.add(original);
+    for (int index = 1; index < 4; index++) {
+      var id = UUID.randomUUID();
+      ids.add(id);
+      jdbc.update(
+          "INSERT INTO ticket_schema.tbl_outbox_messages(message_id,aggregate_id,aggregate_version,message_type,schema_version,payload,occurred_at,correlation_id,next_attempt_at) SELECT ?,aggregate_id,aggregate_version,message_type,schema_version,payload,occurred_at+(? * interval '1 second'),correlation_id,next_attempt_at FROM ticket_schema.tbl_outbox_messages WHERE message_id=?",
+          id,
+          index,
+          original);
+    }
+    var rabbit =
+        org.mockito.Mockito.mock(org.springframework.amqp.rabbit.core.RabbitTemplate.class);
+    org.mockito.Mockito.when(rabbit.getExchange()).thenReturn("business.ex");
+    var sentIds = new java.util.concurrent.CopyOnWriteArrayList<UUID>();
+    org.mockito.Mockito.doAnswer(
+            invocation -> {
+              var outgoing = invocation.getArgument(2, org.springframework.amqp.core.Message.class);
+              UUID id = UUID.fromString(outgoing.getMessageProperties().getMessageId());
+              sentIds.add(id);
+              if (id.equals(ids.get(1)))
+                jdbc.update(
+                    "UPDATE ticket_schema.tbl_outbox_messages SET attempts=attempts+1 WHERE message_id=?",
+                    id);
+              invocation
+                  .getArgument(3, org.springframework.amqp.rabbit.connection.CorrelationData.class)
+                  .getFuture()
+                  .complete(
+                      new org.springframework.amqp.rabbit.connection.CorrelationData.Confirm(
+                          true, null));
+              return null;
+            })
+        .when(rabbit)
+        .send(
+            org.mockito.ArgumentMatchers.anyString(),
+            org.mockito.ArgumentMatchers.anyString(),
+            org.mockito.ArgumentMatchers.any(org.springframework.amqp.core.Message.class),
+            org.mockito.ArgumentMatchers.any(
+                org.springframework.amqp.rabbit.connection.CorrelationData.class));
+    var publisher =
+        new com.flashticket.ticket_service.worker.TicketOutboxPublisher(
+            jdbc,
+            JSON,
+            new JdbcTransactionManager(jdbc.getDataSource()),
+            rabbit,
+            java.time.Duration.ofSeconds(1),
+            java.time.Duration.ofSeconds(30),
+            saga());
+    var locked = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    try (var executor = Executors.newFixedThreadPool(2)) {
+      var head =
+          executor.submit(
+              () ->
+                  (Void)
+                      new org.springframework.transaction.support.TransactionTemplate(
+                              new JdbcTransactionManager(jdbc.getDataSource()))
+                          .execute(
+                              status -> {
+                                jdbc.queryForObject(
+                                    "SELECT message_id FROM ticket_schema.tbl_outbox_messages WHERE message_id=? FOR UPDATE",
+                                    UUID.class,
+                                    original);
+                                locked.countDown();
+                                try {
+                                  assertThat(release.await(10, TimeUnit.SECONDS)).isTrue();
+                                } catch (InterruptedException interrupted) {
+                                  Thread.currentThread().interrupt();
+                                  throw new AssertionError(interrupted);
+                                }
+                                return null;
+                              }));
+      try {
+        assertThat(locked.await(5, TimeUnit.SECONDS)).isTrue();
+        assertThat(publisher.publishBatch(2)).isEqualTo(1);
+        var other =
+            new com.flashticket.ticket_service.worker.TicketOutboxPublisher(
+                jdbc,
+                JSON,
+                new JdbcTransactionManager(jdbc.getDataSource()),
+                rabbit,
+                java.time.Duration.ofSeconds(1),
+                java.time.Duration.ofSeconds(30),
+                saga());
+        assertThat(other.publishBatch(2)).isEqualTo(1);
+        assertThat(sentIds).containsExactly(ids.get(1), ids.get(2), ids.get(3));
+        assertThat(
+                jdbc.queryForObject(
+                    "SELECT published_at IS NULL FROM ticket_schema.tbl_outbox_messages WHERE message_id=?",
+                    Boolean.class,
+                    ids.get(1)))
+            .isTrue();
+      } finally {
+        release.countDown();
+      }
+      head.get(5, TimeUnit.SECONDS);
+    }
+    jdbc.update(
+        "UPDATE ticket_schema.tbl_outbox_messages SET published_at=NULL,attempts=0,next_attempt_at=clock_timestamp()");
+    sentIds.clear();
+    assertThat(publisher.publishBatch(100)).isEqualTo(3);
+    assertThat(sentIds).hasSize(4);
+  }
+
+  @Test
+  void boundsTicketWaveWaitsAndRecoversInterruptedClaims() throws Exception {
+    var command = issue().data();
+    for (boolean interrupt : List.of(false, true)) {
+      jdbc.update("DELETE FROM ticket_schema.tbl_outbox_messages");
+      service.issue(
+          new Envelope<>(
+              UUID.randomUUID(),
+              TicketContracts.ISSUE,
+              1,
+              order,
+              "2",
+              Instant.now(),
+              order,
+              null,
+              null,
+              command));
+      UUID original =
+          jdbc.queryForObject(
+              "SELECT message_id FROM ticket_schema.tbl_outbox_messages", UUID.class);
+      for (int index = 1; index < 3; index++)
+        jdbc.update(
+            "INSERT INTO ticket_schema.tbl_outbox_messages(message_id,aggregate_id,aggregate_version,message_type,schema_version,payload,occurred_at,correlation_id,next_attempt_at) SELECT ?,aggregate_id,aggregate_version,message_type,schema_version,payload,occurred_at+(? * interval '1 second'),correlation_id,next_attempt_at FROM ticket_schema.tbl_outbox_messages WHERE message_id=?",
+            UUID.randomUUID(),
+            index,
+            original);
+      var rabbit =
+          org.mockito.Mockito.mock(org.springframework.amqp.rabbit.core.RabbitTemplate.class);
+      org.mockito.Mockito.when(rabbit.getExchange()).thenReturn("business.ex");
+      var sent = new ArrayList<org.springframework.amqp.rabbit.connection.CorrelationData>();
+      long[] lastSend = new long[1];
+      org.mockito.Mockito.doAnswer(
+              invocation -> {
+                var correlation =
+                    invocation.getArgument(
+                        3, org.springframework.amqp.rabbit.connection.CorrelationData.class);
+                sent.add(correlation);
+                lastSend[0] = System.nanoTime();
+                if (interrupt) Thread.currentThread().interrupt();
+                else if (sent.size() == 3)
+                  correlation
+                      .getFuture()
+                      .complete(
+                          new org.springframework.amqp.rabbit.connection.CorrelationData.Confirm(
+                              true, null));
+                return null;
+              })
+          .when(rabbit)
+          .send(
+              org.mockito.ArgumentMatchers.anyString(),
+              org.mockito.ArgumentMatchers.anyString(),
+              org.mockito.ArgumentMatchers.any(org.springframework.amqp.core.Message.class),
+              org.mockito.ArgumentMatchers.any(
+                  org.springframework.amqp.rabbit.connection.CorrelationData.class));
+      var publisher =
+          new com.flashticket.ticket_service.worker.TicketOutboxPublisher(
+              jdbc,
+              JSON,
+              new JdbcTransactionManager(jdbc.getDataSource()),
+              rabbit,
+              java.time.Duration.ofMillis(200),
+              java.time.Duration.ofSeconds(30),
+              saga());
+      try {
+        assertThat(publisher.publishBatch(20)).isEqualTo(interrupt ? 0 : 1);
+        assertThat(sent).hasSize(interrupt ? 1 : 3);
+        if (interrupt) assertThat(Thread.currentThread().isInterrupted()).isTrue();
+        else
+          assertThat(java.time.Duration.ofNanos(System.nanoTime() - lastSend[0]))
+              .isLessThan(java.time.Duration.ofMillis(500));
+      } finally {
+        Thread.interrupted();
+      }
+      for (var correlation : sent)
+        correlation
+            .getFuture()
+            .complete(
+                new org.springframework.amqp.rabbit.connection.CorrelationData.Confirm(true, null));
+      assertThat(
+              jdbc.queryForObject(
+                  "SELECT count(*) FROM ticket_schema.tbl_outbox_messages WHERE published_at IS NOT NULL",
+                  Integer.class))
+          .isEqualTo(interrupt ? 0 : 1);
+      assertThat(
+              jdbc.queryForObject(
+                  "SELECT count(*) FROM ticket_schema.tbl_outbox_messages WHERE attempts=1",
+                  Integer.class))
+          .isEqualTo(3);
+    }
+  }
+
+  @Test
   void outboxConfirmsAndReturnsControlPublicationAndRetryKeepsMessageId() {
     service.issue(issue());
     var rabbit = new RecordingRabbit();
@@ -816,6 +1106,313 @@ class TicketPostgresIT {
             jdbc.queryForObject(
                 "SELECT last_error_code FROM ticket_schema.tbl_outbox_messages", String.class))
         .isEqualTo("UNROUTABLE");
+  }
+
+  @Test
+  void rollsBackPreviouslyFlushedTicketChunksWhenLaterInsertFails() throws Exception {
+    var original = issue();
+    var base = original.data().purchase();
+    var many =
+        new OrderItem(
+            UUID.randomUUID(), UUID.randomUUID(), "General", 65, "100", "6500", null, List.of());
+    var purchase =
+        new PurchaseSnapshot(
+            1,
+            order,
+            event,
+            buyer,
+            base.customerEmail(),
+            "1",
+            "2",
+            base.frozenAt(),
+            base.expiresAt(),
+            "VND",
+            base.eventTitle(),
+            base.eventStartsAt(),
+            base.eventEndsAt(),
+            null,
+            "QUANTITY",
+            null,
+            "6500",
+            "0",
+            "6500",
+            null,
+            List.of(many));
+    var command =
+        new Envelope<>(
+            original.messageId(),
+            original.messageType(),
+            1,
+            order,
+            "2",
+            original.occurredAt(),
+            order,
+            null,
+            null,
+            new IssueTickets(order, charge, purchase));
+    var watchedJdbc = org.mockito.Mockito.spy(jdbc);
+    var batchSizes = new ArrayList<Integer>();
+    org.mockito.Mockito.doAnswer(
+            invocation -> {
+              batchSizes.add(((List<?>) invocation.getArgument(1)).size());
+              return invocation.callRealMethod();
+            })
+        .when(watchedJdbc)
+        .batchUpdate(
+            org.mockito.ArgumentMatchers.anyString(),
+            org.mockito.ArgumentMatchers.<List<Object[]>>any(),
+            org.mockito.ArgumentMatchers.any(int[].class));
+    var watchedService =
+        new TicketService(
+            watchedJdbc,
+            JSON,
+            new JdbcTransactionManager(jdbc.getDataSource()),
+            tokens,
+            saga(),
+            applicationEventPublisher);
+    jdbc.execute(
+        "ALTER TABLE ticket_schema.tbl_tickets ADD CONSTRAINT ticket_test_fail_chunk CHECK (ordinal < 65)");
+    try {
+      assertThatThrownBy(() -> watchedService.issue(command))
+          .isInstanceOf(org.springframework.dao.DataAccessException.class);
+    } finally {
+      jdbc.execute("ALTER TABLE ticket_schema.tbl_tickets DROP CONSTRAINT ticket_test_fail_chunk");
+    }
+    assertThat(batchSizes).containsExactly(64, 1);
+    for (String table :
+        List.of("tbl_issuances", "tbl_tickets", "tbl_ticket_deliveries", "tbl_outbox_messages"))
+      assertThat(jdbc.queryForObject("SELECT count(*) FROM ticket_schema." + table, Integer.class))
+          .as("rollback rows in " + table)
+          .isZero();
+    assertThat(
+            jdbc.queryForObject(
+                "SELECT count(*) FROM ticket_schema.tbl_inbox_messages WHERE consumer_name='ticket.issuance' AND message_id=?",
+                Integer.class,
+                command.messageId()))
+        .as("failed issuance inbox row")
+        .isZero();
+    service.issue(command);
+    assertThat(jdbc.queryForObject("SELECT count(*) FROM ticket_schema.tbl_tickets", Integer.class))
+        .isEqualTo(65);
+    assertThat(service.listTickets(order, buyer).tickets()).hasSize(65);
+  }
+
+  @Test
+  void batchesTicketInsertsWithoutChangingOrdinalSeatOrQrRights() throws Exception {
+    var original = issue();
+    var base = original.data().purchase();
+    var first =
+        new OrderItem(
+            UUID.randomUUID(), UUID.randomUUID(), "First", 1, "100", "100", null, List.of());
+    var second =
+        new OrderItem(
+            UUID.randomUUID(), UUID.randomUUID(), "Second", 2, "100", "200", null, List.of());
+    var third =
+        new OrderItem(
+            UUID.randomUUID(), UUID.randomUUID(), "Third", 62, "100", "6200", null, List.of());
+    var purchase =
+        new PurchaseSnapshot(
+            1,
+            order,
+            event,
+            buyer,
+            base.customerEmail(),
+            "1",
+            "2",
+            base.frozenAt(),
+            base.expiresAt(),
+            "VND",
+            base.eventTitle(),
+            base.eventStartsAt(),
+            base.eventEndsAt(),
+            null,
+            "QUANTITY",
+            null,
+            "6500",
+            "0",
+            "6500",
+            null,
+            List.of(first, second, third));
+    var command =
+        new Envelope<>(
+            original.messageId(),
+            original.messageType(),
+            1,
+            order,
+            "2",
+            original.occurredAt(),
+            order,
+            null,
+            null,
+            new IssueTickets(order, charge, purchase));
+    var watchedJdbc = org.mockito.Mockito.spy(jdbc);
+    var batchSizes = new ArrayList<Integer>();
+    org.mockito.Mockito.doAnswer(
+            invocation -> {
+              batchSizes.add(((List<?>) invocation.getArgument(1)).size());
+              return invocation.callRealMethod();
+            })
+        .when(watchedJdbc)
+        .batchUpdate(
+            org.mockito.ArgumentMatchers.anyString(),
+            org.mockito.ArgumentMatchers.<List<Object[]>>any(),
+            org.mockito.ArgumentMatchers.any(int[].class));
+    var watchedService =
+        new TicketService(
+            watchedJdbc,
+            JSON,
+            new JdbcTransactionManager(jdbc.getDataSource()),
+            tokens,
+            saga(),
+            applicationEventPublisher);
+    watchedService.issue(command);
+    assertThat(batchSizes).containsExactly(64, 1);
+    assertThat(
+            jdbc.queryForList(
+                "SELECT order_item_id,ordinal FROM ticket_schema.tbl_tickets ORDER BY order_item_id,ordinal"))
+        .hasSize(65);
+    assertThat(
+            jdbc.queryForObject(
+                "SELECT count(*) FROM ticket_schema.tbl_tickets WHERE ordinal=1", Integer.class))
+        .isEqualTo(3);
+    assertThat(
+            jdbc.queryForObject(
+                "SELECT count(*) FROM ticket_schema.tbl_tickets WHERE seat_id IS NULL AND sector_id IS NULL AND octet_length(qr_token_ciphertext)>0",
+                Integer.class))
+        .isEqualTo(65);
+    var originalTickets = service.listTickets(order, buyer).tickets();
+    var firstQr = service.qr(originalTickets.getFirst().ticketId(), buyer);
+    var lastQr = service.qr(originalTickets.getLast().ticketId(), buyer);
+    service.issue(
+        new Envelope<>(
+            UUID.randomUUID(),
+            original.messageType(),
+            1,
+            order,
+            "2",
+            Instant.now(),
+            order,
+            original.messageId(),
+            null,
+            command.data()));
+    assertThat(service.listTickets(order, buyer).tickets()).isEqualTo(originalTickets);
+    assertThat(service.qr(originalTickets.getFirst().ticketId(), buyer)).isEqualTo(firstQr);
+    assertThat(service.qr(originalTickets.getLast().ticketId(), buyer)).isEqualTo(lastQr);
+    assertThat(jdbc.queryForObject("SELECT count(*) FROM ticket_schema.tbl_tickets", Integer.class))
+        .isEqualTo(65);
+  }
+
+  @Test
+  void verifiesMissingExtraAndIncorrectTicketCountsWithOneGroupedQuery() throws Exception {
+    var original = issue();
+    service.issue(original);
+    var issuanceId =
+        jdbc.queryForObject(
+            "SELECT id FROM ticket_schema.tbl_issuances WHERE order_id=?", UUID.class, order);
+    var expectedOrderItemId = original.data().purchase().items().getFirst().orderItemId();
+    var watchedJdbc = org.mockito.Mockito.spy(jdbc);
+    var watchedService =
+        new TicketService(
+            watchedJdbc,
+            JSON,
+            new JdbcTransactionManager(jdbc.getDataSource()),
+            tokens,
+            saga(),
+            applicationEventPublisher);
+    watchedService.listTickets(order, buyer);
+    var groupedReads =
+        org.mockito.Mockito.mockingDetails(watchedJdbc).getInvocations().stream()
+            .filter(
+                invocation ->
+                    invocation.getMethod().getName().equals("queryForList")
+                        && invocation.getArgument(0).toString().contains("GROUP BY order_item_id"))
+            .count();
+    assertThat(groupedReads).isEqualTo(1);
+    watchedService.issue(
+        new Envelope<>(
+            UUID.randomUUID(),
+            original.messageType(),
+            original.schemaVersion(),
+            order,
+            original.aggregateVersion(),
+            original.occurredAt(),
+            order,
+            original.messageId(),
+            null,
+            original.data()));
+    var replayGroupedReads =
+        org.mockito.Mockito.mockingDetails(watchedJdbc).getInvocations().stream()
+            .filter(
+                invocation ->
+                    invocation.getMethod().getName().equals("queryForList")
+                        && invocation.getArgument(0).toString().contains("GROUP BY order_item_id"))
+            .count();
+    assertThat(replayGroupedReads).isEqualTo(2);
+    jdbc.update(
+        "DELETE FROM ticket_schema.tbl_tickets WHERE issuance_id=? AND ordinal=1", issuanceId);
+    assertThatThrownBy(() -> watchedService.listTickets(order, buyer))
+        .isInstanceOfSatisfying(
+            TicketProblem.class, failure -> assertThat(failure.status()).isEqualTo(503));
+    jdbc.update(
+        "INSERT INTO ticket_schema.tbl_tickets(id,issuance_id,event_id,order_item_id,ordinal,holder_subject,ticket_type_id,sector_id,seat_id,display_snapshot,state,qr_token_ciphertext,qr_key_version,qr_token_hash) SELECT gen_random_uuid(),issuance_id,event_id,?,1,holder_subject,ticket_type_id,sector_id,seat_id,display_snapshot,state,qr_token_ciphertext,qr_key_version,? FROM ticket_schema.tbl_tickets WHERE issuance_id=? LIMIT 1",
+        expectedOrderItemId,
+        UUID.randomUUID().toString(),
+        issuanceId);
+    assertThat(watchedService.listTickets(order, buyer).tickets()).hasSize(2);
+    jdbc.update(
+        "INSERT INTO ticket_schema.tbl_tickets(id,issuance_id,event_id,order_item_id,ordinal,holder_subject,ticket_type_id,sector_id,seat_id,display_snapshot,state,qr_token_ciphertext,qr_key_version,qr_token_hash) SELECT gen_random_uuid(),issuance_id,event_id,gen_random_uuid(),1,holder_subject,ticket_type_id,sector_id,seat_id,display_snapshot,state,qr_token_ciphertext,qr_key_version,? FROM ticket_schema.tbl_tickets WHERE issuance_id=? LIMIT 1",
+        UUID.randomUUID().toString(),
+        issuanceId);
+    assertThatThrownBy(() -> watchedService.listTickets(order, buyer))
+        .isInstanceOfSatisfying(
+            TicketProblem.class, failure -> assertThat(failure.status()).isEqualTo(503));
+    var finalGroupedReads =
+        org.mockito.Mockito.mockingDetails(watchedJdbc).getInvocations().stream()
+            .filter(
+                invocation ->
+                    invocation.getMethod().getName().equals("queryForList")
+                        && invocation.getArgument(0).toString().contains("GROUP BY order_item_id"))
+            .count();
+    assertThat(finalGroupedReads).isEqualTo(5);
+  }
+
+  @Test
+  void preservesCancellationAcrossReorderedIssuanceRecovery() throws Exception {
+    var oldCommand = issue();
+    service.issue(oldCommand);
+    service.cancel(cancellation());
+    assertThat(service.voidCancelled(20)).isEqualTo(2);
+    var staleCommand =
+        new Envelope<>(
+            UUID.randomUUID(),
+            oldCommand.messageType(),
+            oldCommand.schemaVersion(),
+            oldCommand.aggregateId(),
+            oldCommand.aggregateVersion(),
+            Instant.now(),
+            oldCommand.correlationId(),
+            oldCommand.messageId(),
+            oldCommand.traceparent(),
+            oldCommand.data());
+    service.issue(staleCommand);
+    assertThat(
+            jdbc.queryForObject(
+                "SELECT state FROM ticket_schema.tbl_issuances WHERE order_id=?",
+                String.class,
+                order))
+        .isEqualTo("COMPLETED");
+    assertThat(
+            jdbc.queryForObject(
+                "SELECT count(*) FROM ticket_schema.tbl_tickets WHERE state='VOID'", Integer.class))
+        .isEqualTo(2);
+    assertThat(
+            jdbc.queryForObject(
+                "SELECT count(*) FROM ticket_schema.tbl_tickets WHERE state='VALID'",
+                Integer.class))
+        .isZero();
+    assertThat(service.voidCancelled(20)).isZero();
+    assertThat(jdbc.queryForObject("SELECT count(*) FROM ticket_schema.tbl_tickets", Integer.class))
+        .isEqualTo(2);
   }
 
   @Test

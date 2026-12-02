@@ -43,6 +43,9 @@ public class PaymentWorker {
   @Value("${payment.outbox.publish-batch-size:20}")
   private int outboxPublishBatchSize;
 
+  @Value("${payment.outbox.wave-size:16}")
+  private int waveSize = 16;
+
   @Value("${payment.refund.query-after:PT1M}")
   private Duration refundQueryAfter;
 
@@ -56,38 +59,95 @@ public class PaymentWorker {
       fixedDelayString = "${payment.outbox.poll-delay:1000}",
       initialDelayString = "${payment.worker.initial-delay:0}")
   public void publishOutbox() {
+    if (outboxPublishBatchSize < 1
+        || waveSize < 1
+        || waveSize > 32
+        || lease == null
+        || lease.isNegative()
+        || lease.isZero()
+        || confirmTimeout == null
+        || confirmTimeout.isNegative()
+        || confirmTimeout.isZero()
+        || lease.compareTo(confirmTimeout) <= 0)
+      throw new IllegalArgumentException("Invalid outbox configuration");
+    if (Thread.currentThread().isInterrupted()) return;
+    long startedAt = System.nanoTime();
+    long leaseNanos = lease.toNanos();
+    long timeoutNanos = confirmTimeout.toNanos();
     Instant now = Instant.now();
-    var claimedMessages = messaging.claimOutbox(now, now.plus(lease), outboxPublishBatchSize);
-    for (var storedMessage : claimedMessages) {
+    // Một claim TX commit trước mọi send; không drain nhiều wave trong một invocation.
+    var claimedMessages =
+        messaging.claimOutbox(
+            now, now.plus(lease), Math.min(100, Math.min(outboxPublishBatchSize, waveSize)));
+    var correlations = new java.util.ArrayList<CorrelationData>(claimedMessages.size());
+    long[] deadlines = new long[claimedMessages.size()];
+    boolean[] failed = new boolean[claimedMessages.size()];
+    boolean[] resolved = new boolean[claimedMessages.size()];
+    for (int index = 0; index < claimedMessages.size(); index++) correlations.add(null);
+    for (int index = 0; index < claimedMessages.size(); index++) {
+      if (Thread.currentThread().isInterrupted()
+          || System.nanoTime() - startedAt >= leaseNanos - timeoutNanos) break;
+      var storedMessage = claimedMessages.get(index);
       try {
         var properties = new MessageProperties();
         properties.setMessageId(storedMessage.getMessageId().toString());
         properties.setContentType(MessageProperties.CONTENT_TYPE_JSON);
         properties.setDeliveryMode(MessageDeliveryMode.PERSISTENT);
-        var correlation = new CorrelationData(storedMessage.getMessageId().toString());
-        // Confirm chỉ nói broker nhận message; không cập nhật Saga ở worker này.
-        rabbitTemplate.send(
-            exchange,
-            storedMessage.getMessageType(),
+        var outgoing =
             new Message(
-                storedMessage.getPayload().toString().getBytes(StandardCharsets.UTF_8), properties),
-            correlation);
-        var confirm = correlation.getFuture().get(confirmTimeout.toMillis(), TimeUnit.MILLISECONDS);
-        if (!confirm.isAck() || correlation.getReturned() != null)
-          throw new IllegalStateException("Message not routed");
-        messaging.markPublished(
-            storedMessage.getMessageId(), storedMessage.getAttempts(), Instant.now());
-      } catch (Exception ex) {
-        messaging.rescheduleOutbox(
+                storedMessage.getPayload().toString().getBytes(StandardCharsets.UTF_8), properties);
+        if (Thread.currentThread().isInterrupted()
+            || System.nanoTime() - startedAt >= leaseNanos - timeoutNanos) break;
+        var correlation = new CorrelationData(java.util.UUID.randomUUID().toString());
+        correlations.set(index, correlation);
+        deadlines[index] = System.nanoTime() + timeoutNanos;
+        rabbitTemplate.send(exchange, storedMessage.getMessageType(), outgoing, correlation);
+      } catch (RuntimeException unavailable) {
+        failed[index] = true;
+        resolved[index] = true;
+      }
+    }
+    // Thu mọi outcome trước khi ghi DB; không cấp lại timeout cho future sau.
+    for (int index = 0; index < claimedMessages.size(); index++) {
+      var correlation = correlations.get(index);
+      if (resolved[index] || correlation == null) continue;
+      if (Thread.currentThread().isInterrupted() && !correlation.getFuture().isDone()) continue;
+      try {
+        var confirm =
+            correlation
+                .getFuture()
+                .get(Math.max(0, deadlines[index] - System.nanoTime()), TimeUnit.NANOSECONDS);
+        failed[index] = !confirm.isAck() || correlation.getReturned() != null;
+        resolved[index] = true;
+      } catch (InterruptedException interrupted) {
+        Thread.currentThread().interrupt();
+      } catch (java.util.concurrent.ExecutionException
+          | java.util.concurrent.TimeoutException
+          | RuntimeException unavailable) {
+        failed[index] = true;
+        resolved[index] = true;
+      }
+    }
+    for (int index = 0; index < claimedMessages.size(); index++) {
+      if (!resolved[index]) continue;
+      var storedMessage = claimedMessages.get(index);
+      try {
+        if (!failed[index])
+          messaging.markPublished(
+              storedMessage.getMessageId(), storedMessage.getAttempts(), Instant.now());
+        else
+          messaging.rescheduleOutbox(
+              storedMessage.getMessageId(),
+              storedMessage.getAttempts(),
+              Instant.now()
+                  .plusSeconds(Math.min(300, 1L << Math.min(8, storedMessage.getAttempts()))),
+              "BROKER_DELIVERY_UNCONFIRMED");
+      } catch (RuntimeException databaseFailure) {
+        // DB completion lỗi vẫn giữ pending/lease; không ghi lại thành broker failure.
+        log.warn(
+            "Payment outbox completion failed messageId={} exceptionType={}",
             storedMessage.getMessageId(),
-            storedMessage.getAttempts(),
-            Instant.now()
-                .plusSeconds(Math.min(300, 1L << Math.min(8, storedMessage.getAttempts()))),
-            "BROKER_DELIVERY_UNCONFIRMED");
-        if (ex instanceof InterruptedException) {
-          Thread.currentThread().interrupt();
-          return;
-        }
+            databaseFailure.getClass().getSimpleName());
       }
     }
   }

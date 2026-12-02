@@ -31,6 +31,9 @@ public final class TicketOutboxPublisher {
   private final Duration confirmTimeout, lease;
   private final TicketSagaMessages saga;
 
+  @Value("${ticket.outbox.wave-size:16}")
+  private int waveSize = 16;
+
   private record Pending(
       UUID id,
       UUID aggregate,
@@ -69,11 +72,22 @@ public final class TicketOutboxPublisher {
   }
 
   public int publishBatch(int batch) {
-    int published = 0;
-    for (int i = 0; i < batch; i++) {
-      Pending message = claim();
-      if (message == null) break;
-      String failure = null;
+    if (batch < 1 || waveSize < 1 || waveSize > 32)
+      throw new IllegalArgumentException("Invalid outbox batch");
+    if (Thread.currentThread().isInterrupted()) return 0;
+    long startedAt = System.nanoTime();
+    long timeoutNanos = confirmTimeout.toNanos();
+    long leaseNanos = lease.toNanos();
+    var messages = claimBatch(Math.min(100, Math.min(batch, waveSize)));
+    var correlations = new ArrayList<CorrelationData>(messages.size());
+    long[] deadlines = new long[messages.size()];
+    String[] failures = new String[messages.size()];
+    boolean[] resolved = new boolean[messages.size()];
+    for (int index = 0; index < messages.size(); index++) correlations.add(null);
+    for (int index = 0; index < messages.size(); index++) {
+      if (Thread.currentThread().isInterrupted()
+          || System.nanoTime() - startedAt >= leaseNanos - timeoutNanos) break;
+      Pending message = messages.get(index);
       try {
         if (message.schema() != 1) throw new IllegalArgumentException("Invalid stored message");
         var data = json.readTree(message.data());
@@ -100,47 +114,75 @@ public final class TicketOutboxPublisher {
         properties.setType(message.type());
         properties.setCorrelationId(message.correlation().toString());
         if (message.trace() != null) properties.setHeader("traceparent", message.trace());
-        var correlation = new CorrelationData(message.id().toString());
-        rabbit.send(
-            rabbit.getExchange(),
-            routingKey,
-            new Message(json.writeValueAsBytes(envelope), properties),
-            correlation);
-        var confirm = correlation.getFuture().get(confirmTimeout.toMillis(), TimeUnit.MILLISECONDS);
-        if (!confirm.ack()) failure = "BROKER_NACK";
-        else if (correlation.getReturned() != null) failure = "UNROUTABLE";
-        else
+        var outgoing = new Message(json.writeValueAsBytes(envelope), properties);
+        if (Thread.currentThread().isInterrupted()
+            || System.nanoTime() - startedAt >= leaseNanos - timeoutNanos) break;
+        var correlation = new CorrelationData(UUID.randomUUID().toString());
+        correlations.set(index, correlation);
+        deadlines[index] = System.nanoTime() + timeoutNanos;
+        rabbit.send(rabbit.getExchange(), routingKey, outgoing, correlation);
+      } catch (RuntimeException unavailable) {
+        failures[index] = "BROKER_UNAVAILABLE";
+        resolved[index] = true;
+      }
+    }
+    // Thu confirm toàn wave trước completion; future trễ không có callback ghi DB.
+    for (int index = 0; index < messages.size(); index++) {
+      var correlation = correlations.get(index);
+      if (resolved[index] || correlation == null) continue;
+      if (Thread.currentThread().isInterrupted() && !correlation.getFuture().isDone()) continue;
+      try {
+        var confirm =
+            correlation
+                .getFuture()
+                .get(Math.max(0, deadlines[index] - System.nanoTime()), TimeUnit.NANOSECONDS);
+        if (!confirm.ack()) failures[index] = "BROKER_NACK";
+        else if (correlation.getReturned() != null) failures[index] = "UNROUTABLE";
+        resolved[index] = true;
+      } catch (InterruptedException interrupted) {
+        Thread.currentThread().interrupt();
+      } catch (java.util.concurrent.ExecutionException
+          | java.util.concurrent.TimeoutException
+          | RuntimeException unavailable) {
+        failures[index] = "BROKER_UNAVAILABLE";
+        resolved[index] = true;
+      }
+    }
+    int published = 0;
+    for (int index = 0; index < messages.size(); index++) {
+      if (!resolved[index]) continue;
+      var message = messages.get(index);
+      try {
+        if (failures[index] == null)
           published +=
               jdbc.update(
                   "UPDATE ticket_schema.tbl_outbox_messages SET published_at=clock_timestamp(),last_error_code=NULL WHERE message_id=? AND attempts=? AND published_at IS NULL",
                   message.id(),
                   message.attempt());
-      } catch (InterruptedException interrupted) {
-        Thread.currentThread().interrupt();
-        failure = "INTERRUPTED";
-      } catch (java.util.concurrent.ExecutionException
-          | java.util.concurrent.TimeoutException
-          | RuntimeException unavailable) {
-        failure = "BROKER_UNAVAILABLE";
+        else
+          jdbc.update(
+              "UPDATE ticket_schema.tbl_outbox_messages SET last_error_code=?,next_attempt_at=clock_timestamp()+(? * interval '1 millisecond') WHERE message_id=? AND attempts=? AND published_at IS NULL",
+              failures[index],
+              retryMillis(message.attempt()),
+              message.id(),
+              message.attempt());
+      } catch (RuntimeException databaseFailure) {
+        org.slf4j.LoggerFactory.getLogger(TicketOutboxPublisher.class)
+            .warn(
+                "Ticket outbox completion failed messageId={} exceptionType={}",
+                message.id(),
+                databaseFailure.getClass().getSimpleName());
       }
-      if (failure != null)
-        jdbc.update(
-            "UPDATE ticket_schema.tbl_outbox_messages SET last_error_code=?,next_attempt_at=clock_timestamp()+(? * interval '1 millisecond') WHERE message_id=? AND attempts=? AND published_at IS NULL",
-            failure,
-            retryMillis(message.attempt()),
-            message.id(),
-            message.attempt());
-      if (Thread.currentThread().isInterrupted()) break;
     }
     return published;
   }
 
-  private Pending claim() {
+  private List<Pending> claimBatch(int limit) {
     return transactions.execute(
         status -> {
           var rows =
               jdbc.query(
-                  "SELECT * FROM ticket_schema.tbl_outbox_messages WHERE published_at IS NULL AND next_attempt_at<=clock_timestamp() ORDER BY occurred_at,message_id FOR UPDATE SKIP LOCKED LIMIT 1",
+                  "SELECT * FROM ticket_schema.tbl_outbox_messages WHERE published_at IS NULL AND next_attempt_at<=clock_timestamp() ORDER BY occurred_at,message_id LIMIT ? FOR UPDATE SKIP LOCKED",
                   (r, n) ->
                       new Pending(
                           r.getObject("message_id", UUID.class),
@@ -153,15 +195,16 @@ public final class TicketOutboxPublisher {
                           r.getObject("correlation_id", UUID.class),
                           r.getObject("causation_id", UUID.class),
                           r.getString("traceparent"),
-                          Math.addExact(r.getInt("attempts"), 1)));
-          if (rows.isEmpty()) return null;
-          var message = rows.getFirst();
-          jdbc.update(
-              "UPDATE ticket_schema.tbl_outbox_messages SET attempts=?,next_attempt_at=clock_timestamp()+(? * interval '1 millisecond') WHERE message_id=?",
-              message.attempt(),
-              lease.toMillis(),
-              message.id());
-          return message;
+                          Math.addExact(r.getInt("attempts"), 1)),
+                  limit);
+          // Toàn wave nhận lease trong cùng transaction trước khi được gửi.
+          for (var message : rows)
+            jdbc.update(
+                "UPDATE ticket_schema.tbl_outbox_messages SET attempts=?,next_attempt_at=clock_timestamp()+(? * interval '1 millisecond') WHERE message_id=?",
+                message.attempt(),
+                lease.toMillis(),
+                message.id());
+          return rows;
         });
   }
 

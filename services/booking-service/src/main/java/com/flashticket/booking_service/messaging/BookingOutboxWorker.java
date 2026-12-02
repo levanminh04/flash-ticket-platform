@@ -1,15 +1,26 @@
 package com.flashticket.booking_service.messaging;
 
+import com.flashticket.booking_service.dto.message.OrderCompleted;
+import com.flashticket.booking_service.dto.message.PaymentDecision;
 import com.flashticket.booking_service.exception.ErrorCode;
-import com.flashticket.booking_service.messaging.repository.OutboxMessageRepository;
+import com.flashticket.booking_service.mapper.OutboxMessageMapper;
 import com.flashticket.booking_service.messaging.service.MessagingService;
-import java.time.Instant;
-import java.util.List;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import lombok.RequiredArgsConstructor;
 import org.slf4j.LoggerFactory;
+import org.springframework.amqp.AmqpException;
+import org.springframework.amqp.core.MessageDeliveryMode;
+import org.springframework.amqp.core.MessageProperties;
+import org.springframework.amqp.rabbit.connection.CorrelationData;
+import org.springframework.amqp.rabbit.core.RabbitTemplate;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
-import org.springframework.data.domain.PageRequest;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
@@ -21,27 +32,129 @@ import org.springframework.stereotype.Component;
     havingValue = "true",
     matchIfMissing = true)
 public class BookingOutboxWorker {
-  private final OutboxMessageRepository outboxMessageRepository;
   private final MessagingService messagingService;
+  private final OutboxMessageMapper outboxMessageMapper;
+  private final RabbitTemplate rabbitTemplate;
 
   @Value("${booking.outbox.batch-size:20}")
   private int batchSize;
 
+  @Value("${booking.outbox.wave-size:16}")
+  private int waveSize = 16;
+
+  @Value("${booking.outbox.claim-lease:PT2M}")
+  private Duration claimLease = Duration.ofMinutes(2);
+
+  @Value("${booking.outbox.confirm-timeout:PT5S}")
+  private Duration confirmTimeout;
+
+  @Value("${spring.rabbitmq.template.exchange:business.ex}")
+  private String exchange;
+
   @Scheduled(fixedDelayString = "${booking.outbox.poll-interval:PT2S}")
   public void publishDueBookingMessages() {
-    // Chỉ truyền ID; service đọc lại row có khóa trong transaction riêng.
-    var dueMessageIds =
-        outboxMessageRepository.findDueBookingMessageIds(
-            List.of("booking.payment-decision.v1", "booking.order-completed.v1"),
-            Instant.now(),
-            PageRequest.of(0, batchSize));
-    for (var messageId : dueMessageIds) {
-      if (Thread.currentThread().isInterrupted()) break;
+    if (batchSize < 1
+        || waveSize < 1
+        || waveSize > 32
+        || claimLease == null
+        || claimLease.isNegative()
+        || claimLease.isZero()
+        || confirmTimeout == null
+        || confirmTimeout.isNegative()
+        || confirmTimeout.isZero()
+        || claimLease.compareTo(confirmTimeout) <= 0)
+      throw new IllegalArgumentException("Invalid outbox configuration");
+    if (Thread.currentThread().isInterrupted()) return;
+    long startedAt = System.nanoTime();
+    long leaseNanos = claimLease.toNanos();
+    long timeoutNanos = confirmTimeout.toNanos();
+    // Claim qua proxy đã commit lease/attempt trước khi chạm broker.
+    var claimedMessages =
+        messagingService.claimBookingMessages(
+            Math.min(100, Math.min(batchSize, waveSize)), claimLease);
+    var correlations = new ArrayList<CorrelationData>(claimedMessages.size());
+    long[] deadlines = new long[claimedMessages.size()];
+    ErrorCode[] failures = new ErrorCode[claimedMessages.size()];
+    boolean[] resolved = new boolean[claimedMessages.size()];
+    for (int index = 0; index < claimedMessages.size(); index++) correlations.add(null);
+    for (int index = 0; index < claimedMessages.size(); index++) {
+      if (Thread.currentThread().isInterrupted()
+          || System.nanoTime() - startedAt >= leaseNanos - timeoutNanos) break;
+      var row = claimedMessages.get(index);
       try {
-        messagingService.publishBookingMessage(messageId);
-      } catch (RuntimeException exception) {
+        var envelope =
+            "booking.payment-decision.v1".equals(row.getMessageType())
+                ? outboxMessageMapper.toEnvelope(row, PaymentDecision.class)
+                : outboxMessageMapper.toEnvelope(row, OrderCompleted.class);
+        var properties = new MessageProperties();
+        properties.setDeliveryMode(MessageDeliveryMode.PERSISTENT);
+        properties.setMessageId(envelope.messageId().toString());
+        properties.setCorrelationId(envelope.correlationId().toString());
+        var message = rabbitTemplate.getMessageConverter().toMessage(envelope, properties);
+        message
+            .getMessageProperties()
+            .getHeaders()
+            .keySet()
+            .removeAll(Set.of("__TypeId__", "__ContentTypeId__", "__KeyTypeId__"));
+        // Mapping/converter cũng tiêu lease; kiểm lại ngay trước send.
+        if (Thread.currentThread().isInterrupted()
+            || System.nanoTime() - startedAt >= leaseNanos - timeoutNanos) break;
+        var correlation = new CorrelationData(UUID.randomUUID().toString());
+        correlations.set(index, correlation);
+        deadlines[index] = System.nanoTime() + timeoutNanos;
+        rabbitTemplate.send(exchange, envelope.messageType(), message, correlation);
+      } catch (com.flashticket.booking_service.exception.BusinessException
+          | jakarta.validation.ConstraintViolationException
+          | tools.jackson.core.JacksonException invalid) {
+        failures[index] = ErrorCode.INVALID_MESSAGE;
+        resolved[index] = true;
+      } catch (AmqpException unavailable) {
+        failures[index] = ErrorCode.MESSAGE_BROKER_UNAVAILABLE;
+        resolved[index] = true;
+      } catch (RuntimeException unavailable) {
+        failures[index] = ErrorCode.MESSAGE_BROKER_UNAVAILABLE;
+        resolved[index] = true;
+      }
+    }
+    // Gửi toàn wave trước khi đợi; mỗi future chỉ dùng phần deadline còn lại.
+    for (int index = 0; index < claimedMessages.size(); index++) {
+      var correlation = correlations.get(index);
+      if (resolved[index] || correlation == null) continue;
+      if (Thread.currentThread().isInterrupted() && !correlation.getFuture().isDone()) continue;
+      try {
+        var confirm =
+            correlation
+                .getFuture()
+                .get(Math.max(0, deadlines[index] - System.nanoTime()), TimeUnit.NANOSECONDS);
+        if (!confirm.ack() || correlation.getReturned() != null)
+          failures[index] = ErrorCode.MESSAGE_PUBLISH_FAILED;
+        resolved[index] = true;
+      } catch (InterruptedException interrupted) {
+        Thread.currentThread().interrupt();
+      } catch (TimeoutException timeout) {
+        failures[index] = ErrorCode.DEPENDENCY_TIMEOUT;
+        resolved[index] = true;
+      } catch (ExecutionException | RuntimeException unavailable) {
+        failures[index] = ErrorCode.MESSAGE_BROKER_UNAVAILABLE;
+        resolved[index] = true;
+      }
+    }
+    // Thu xong outcomes mới ghi DB; lỗi completion không đổi thành lỗi broker.
+    for (int index = 0; index < claimedMessages.size(); index++) {
+      if (!resolved[index]) continue;
+      var row = claimedMessages.get(index);
+      try {
+        if (failures[index] == null)
+          messagingService.markBookingMessagePublished(row.getMessageId(), row.getAttempts());
+        else
+          messagingService.rescheduleBookingMessage(
+              row.getMessageId(), row.getAttempts(), failures[index].name());
+      } catch (RuntimeException databaseFailure) {
         LoggerFactory.getLogger(BookingOutboxWorker.class)
-            .warn("Outbox messageId={} errorCode={}", messageId, ErrorCode.from(exception));
+            .warn(
+                "Outbox messageId={} completionErrorCode={}",
+                row.getMessageId(),
+                ErrorCode.from(databaseFailure));
       }
     }
   }

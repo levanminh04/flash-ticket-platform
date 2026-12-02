@@ -25,6 +25,22 @@ public interface OutboxMessageRepository extends JpaRepository<OutboxMessage, UU
       @Param("now") Instant now,
       Pageable pageable);
 
+  @Query(
+      value =
+          """
+      SELECT m.*
+      FROM booking_schema.tbl_outbox_messages AS m
+      WHERE m.published_at IS NULL
+        AND m.next_attempt_at <= :dueAt
+        AND m.message_type IN ('booking.payment-decision.v1', 'booking.order-completed.v1')
+      ORDER BY m.occurred_at, m.message_id
+      LIMIT :limit
+      FOR UPDATE OF m SKIP LOCKED
+      """,
+      nativeQuery = true)
+  List<OutboxMessage> findDueBookingMessagesForClaim(
+      @Param("dueAt") Instant dueAt, @Param("limit") int limit);
+
   @Lock(LockModeType.PESSIMISTIC_WRITE)
   Optional<OutboxMessage> findLockedByMessageId(UUID messageId);
 }

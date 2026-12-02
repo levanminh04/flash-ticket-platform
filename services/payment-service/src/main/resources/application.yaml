@@ -95,6 +95,7 @@ app:
 payment:
   outbox:
     publish-batch-size: ${PAYMENT_OUTBOX_PUBLISH_BATCH_SIZE:20}
+    wave-size: ${PAYMENT_OUTBOX_WAVE_SIZE:16}
     batch-size: ${PAYMENT_WORKER_BATCH_SIZE:20}
     poll-delay: ${PAYMENT_OUTBOX_POLL_DELAY:1000}
   listeners:
