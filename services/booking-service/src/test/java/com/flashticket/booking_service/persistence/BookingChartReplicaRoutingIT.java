@@ -1969,6 +1969,9 @@ class BookingChartReplicaRoutingIT {
         .withBean(
             org.springframework.amqp.rabbit.core.RabbitTemplate.class,
             () -> mock(org.springframework.amqp.rabbit.core.RabbitTemplate.class))
+        .withBean(
+            com.flashticket.booking_service.cache.CacheInvalidationOutbox.class,
+            () -> mock(com.flashticket.booking_service.cache.CacheInvalidationOutbox.class))
         .withBean(RedisService.class, () -> mock(RedisService.class))
         .withPropertyValues(
             "app.db.write.jdbc-url=jdbc:postgresql://127.0.0.1:%d/booking_db?sslmode=disable&targetServerType=primary"

@@ -44,7 +44,9 @@ class TicketApiTests {
                 operations,
                 org.mockito.Mockito.mock(
                     com.flashticket.ticket_service.redis.service.RedisService.class),
-                new tools.jackson.databind.json.JsonMapper()));
+                new tools.jackson.databind.json.JsonMapper(),
+                org.mockito.Mockito.mock(
+                    com.flashticket.ticket_service.cache.CacheInvalidationOutbox.class)));
     org.springframework.test.util.ReflectionTestUtils.setField(
         cache, "cacheTtl", java.time.Duration.ZERO);
     mvc =

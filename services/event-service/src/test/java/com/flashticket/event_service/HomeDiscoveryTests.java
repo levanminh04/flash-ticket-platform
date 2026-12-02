@@ -107,7 +107,10 @@ class HomeDiscoveryTests {
         .set(anyString(), anyString(), any(java.time.Duration.class));
     var cache =
         new com.flashticket.event_service.application.EventPublicCacheService(
-            service, redis, new tools.jackson.databind.json.JsonMapper());
+            service,
+            redis,
+            new tools.jackson.databind.json.JsonMapper(),
+            mock(com.flashticket.event_service.cache.CacheInvalidationOutbox.class));
     org.springframework.test.util.ReflectionTestUtils.setField(cache, "enabled", true);
     org.springframework.test.util.ReflectionTestUtils.setField(
         cache, "keyPrefix", "fixture:event:");
@@ -157,8 +160,8 @@ class HomeDiscoveryTests {
     verify(publisher)
         .publishEvent(
             any(com.flashticket.event_service.application.event.PublicEventDataChangedEvent.class));
-    // Unit kiểm namespace, không thay kiểm AFTER_COMMIT bằng transaction thật.
-    cache.invalidatePublicCache();
+    // Fixture mô phỏng worker đổi token; transaction/outbox thật được kiểm trong IT.
+    redis.set("fixture:event:generation", UUID.randomUUID().toString());
 
     assertThat(controller.homeDiscovery()).isEqualTo(second);
     verify(repo, times(2)).homeDiscovery();

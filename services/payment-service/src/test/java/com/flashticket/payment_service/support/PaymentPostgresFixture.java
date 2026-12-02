@@ -230,7 +230,7 @@ public final class PaymentPostgresFixture {
   private static void initializeSchema() throws Exception {
     psql(
         false,
-        "create role payment_owner nologin; create schema payment_schema authorization payment_owner;");
+        "create role payment_owner nologin; create role payment_app nologin; create schema payment_schema authorization payment_owner;");
     Path repository =
         Path.of(System.getProperty("basedir", ".")).resolve("../..").normalize().toAbsolutePath();
     primary.copyFileToContainer(
@@ -240,6 +240,10 @@ public final class PaymentPostgresFixture {
     primary.copyFileToContainer(
         MountableFile.forHostPath(repository.resolve("services/99-table-prefix.sql")),
         "/tmp/99-table-prefix.sql");
+    primary.copyFileToContainer(
+        MountableFile.forHostPath(
+            repository.resolve("deploy/migration/cache-invalidation-outbox/payment.sql")),
+        "/tmp/cache-outbox.sql");
     var result =
         primary.execInContainer(
             "psql",
@@ -254,7 +258,9 @@ public final class PaymentPostgresFixture {
             "-f",
             "/tmp/30-payment.sql",
             "-f",
-            "/tmp/99-table-prefix.sql");
+            "/tmp/99-table-prefix.sql",
+            "-f",
+            "/tmp/cache-outbox.sql");
     assertThat(result.getExitCode()).withFailMessage(result.getStderr()).isZero();
     awaitReplay();
     assertThat(psql(true, "select to_regclass('payment_schema.tbl_refunds') is not null"))
@@ -276,7 +282,7 @@ public final class PaymentPostgresFixture {
     psql(true, "select pg_wal_replay_resume()");
     psql(
         false,
-        "TRUNCATE payment_schema.tbl_order_payment_snapshots, payment_schema.tbl_event_finance_snapshots, payment_schema.tbl_event_refund_runs, payment_schema.tbl_event_payouts, payment_schema.tbl_outbox_messages, payment_schema.tbl_inbox_messages CASCADE");
+        "TRUNCATE payment_schema.tbl_cache_invalidation_jobs, payment_schema.tbl_order_payment_snapshots, payment_schema.tbl_event_finance_snapshots, payment_schema.tbl_event_refund_runs, payment_schema.tbl_event_payouts, payment_schema.tbl_outbox_messages, payment_schema.tbl_inbox_messages CASCADE");
     // Chỉ purge queues của broker fixture; không để redelivery từ ca trước lọt sang ca sau.
     var factory = new com.rabbitmq.client.ConnectionFactory();
     factory.setHost("127.0.0.1");

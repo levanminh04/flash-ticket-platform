@@ -112,6 +112,7 @@ import tools.jackson.databind.json.JsonMapper;
     properties = {
       "spring.autoconfigure.exclude=",
       "spring.jpa.hibernate.ddl-auto=none",
+      "cache.invalidation-outbox.worker-enabled=false",
       "spring.jpa.properties.hibernate.default_schema=booking_schema"
     })
 @AutoConfigureTestDatabase(replace = AutoConfigureTestDatabase.Replace.NONE)
@@ -123,6 +124,8 @@ import tools.jackson.databind.json.JsonMapper;
   SalesStatisticsCacheService.class,
   BuyerOrdersCacheService.class,
   AvailabilityCacheService.class,
+  com.flashticket.booking_service.cache.CacheInvalidationOutbox.class,
+  com.flashticket.booking_service.cache.CacheInvalidationWorker.class,
   RedisService.class,
   AvailabilityServiceImpl.class,
   com.flashticket.booking_service.promotion.service.impl.PromotionServiceImpl.class,
@@ -239,6 +242,7 @@ class BookingPersistenceIT {
                 POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
         var statement = connection.createStatement()) {
       statement.execute("CREATE ROLE booking_owner NOLOGIN");
+      statement.execute("CREATE ROLE booking_app NOLOGIN");
     }
     Path repository = Path.of(System.getProperty("basedir", ".")).resolve("../..").normalize();
     Path schema = repository.resolve("docs/architecture/data/postgres/20-booking.sql");
@@ -248,6 +252,10 @@ class BookingPersistenceIT {
     POSTGRES.copyFileToContainer(
         MountableFile.forHostPath(prefix.toString()), "/tmp/99-table-prefix.sql");
 
+    POSTGRES.copyFileToContainer(
+        MountableFile.forHostPath(
+            repository.resolve("deploy/migration/cache-invalidation-outbox/booking.sql")),
+        "/tmp/cache-outbox.sql");
     var result =
         POSTGRES.execInContainer(
             "psql",
@@ -263,8 +271,43 @@ class BookingPersistenceIT {
             "-f",
             "/tmp/20-booking.sql",
             "-f",
-            "/tmp/99-table-prefix.sql");
+            "/tmp/99-table-prefix.sql",
+            "-f",
+            "/tmp/cache-outbox.sql");
     assertThat(result.getExitCode()).withFailMessage(result.getStderr()).isZero();
+  }
+
+  private void drainCacheInvalidations() {
+    var worker =
+        context.getBean(com.flashticket.booking_service.cache.CacheInvalidationWorker.class);
+    Object target = org.springframework.test.util.AopTestUtils.getUltimateTargetObject(worker);
+    var executor =
+        (java.util.concurrent.ExecutorService)
+            org.springframework.test.util.ReflectionTestUtils.getField(target, "executor");
+    var writer =
+        new org.springframework.jdbc.core.JdbcTemplate(
+            context.getBean("writeDs", javax.sql.DataSource.class));
+    org.awaitility.Awaitility.await()
+        .atMost(java.time.Duration.ofSeconds(10))
+        .untilAsserted(
+            () -> {
+              org.springframework.test.util.ReflectionTestUtils.setField(
+                  target, "workerEnabled", true);
+              try {
+                worker.dispatchInvalidations();
+                // Barrier cùng executor: kiểm DB sau khi batch thật đã kết thúc, không dựa vào
+                // sleep.
+                executor.submit(() -> {}).get(10, java.util.concurrent.TimeUnit.SECONDS);
+              } finally {
+                org.springframework.test.util.ReflectionTestUtils.setField(
+                    target, "workerEnabled", false);
+              }
+              assertThat(
+                      writer.queryForObject(
+                          "select count(*) from booking_schema.tbl_cache_invalidation_jobs",
+                          Long.class))
+                  .isZero();
+            });
   }
 
   @Autowired EntityManager em;
@@ -11341,6 +11384,7 @@ class BookingPersistenceIT {
   @Test
   @Transactional(propagation = Propagation.NOT_SUPPORTED)
   void availabilityCacheInvalidationRunsAfterCommitAndNotAfterRollback() {
+    drainCacheInvalidations();
     var values = availabilityRedisTemplate.opsForValue();
     UUID committedEvent = UUID.randomUUID();
     UUID rolledBackEvent = UUID.randomUUID();
@@ -11353,6 +11397,11 @@ class BookingPersistenceIT {
               applicationEventPublisher.publishEvent(new AvailabilityChangedEvent(committedEvent));
               org.mockito.Mockito.verifyNoInteractions(values);
             });
+    assertThat(
+            jdbc.queryForObject(
+                "select count(*) from booking_schema.tbl_cache_invalidation_jobs", Long.class))
+        .isPositive();
+    drainCacheInvalidations();
     org.mockito.Mockito.verify(values)
         .set(
             org.mockito.ArgumentMatchers.eq(prefix + committedEvent + ":generation"),
@@ -11375,6 +11424,7 @@ class BookingPersistenceIT {
   @Test
   @Transactional(propagation = Propagation.NOT_SUPPORTED)
   void inventoryWritersInvalidateAvailabilityForAllSalesModes() {
+    drainCacheInvalidations();
     var values = availabilityRedisTemplate.opsForValue();
     Object target =
         org.springframework.test.util.AopTestUtils.getUltimateTargetObject(orderService);
@@ -11397,10 +11447,12 @@ class BookingPersistenceIT {
               target,
               "reservationHoldDuration",
               outcome.equals("expiry") ? Duration.ofSeconds(1) : previousDuration);
+          drainCacheInvalidations();
           org.mockito.Mockito.clearInvocations(values);
           var order =
               orderService.createOrder(
                   "cache-buyer", UUID.randomUUID(), createOrderRequest(config, 2));
+          drainCacheInvalidations();
           org.mockito.Mockito.verify(values)
               .set(
                   org.mockito.ArgumentMatchers.eq(generationKey),
@@ -11415,9 +11467,11 @@ class BookingPersistenceIT {
           UUID chargeId = UUID.randomUUID();
           String orderVersion = null;
           if (outcome.equals("failed") || outcome.equals("event-committed")) {
+            drainCacheInvalidations();
             org.mockito.Mockito.clearInvocations(values);
             var purchase = orderService.preparePurchaseSnapshot("cache-buyer", order.getOrderId());
             // Freeze đổi cache buyer, nhưng không đổi inventory/cache ghế.
+            drainCacheInvalidations();
             org.mockito.Mockito.verify(values, org.mockito.Mockito.never())
                 .set(
                     org.mockito.ArgumentMatchers.eq(generationKey),
@@ -11445,6 +11499,7 @@ class BookingPersistenceIT {
             assertThat(decision.outcome())
                 .isEqualTo(
                     com.flashticket.booking_service.dto.message.PaymentDecision.Outcome.ACCEPTED);
+            drainCacheInvalidations();
             org.mockito.Mockito.verify(values)
                 .set(
                     org.mockito.ArgumentMatchers.eq(generationKey),
@@ -11456,6 +11511,7 @@ class BookingPersistenceIT {
                         order.getOrderId()))
                 .isEqualTo("COMMITTED");
           }
+          drainCacheInvalidations();
           org.mockito.Mockito.clearInvocations(values);
           if (outcome.equals("cancel")) {
             orderService.cancelOrder("cache-buyer", order.getOrderId());
@@ -11490,12 +11546,15 @@ class BookingPersistenceIT {
                         0,
                         "TEST_FAILURE"));
             orderService.processBookingIssuanceResult(message);
+            drainCacheInvalidations();
             org.mockito.Mockito.verify(values)
                 .set(
                     org.mockito.ArgumentMatchers.eq(generationKey),
                     org.mockito.ArgumentMatchers.anyString());
+            drainCacheInvalidations();
             org.mockito.Mockito.clearInvocations(values);
             orderService.processBookingIssuanceResult(message);
+            drainCacheInvalidations();
             org.mockito.Mockito.verifyNoInteractions(values);
           } else {
             var cancelled =
@@ -11530,14 +11589,17 @@ class BookingPersistenceIT {
                     null,
                     null,
                     cancellation));
+            drainCacheInvalidations();
             org.mockito.Mockito.verify(values)
                 .set(
                     org.mockito.ArgumentMatchers.eq(generationKey),
                     org.mockito.ArgumentMatchers.anyString());
+            drainCacheInvalidations();
             org.mockito.Mockito.clearInvocations(values);
             orderService.cancelOrderForEventCancellation(order.getOrderId());
           }
           if (!outcome.equals("failed")) {
+            drainCacheInvalidations();
             org.mockito.Mockito.verify(values)
                 .set(
                     org.mockito.ArgumentMatchers.eq(generationKey),
@@ -11562,6 +11624,7 @@ class BookingPersistenceIT {
     } finally {
       org.springframework.test.util.ReflectionTestUtils.setField(
           target, "reservationHoldDuration", previousDuration);
+      drainCacheInvalidations();
       jdbc.execute(
           "truncate booking_schema.tbl_event_sales_snapshots, booking_schema.tbl_inbox_messages, booking_schema.tbl_outbox_messages cascade");
     }
@@ -11570,11 +11633,13 @@ class BookingPersistenceIT {
   @Test
   @Transactional(propagation = Propagation.NOT_SUPPORTED)
   void salesConfigurationAndCancellationInvalidateAvailabilityCache() {
+    drainCacheInvalidations();
     var values = availabilityRedisTemplate.opsForValue();
     String prefix = "flash-ticket:dev:booking:availability:v3:";
     try {
       var config = seedOrderCreationConfiguration(SalesMode.QUANTITY, null, 20, 5);
       String generationKey = prefix + config.eventId() + ":generation";
+      drainCacheInvalidations();
       org.mockito.Mockito.clearInvocations(values);
       var newer = with(config, "sourceConfigVersion", "2");
       var message =
@@ -11590,10 +11655,12 @@ class BookingPersistenceIT {
               null,
               newer);
       salesService.synchronizeSalesConfiguration(message);
+      drainCacheInvalidations();
       org.mockito.Mockito.verify(values)
           .set(
               org.mockito.ArgumentMatchers.eq(generationKey),
               org.mockito.ArgumentMatchers.anyString());
+      drainCacheInvalidations();
       org.mockito.Mockito.clearInvocations(values);
       salesService.synchronizeSalesConfiguration(message);
       salesService.synchronizeSalesConfiguration(
@@ -11608,6 +11675,7 @@ class BookingPersistenceIT {
               null,
               null,
               config));
+      drainCacheInvalidations();
       org.mockito.Mockito.verifyNoInteractions(values);
       var cancelled =
           with(
@@ -11642,6 +11710,7 @@ class BookingPersistenceIT {
               null,
               cancellation);
       salesService.processEventCancellation(cancellationMessage);
+      drainCacheInvalidations();
       org.mockito.Mockito.verify(values)
           .set(
               org.mockito.ArgumentMatchers.eq(generationKey),
@@ -11650,8 +11719,10 @@ class BookingPersistenceIT {
           .isInstanceOfSatisfying(
               BusinessException.class,
               failure -> assertThat(failure.getErrorCode()).isEqualTo(ErrorCode.EVENT_NOT_ON_SALE));
+      drainCacheInvalidations();
       org.mockito.Mockito.clearInvocations(values);
       salesService.processEventCancellation(cancellationMessage);
+      drainCacheInvalidations();
       org.mockito.Mockito.verifyNoInteractions(values);
 
       var unknown = with(config, "eventId", UUID.randomUUID());
@@ -11684,11 +11755,13 @@ class BookingPersistenceIT {
               null,
               null,
               gate));
+      drainCacheInvalidations();
       org.mockito.Mockito.verify(values)
           .set(
               org.mockito.ArgumentMatchers.eq(prefix + unknown.eventId() + ":generation"),
               org.mockito.ArgumentMatchers.anyString());
     } finally {
+      drainCacheInvalidations();
       jdbc.execute(
           "truncate booking_schema.tbl_event_sales_snapshots, booking_schema.tbl_inbox_messages, booking_schema.tbl_outbox_messages cascade");
     }
@@ -12714,6 +12787,7 @@ class BookingPersistenceIT {
   @Test
   @Transactional(propagation = Propagation.NOT_SUPPORTED)
   void invalidatesBuyerOrdersCacheAfterCommitButNotRollback() {
+    drainCacheInvalidations();
     try {
 
       Map<String, String> redis = new HashMap<>();
@@ -12776,6 +12850,7 @@ class BookingPersistenceIT {
                 return order;
               });
       assertThat(created).isNotNull();
+      drainCacheInvalidations();
       assertThat(redis.get(generationKey)).isNotEqualTo(emptyGeneration);
       assertThat(buyerOrdersCacheService.getOrders(buyer, null, 0, 10).getItems())
           .extracting(OrderView::getOrderId)
@@ -12796,13 +12871,14 @@ class BookingPersistenceIT {
           .isInstanceOf(BusinessException.class);
       assertThat(redis.get(generationKey)).isEqualTo(committedGeneration);
       org.mockito.Mockito.verify(buyerOrdersCacheService, org.mockito.Mockito.never())
-          .invalidateBuyerOrdersCache(
+          .enqueueBuyerOrdersInvalidation(
               org.mockito.ArgumentMatchers.any(BuyerOrdersChangedEvent.class));
       assertThat(buyerOrdersCacheService.getOrders(buyer, null, 0, 10).getTotalElements())
           .isEqualTo(1);
       assertThat(orderService.getOrders(buyer, null, 0, 10).getTotalElements()).isEqualTo(1);
 
     } finally {
+      drainCacheInvalidations();
       jdbc.execute(
           "truncate booking_schema.tbl_event_sales_snapshots, booking_schema.tbl_inbox_messages, booking_schema.tbl_outbox_messages cascade");
     }
@@ -12811,6 +12887,7 @@ class BookingPersistenceIT {
   @Test
   @Transactional(propagation = Propagation.NOT_SUPPORTED)
   void invalidatesBuyerOrdersCacheWhenOrderStateChanges() {
+    drainCacheInvalidations();
     Object target =
         org.springframework.test.util.AopTestUtils.getUltimateTargetObject(orderService);
     Object previousDuration =
@@ -12866,15 +12943,20 @@ class BookingPersistenceIT {
             orderService.createOrder(buyer, UUID.randomUUID(), createOrderRequest(config, 2));
         org.springframework.test.util.ReflectionTestUtils.setField(
             target, "reservationHoldDuration", previousDuration);
+        drainCacheInvalidations();
         buyerOrdersCacheService.getOrders(buyer, null, 0, 10);
+        drainCacheInvalidations();
         buyerOrdersCacheService.getOrders(buyer, OrderState.PENDING_PAYMENT, 0, 10);
+        drainCacheInvalidations();
         String before = redis.get(generationKey);
         OrderState expected;
         if (scenario.equals("buyer-cancel")) {
           orderService.cancelOrder(buyer, order.getOrderId());
           expected = OrderState.CANCELLED;
+          drainCacheInvalidations();
           String after = redis.get(generationKey);
           orderService.cancelOrder(buyer, order.getOrderId());
+          drainCacheInvalidations();
           assertThat(redis.get(generationKey)).isEqualTo(after);
         } else if (scenario.equals("event-cancel")) {
           // Fixture sự kiện đã hủy; kiểm đúng đường ghi của worker hủy đơn.
@@ -12883,8 +12965,10 @@ class BookingPersistenceIT {
               config.eventId());
           orderService.cancelOrderForEventCancellation(order.getOrderId());
           expected = OrderState.CANCELLED;
+          drainCacheInvalidations();
           String after = redis.get(generationKey);
           orderService.cancelOrderForEventCancellation(order.getOrderId());
+          drainCacheInvalidations();
           assertThat(redis.get(generationKey)).isEqualTo(after);
         } else if (scenario.equals("expiry")) {
           Awaitility.await()
@@ -12898,12 +12982,16 @@ class BookingPersistenceIT {
                               order.getOrderId())));
           orderService.expireOrder(order.getOrderId());
           expected = OrderState.EXPIRED;
+          drainCacheInvalidations();
           String after = redis.get(generationKey);
           orderService.expireOrder(order.getOrderId());
+          drainCacheInvalidations();
           assertThat(redis.get(generationKey)).isEqualTo(after);
         } else {
           var frozen = orderService.preparePurchaseSnapshot(buyer, order.getOrderId());
+          drainCacheInvalidations();
           buyerOrdersCacheService.getOrders(buyer, null, 0, 10);
+          drainCacheInvalidations();
           before = redis.get(generationKey);
           UUID chargeId = UUID.randomUUID();
           var accept =
@@ -12925,14 +13013,17 @@ class BookingPersistenceIT {
                       frozen.currency(),
                       frozen.sourceOrderVersion()));
           orderService.acceptPayment(accept);
+          drainCacheInvalidations();
           assertThat(redis.get(generationKey)).isNotEqualTo(before);
           assertThat(buyerOrdersCacheService.getOrders(buyer, null, 0, 10).getItems())
               .singleElement()
               .satisfies(item -> assertThat(item.getState()).isEqualTo(OrderState.ISSUING));
+          drainCacheInvalidations();
           String acceptedGeneration = redis.get(generationKey);
           orderService.acceptPayment(accept);
           // Message mới cùng charge cũng không sửa đơn hoặc invalidate.
           orderService.acceptPayment(with(accept, "messageId", UUID.randomUUID()));
+          drainCacheInvalidations();
           assertThat(redis.get(generationKey)).isEqualTo(acceptedGeneration);
           boolean completed = scenario.equals("success");
           var result =
@@ -12955,14 +13046,19 @@ class BookingPersistenceIT {
                           : BookingIssuanceResult.State.FAILED,
                       completed ? 2 : 0,
                       completed ? null : "REJECTED"));
+          drainCacheInvalidations();
           before = redis.get(generationKey);
           orderService.processBookingIssuanceResult(result);
           expected = completed ? OrderState.COMPLETED : OrderState.ISSUANCE_FAILED;
+          drainCacheInvalidations();
           assertThat(redis.get(generationKey)).isNotEqualTo(before);
+          drainCacheInvalidations();
           String after = redis.get(generationKey);
           orderService.processBookingIssuanceResult(result);
+          drainCacheInvalidations();
           assertThat(redis.get(generationKey)).isEqualTo(after);
         }
+        drainCacheInvalidations();
         assertThat(redis.get(generationKey)).isNotEqualTo(before);
         assertThat(buyerOrdersCacheService.getOrders(buyer, null, 0, 10).getItems())
             .singleElement()
@@ -12976,6 +13072,7 @@ class BookingPersistenceIT {
     } finally {
       org.springframework.test.util.ReflectionTestUtils.setField(
           target, "reservationHoldDuration", previousDuration);
+      drainCacheInvalidations();
       jdbc.execute(
           "truncate booking_schema.tbl_event_sales_snapshots, booking_schema.tbl_inbox_messages, booking_schema.tbl_outbox_messages cascade");
     }
@@ -12984,6 +13081,7 @@ class BookingPersistenceIT {
   @Test
   @Transactional(propagation = Propagation.NOT_SUPPORTED)
   void invalidatesBuyerOrdersCacheWhenOrderPriceOrFreezeChanges() {
+    drainCacheInvalidations();
     try {
 
       Map<String, String> redis = new HashMap<>();
@@ -13051,9 +13149,11 @@ class BookingPersistenceIT {
       assertThat(buyerOrdersCacheService.getOrders(buyer, null, 0, 10).getItems())
           .singleElement()
           .satisfies(item -> assertThat(item.getTotal()).isEqualTo("200"));
+      drainCacheInvalidations();
       String beforePromotion = redis.get(generationKey);
       promotionService.applyPromotionToOrder(
           buyer, order.getOrderId(), new ApplyPromotionRequest("SAVE"));
+      drainCacheInvalidations();
       assertThat(redis.get(generationKey)).isNotEqualTo(beforePromotion);
       assertThat(buyerOrdersCacheService.getOrders(buyer, null, 0, 10).getItems())
           .singleElement()
@@ -13063,11 +13163,14 @@ class BookingPersistenceIT {
                 assertThat(item.getTotal()).isEqualTo("190");
                 assertThat(item.getPaymentFrozenAt()).isNull();
               });
+      drainCacheInvalidations();
       String promotedGeneration = redis.get(generationKey);
       promotionService.applyPromotionToOrder(
           buyer, order.getOrderId(), new ApplyPromotionRequest("SAVE"));
+      drainCacheInvalidations();
       assertThat(redis.get(generationKey)).isEqualTo(promotedGeneration);
       var frozen = orderService.preparePurchaseSnapshot(buyer, order.getOrderId());
+      drainCacheInvalidations();
       assertThat(redis.get(generationKey)).isNotEqualTo(promotedGeneration);
       assertThat(buyerOrdersCacheService.getOrders(buyer, null, 0, 10).getItems())
           .singleElement()
@@ -13076,11 +13179,14 @@ class BookingPersistenceIT {
                 assertThat(item.getPaymentFrozenAt()).isEqualTo(frozen.frozenAt());
                 assertThat(item.getTotal()).isEqualTo("190");
               });
+      drainCacheInvalidations();
       String frozenGeneration = redis.get(generationKey);
       orderService.preparePurchaseSnapshot(buyer, order.getOrderId());
+      drainCacheInvalidations();
       assertThat(redis.get(generationKey)).isEqualTo(frozenGeneration);
 
     } finally {
+      drainCacheInvalidations();
       jdbc.execute(
           "truncate booking_schema.tbl_event_sales_snapshots, booking_schema.tbl_inbox_messages, booking_schema.tbl_outbox_messages cascade");
     }

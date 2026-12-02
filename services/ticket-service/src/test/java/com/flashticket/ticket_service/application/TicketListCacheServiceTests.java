@@ -5,6 +5,7 @@ import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
 import com.flashticket.ticket_service.application.event.BuyerTicketsChangedEvent;
+import com.flashticket.ticket_service.cache.CacheInvalidationOutbox;
 import com.flashticket.ticket_service.redis.service.RedisService;
 import com.flashticket.ticket_service.web.TicketOperations;
 import com.flashticket.ticket_service.web.TicketProblem;
@@ -25,6 +26,7 @@ class TicketListCacheServiceTests {
   private RedisService redis;
   private JsonMapper json;
   private TicketListCacheService cache;
+  private CacheInvalidationOutbox invalidations;
   private final UUID order = UUID.fromString("00000000-0000-0000-0000-000000000001");
   private final String generationKey = "test:YnV5ZXI:generation";
   private final String dataKey = "test:YnV5ZXI:data:g1:order:" + order;
@@ -35,7 +37,8 @@ class TicketListCacheServiceTests {
     operations = mock(TicketOperations.class);
     redis = mock(RedisService.class);
     json = new JsonMapper();
-    cache = new TicketListCacheService(operations, redis, json);
+    invalidations = mock(CacheInvalidationOutbox.class);
+    cache = new TicketListCacheService(operations, redis, json, invalidations);
     ReflectionTestUtils.setField(cache, "cacheTtl", Duration.ofSeconds(10));
     ReflectionTestUtils.setField(cache, "keyPrefix", "test:");
     when(redis.get(generationKey)).thenReturn("g1");
@@ -135,7 +138,7 @@ class TicketListCacheServiceTests {
         .thenThrow(
             new tools.jackson.core.exc.StreamWriteException(
                 (tools.jackson.core.JsonGenerator) null, "fixture"));
-    var encodingCache = new TicketListCacheService(operations, redis, mapper);
+    var encodingCache = new TicketListCacheService(operations, redis, mapper, invalidations);
     ReflectionTestUtils.setField(encodingCache, "cacheTtl", Duration.ofSeconds(10));
     ReflectionTestUtils.setField(encodingCache, "keyPrefix", "test:");
     clearInvocations(redis);
@@ -148,7 +151,7 @@ class TicketListCacheServiceTests {
     for (Duration ttl : List.of(Duration.ZERO, Duration.ofSeconds(-1))) {
       ReflectionTestUtils.setField(cache, "cacheTtl", ttl);
       assertThat(cache.listTickets(order, "buyer")).isSameAs(tickets);
-      cache.invalidateBuyerTicketsCache(new BuyerTicketsChangedEvent("buyer"));
+      cache.enqueueBuyerTicketsInvalidation(new BuyerTicketsChangedEvent("buyer"));
     }
     ReflectionTestUtils.setField(cache, "cacheTtl", Duration.ofSeconds(10));
     cache.listTickets(order, null);
@@ -184,7 +187,7 @@ class TicketListCacheServiceTests {
       Future<TicketList> reader = executor.submit(() -> cache.listTickets(order, "buyer"));
       assertThatCode(() -> assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue())
           .doesNotThrowAnyException();
-      cache.invalidateBuyerTicketsCache(new BuyerTicketsChangedEvent("buyer"));
+      cache.enqueueBuyerTicketsInvalidation(new BuyerTicketsChangedEvent("buyer"));
       when(redis.get(generationKey)).thenReturn("g2");
       release.countDown();
       assertThatCode(() -> assertThat(reader.get(5, TimeUnit.SECONDS)).isSameAs(tickets))
@@ -212,16 +215,15 @@ class TicketListCacheServiceTests {
   }
 
   @Test
-  void invalidationFailureDoesNotEscapeListener() {
-    doThrow(new RedisConnectionFailureException("fixture"))
-        .when(redis)
-        .set(anyString(), anyString());
-    assertThatCode(() -> cache.invalidateBuyerTicketsCache(new BuyerTicketsChangedEvent("buyer")))
-        .doesNotThrowAnyException();
-    reset(redis);
-    cache.invalidateBuyerTicketsCache(new BuyerTicketsChangedEvent("buyer"));
-    var token = org.mockito.ArgumentCaptor.forClass(String.class);
-    verify(redis).set(eq(generationKey), token.capture());
-    assertThatCode(() -> UUID.fromString(token.getValue())).doesNotThrowAnyException();
+  void enqueuesBuyerGenerationAndPropagatesOutboxFailure() {
+    cache.enqueueBuyerTicketsInvalidation(new BuyerTicketsChangedEvent("buyer"));
+    verify(invalidations).enqueue(List.of(generationKey));
+    verifyNoInteractions(redis);
+    var failure =
+        new org.springframework.dao.DataAccessResourceFailureException("outbox unavailable");
+    doThrow(failure).when(invalidations).enqueue(List.of(generationKey));
+    assertThatThrownBy(
+            () -> cache.enqueueBuyerTicketsInvalidation(new BuyerTicketsChangedEvent("buyer")))
+        .isSameAs(failure);
   }
 }

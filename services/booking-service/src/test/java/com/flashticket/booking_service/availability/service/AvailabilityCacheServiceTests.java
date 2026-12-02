@@ -6,6 +6,7 @@ import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
 import com.flashticket.booking_service.availability.event.AvailabilityChangedEvent;
+import com.flashticket.booking_service.cache.CacheInvalidationOutbox;
 import com.flashticket.booking_service.dto.response.Availability;
 import com.flashticket.booking_service.enums.SeatState;
 import com.flashticket.booking_service.enums.SectorType;
@@ -36,6 +37,7 @@ import tools.jackson.databind.json.JsonMapper;
 @ExtendWith(MockitoExtension.class)
 class AvailabilityCacheServiceTests {
   @Mock AvailabilityService availabilityService;
+  @Mock CacheInvalidationOutbox invalidations;
   @Mock StringRedisTemplate stringRedisTemplate;
   @Mock ValueOperations<String, String> values;
   JsonMapper jsonMapper;
@@ -48,7 +50,8 @@ class AvailabilityCacheServiceTests {
   void setUp() {
     jsonMapper = jsonMapper();
     redisService = new RedisService(stringRedisTemplate);
-    cacheService = new AvailabilityCacheService(availabilityService, redisService, jsonMapper);
+    cacheService =
+        new AvailabilityCacheService(availabilityService, redisService, jsonMapper, invalidations);
     ReflectionTestUtils.setField(cacheService, "cacheTtl", TTL);
     ReflectionTestUtils.setField(cacheService, "keyPrefix", PREFIX);
   }
@@ -154,7 +157,9 @@ class AvailabilityCacheServiceTests {
         catchThrowableOfType(
             () -> jsonMapper.readValue("{", Availability.class), JacksonException.class);
     doThrow(serializationFailure).when(failingMapper).writeValueAsString(expected);
-    cacheService = new AvailabilityCacheService(availabilityService, redisService, failingMapper);
+    cacheService =
+        new AvailabilityCacheService(
+            availabilityService, redisService, failingMapper, invalidations);
     ReflectionTestUtils.setField(cacheService, "cacheTtl", TTL);
     ReflectionTestUtils.setField(cacheService, "keyPrefix", PREFIX);
     clearInvocations(values);
@@ -286,7 +291,8 @@ class AvailabilityCacheServiceTests {
     try {
       var previousRead = executor.submit(() -> cacheService.getAvailability(EVENT));
       assertThat(readerAtDatabase.await(10, TimeUnit.SECONDS)).isTrue();
-      cacheService.invalidateAvailabilityCache(new AvailabilityChangedEvent(EVENT));
+      // Mô phỏng worker đã xử lý job trong lúc reader đang đọc DB.
+      redisService.set(generationKey, UUID.randomUUID().toString());
       String generationAfterCommit = redis.get(generationKey);
       assertThat(generationAfterCommit).isNotEqualTo("G1");
       writerCommitted.countDown();
@@ -307,25 +313,16 @@ class AvailabilityCacheServiceTests {
   }
 
   @Test
-  void invalidatesOnlyTheAffectedEventAndHandlesRedisFailure() {
-    when(stringRedisTemplate.opsForValue()).thenReturn(values);
-    cacheService.invalidateAvailabilityCache(new AvailabilityChangedEvent(EVENT));
-    cacheService.invalidateAvailabilityCache(new AvailabilityChangedEvent(EVENT));
-    var generations = ArgumentCaptor.forClass(String.class);
-    verify(values, times(2)).set(eq(PREFIX + EVENT + ":generation"), generations.capture());
-    assertThat(generations.getAllValues()).doesNotHaveDuplicates();
-    for (String generation : generations.getAllValues())
-      assertThatCode(() -> UUID.fromString(generation)).doesNotThrowAnyException();
-    verifyNoInteractions(availabilityService);
-    verify(stringRedisTemplate, never()).delete(anyString());
-    verify(values, never()).set(anyString(), anyString(), any(Duration.class));
-    doThrow(new RedisConnectionFailureException("test-only"))
-        .when(values)
-        .set(eq(PREFIX + EVENT + ":generation"), anyString());
-    assertThatCode(
-            () -> cacheService.invalidateAvailabilityCache(new AvailabilityChangedEvent(EVENT)))
-        .doesNotThrowAnyException();
-    verify(values, times(3)).set(eq(PREFIX + EVENT + ":generation"), anyString());
-    verifyNoMoreInteractions(values);
+  void enqueuesOnlyTheAffectedEventAndPropagatesOutboxFailure() {
+    var keys = List.of(PREFIX + EVENT + ":generation");
+    cacheService.enqueueAvailabilityInvalidation(new AvailabilityChangedEvent(EVENT));
+    verify(invalidations).enqueue(keys);
+    verifyNoInteractions(availabilityService, stringRedisTemplate, values);
+    var failure =
+        new org.springframework.dao.DataAccessResourceFailureException("outbox unavailable");
+    doThrow(failure).when(invalidations).enqueue(keys);
+    assertThatThrownBy(
+            () -> cacheService.enqueueAvailabilityInvalidation(new AvailabilityChangedEvent(EVENT)))
+        .isSameAs(failure);
   }
 }

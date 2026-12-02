@@ -73,7 +73,12 @@ class TicketRedisCacheIT {
     }
     redis = new RedisService(template);
     operations = mock(TicketOperations.class);
-    cache = new TicketListCacheService(operations, redis, new JsonMapper());
+    cache =
+        new TicketListCacheService(
+            operations,
+            redis,
+            new JsonMapper(),
+            mock(com.flashticket.ticket_service.cache.CacheInvalidationOutbox.class));
     prefix = "ticket-test:" + UUID.randomUUID() + ":";
     ReflectionTestUtils.setField(cache, "keyPrefix", prefix);
     ReflectionTestUtils.setField(cache, "cacheTtl", Duration.ofSeconds(10));
@@ -175,7 +180,10 @@ class TicketRedisCacheIT {
     try {
       var unavailableCache =
           new TicketListCacheService(
-              operations, new RedisService(new StringRedisTemplate(unavailable)), new JsonMapper());
+              operations,
+              new RedisService(new StringRedisTemplate(unavailable)),
+              new JsonMapper(),
+              mock(com.flashticket.ticket_service.cache.CacheInvalidationOutbox.class));
       ReflectionTestUtils.setField(unavailableCache, "keyPrefix", prefix);
       ReflectionTestUtils.setField(unavailableCache, "cacheTtl", Duration.ofSeconds(10));
       UUID order = UUID.randomUUID();
