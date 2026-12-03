@@ -363,7 +363,7 @@ class CapacityProfileTests(unittest.TestCase):
             'booking-service': (2, 7, 60, '600m', '768Mi', '1536Mi', ('8', '2')),
             'payment-service': (2, 5, 70, '400m', '640Mi', '1024Mi', ('6', '2')),
             'ticket-service': (2, 4, 70, '400m', '512Mi', '1024Mi', ('6', '2')),
-            'event-service': (2, 3, 70, '350m', '512Mi', '1024Mi', ('2', '4')),
+            'event-service': (4, 6, 70, '350m', '512Mi', '1024Mi', ('2', '4')),
             'user-service': (1, 3, 70, '100m', '384Mi', '768Mi', None),
             'assistant-service': (1, 2, 70, '200m', '512Mi', '768Mi', None),
         }

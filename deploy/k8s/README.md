@@ -17,7 +17,7 @@
 | Booking | 2–7 /60% | 600m | 768Mi /1536Mi | 8/2 |
 | Payment | 2–5 /70% | 400m | 640Mi /1024Mi | 6/2 |
 | Ticket | 2–4 /70% | 400m | 512Mi /1024Mi | 6/2 |
-| Event | 2–3 /70% | 350m | 512Mi /1024Mi | 2/4 |
+| Event | 4–6 /70% | 350m | 512Mi /1024Mi | 2/4 |
 | User | 1–3 /70% | 100m | 384Mi /768Mi | — |
 | Assistant | 1–2 /70% thiết kế | 200m | 512Mi /768Mi | — |
 | Keycloak | cố định1 | 250m | 512Mi /1024Mi | initial/min5, max20 |
@@ -26,7 +26,7 @@
 
 HPA sở hữu scale nên Deployment tương ứng không có `spec.replicas`. CPU utilization tính theo requests, không theo quota host. Booking tăng tối đa2Pod/30s; nhóm khác1Pod/60s; giảm1Pod/60s sau stabilization300s. CPU70% của Assistant theo đề xuất thiết kế, chưa có đo tải. CPU không phản ánh đầy đủ latency khi chờ I/O.
 
-**DB headroom:** tại maxHPA, trần pool là136writer (đã gồm Keycloak20),44reader. Source PostgreSQL150connections/reserved3 chỉ còn11ordinary slots trước client khác. Nếu service khác đều ở max, surge100% riêng Booking có thể đẩy trần writer lên192; Payment166, Ticket160, Event142, chưa kể Pod đang drain. Đây không phải số connection đo live; phải kiểm headroom trước rollout, không tự tăng DB hoặc đổi HPA/surge.
+**DB headroom ở max HPA.** Tổng trần pool là 142 writer (gồm 20 của Keycloak) và 56 reader. Với PostgreSQL cấu hình 150 kết nối và 3 slot dự trữ, còn 5 slot thông thường trước khi tính client khác. Khi các service đều ở max, rollout với surge 100% riêng từng service có thể nâng trần writer lên 198 với Booking, 172 với Payment, 166 với Ticket hoặc 154 với Event. Các mức này tính theo cấu hình pool và chưa gồm pod đang drain. Kiểm tra số kết nối thực tế trước rollout.
 
 ### Luồng CD
 

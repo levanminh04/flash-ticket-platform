@@ -9,6 +9,7 @@ import com.flashticket.user_service.web.UserException;
 import com.mongodb.MongoException;
 import java.time.Duration;
 import org.slf4j.MDC;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.dao.DataAccessException;
 import org.springframework.stereotype.Service;
@@ -18,6 +19,7 @@ public final class OrganizerService {
   private final UserStore store;
   private final KeycloakRoles roles;
   private final UserTelemetry telemetry;
+  private final PublicOrganizerCacheService publicOrganizerCacheService;
   private final Duration leaseDuration;
   private final Duration waitTimeout;
 
@@ -25,6 +27,18 @@ public final class OrganizerService {
       UserStore store,
       KeycloakRoles roles,
       UserTelemetry telemetry,
+      Duration leaseDuration,
+      Duration waitTimeout) {
+    // Giữ constructor Java cũ không cache; không dùng nó làm fallback cho thiếu bean Spring.
+    this(store, roles, telemetry, null, leaseDuration, waitTimeout);
+  }
+
+  @Autowired
+  public OrganizerService(
+      UserStore store,
+      KeycloakRoles roles,
+      UserTelemetry telemetry,
+      PublicOrganizerCacheService publicOrganizerCacheService,
       @Value("${user.role-grant.lease-duration:60s}") Duration leaseDuration,
       @Value("${user.role-grant.wait-timeout:5s}") Duration waitTimeout) {
     if (leaseDuration.isNegative() || leaseDuration.isZero() || waitTimeout.isNegative())
@@ -32,6 +46,7 @@ public final class OrganizerService {
     this.store = store;
     this.roles = roles;
     this.telemetry = telemetry;
+    this.publicOrganizerCacheService = publicOrganizerCacheService;
     this.leaseDuration = leaseDuration;
     this.waitTimeout = waitTimeout;
   }
@@ -136,6 +151,8 @@ public final class OrganizerService {
   public void projectSafely(Application active) {
     try {
       store.project(active);
+      if (publicOrganizerCacheService != null)
+        publicOrganizerCacheService.invalidateOrganizer(active.identitySubject());
       telemetry.projectionAge(active.decidedAt());
     } catch (MongoException | DataAccessException ex) {
       // Application remains the durable source. Do not undo an already confirmed role.

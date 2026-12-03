@@ -375,7 +375,7 @@ public final class UserStore {
         p.getString("bannerUrl"));
   }
 
-  private static List<String> sanitizeIds(List<String> raw) {
+  public static List<String> sanitizeIds(List<String> raw) {
     if (raw == null || raw.isEmpty()) return List.of();
     List<String> clean = new ArrayList<>();
     Set<String> seen = new HashSet<>();
