@@ -630,21 +630,10 @@ continuity trong CD; fixture không phải quyền GRANT/deploy production.
 
 ## Fixture script CD Ticket — local, không cluster
 
-Từ repo root; fake kubectl/Eureka chỉ ghi temp directory của test. Ticket fixture
-nạp manifest thật và gọi validator nhúng trong deploy script, không dùng bản sao
-validator. QR key-ring/credential đều synthetic. Các lệnh này không chạy Docker:
-
-```powershell
-python .github/scripts/test-k8s-deploy.py --ticket-only
-```
-
-```powershell
-python .github/scripts/test-k8s-deploy.py
-```
-
-```powershell
-python .github/scripts/test-k8s-rollout-hooks.py --manifests-only
-```
+Ghi chú 03/12/2026: fixture CD K8s đã được gỡ theo yêu cầu dọn test triển khai.
+Kết quả bên dưới là bằng chứng lịch sử, không phải suite hiện hành; test k6,
+fixture PostgreSQL/Redis/RabbitMQ và test nghiệp vụ Ticket giữ nguyên.
+Kiểm cú pháp deploy script còn dùng, từ repo root:
 
 ```powershell
 bash -n deploy/scripts/deploy-k8s-service.sh

@@ -20,11 +20,20 @@ spec:
       labels: *id001
     spec:
       automountServiceAccountToken: false
+      nodeSelector:
+        flash-ticket/role: application
       terminationGracePeriodSeconds: 180
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
         runAsGroup: 10001
+      topologySpreadConstraints:
+      - maxSkew: 1
+        topologyKey: kubernetes.io/hostname
+        whenUnsatisfiable: ScheduleAnyway
+        labelSelector:
+          matchLabels:
+            app.kubernetes.io/name: booking-service
       containers:
       - name: booking-service
         image: ghcr.io/levanminh04/flash-ticket-platform/booking-service:render-required
@@ -39,10 +48,10 @@ spec:
             - ALL
         resources:
           requests:
-            cpu: 200m
-            memory: 512Mi
-          limits:
+            cpu: 600m
             memory: 768Mi
+          limits:
+            memory: 1536Mi
         env:
         - name: POD_IP
           valueFrom:
@@ -52,11 +61,41 @@ spec:
           valueFrom:
             fieldRef:
               fieldPath: metadata.uid
+        - name: BOOKING_ACCEPT_PAYMENT_CONCURRENCY
+          valueFrom:
+            configMapKeyRef:
+              name: booking-service-config
+              key: BOOKING_ACCEPT_PAYMENT_CONCURRENCY
+        - name: BOOKING_OUTBOX_BATCH_SIZE
+          valueFrom:
+            configMapKeyRef:
+              name: booking-service-config
+              key: BOOKING_OUTBOX_BATCH_SIZE
+        - name: BOOKING_OUTBOX_POLL_INTERVAL
+          valueFrom:
+            configMapKeyRef:
+              name: booking-service-config
+              key: BOOKING_OUTBOX_POLL_INTERVAL
+        - name: PG_WRITE_POOL_SIZE
+          valueFrom:
+            configMapKeyRef:
+              name: booking-service-config
+              key: PG_WRITE_POOL_SIZE
+        - name: PG_READ_POOL_SIZE
+          valueFrom:
+            configMapKeyRef:
+              name: booking-service-config
+              key: PG_READ_POOL_SIZE
+        - name: SPRING_APPLICATION_JSON
+          valueFrom:
+            configMapKeyRef:
+              name: booking-service-config
+              key: SPRING_APPLICATION_JSON
         envFrom:
-        - configMapRef:
-            name: booking-service-config
         - secretRef:
             name: booking-service-secret
+        - configMapRef:
+            name: booking-service-config
         startupProbe:
           exec:
             command:

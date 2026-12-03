@@ -70,6 +70,8 @@ No deployment, production freshness or capacity claim is made.
 
 ### Release/config compatibility checks
 
+Ghi chú 03/12/2026: các fixture K8s bên dưới đã được gỡ theo yêu cầu dọn test triển khai; phần mô tả/kết quả là bằng chứng lịch sử, không phải suite hiện hành. Test k6 và test nghiệp vụ Booking giữ nguyên.
+
 The Booking fixture invokes the real deploy script/embedded validator, plus the
 actual Booking pre-env guard and env-write block extracted from the workflow.
 Fake SSH executes only disposable local paths. The initial new-PG forward case
@@ -80,27 +82,7 @@ recreate marker/image/source mismatches, old/new digests, failure restore and
 immutable historical snapshot/baseline bytes. This harness uses a fake API and
 flock shim, so does not establish real lock contention, capacity or continuity.
 
-From the repository root:
-
-```powershell
-python -I .github/scripts/test-k8s-deploy.py --booking-only
-```
-
-```powershell
-python -I .github/scripts/test-k8s-deploy.py
-```
-
-```powershell
-bash .github/scripts/test-k8s-deploy-routing.sh
-```
-
-```powershell
-python -I .github/scripts/test-k8s-discovery.py
-```
-
-```powershell
-python -I .github/scripts/test-k8s-rollout-hooks.py
-```
+Kiểm cú pháp deploy script còn dùng, từ repository root:
 
 ```powershell
 bash -n deploy/scripts/deploy-k8s-service.sh

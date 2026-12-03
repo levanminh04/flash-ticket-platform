@@ -7,7 +7,6 @@ metadata:
     app.kubernetes.io/name: api-gateway
     app.kubernetes.io/part-of: flash-ticket
 spec:
-  replicas: 1
   strategy:
     type: RollingUpdate
     rollingUpdate:
@@ -24,11 +23,20 @@ spec:
         flash-ticket/gateway-serving: 'true'
     spec:
       automountServiceAccountToken: false
+      nodeSelector:
+        flash-ticket/role: application
       terminationGracePeriodSeconds: 180
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
         runAsGroup: 10001
+      topologySpreadConstraints:
+      - maxSkew: 1
+        topologyKey: kubernetes.io/hostname
+        whenUnsatisfiable: ScheduleAnyway
+        labelSelector:
+          matchLabels:
+            app.kubernetes.io/name: api-gateway
       containers:
       - name: api-gateway
         image: ghcr.io/levanminh04/flash-ticket-platform/api-gateway:render-required
@@ -43,10 +51,10 @@ spec:
             - ALL
         resources:
           requests:
-            cpu: 100m
-            memory: 384Mi
+            cpu: 350m
+            memory: 512Mi
           limits:
-            memory: 768Mi
+            memory: 1024Mi
         env:
         - name: POD_IP
           valueFrom:
@@ -56,11 +64,16 @@ spec:
           valueFrom:
             fieldRef:
               fieldPath: metadata.uid
+        - name: SPRING_APPLICATION_JSON
+          valueFrom:
+            configMapKeyRef:
+              name: api-gateway-config
+              key: SPRING_APPLICATION_JSON
         envFrom:
-        - configMapRef:
-            name: api-gateway-config
         - secretRef:
             name: api-gateway-secret
+        - configMapRef:
+            name: api-gateway-config
         startupProbe:
           exec:
             command:

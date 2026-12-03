@@ -25,6 +25,8 @@ spec:
         app.kubernetes.io/part-of: flash-ticket
     spec:
       automountServiceAccountToken: false
+      nodeSelector:
+        flash-ticket/role: application
       terminationGracePeriodSeconds: 30
       securityContext:
         runAsNonRoot: true

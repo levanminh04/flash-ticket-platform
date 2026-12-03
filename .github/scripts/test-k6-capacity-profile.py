@@ -42,6 +42,16 @@ class CapacityProfileTests(unittest.TestCase):
         workload = root / ('statefulset.json' if (root / 'statefulset.json').exists() else 'deployment.json')
         document = json.loads(workload.read_text())
         document['spec']['template']['spec']['containers'][0]['image'] = image
+        # Fixture này chỉ kiểm renderer legacy; native YAML được kiểm trực tiếp ở test_native_*.
+        if service in ('assistant-service', 'user-service', 'event-service'):
+            pod = document['spec']['template']['spec']
+            pod['nodeSelector'] = {'flash-ticket/role': 'application'}
+            pod.pop('tolerations', None)
+            affinity = pod.get('affinity', {})
+            affinity.pop('nodeAffinity', None)
+            affinity.pop('podAntiAffinity', None)
+            if not affinity:
+                pod.pop('affinity', None)
         workload.write_text(json.dumps(document))
         if service in ('booking-service', 'event-service', 'payment-service', 'ticket-service'):
             values = {'PG_RW_HOST': '10.100.1.11', 'PG_RO_HOST': '10.80.1.147',
@@ -132,7 +142,27 @@ class CapacityProfileTests(unittest.TestCase):
                 continue
             document = yaml.safe_load(path.read_text(encoding='utf-8'))
             self.assertEqual(document['spec']['strategy'], {'type': 'RollingUpdate', 'rollingUpdate': {'maxUnavailable': 0, 'maxSurge': '100%'}}, service)
-            self.assertNotIn('podAntiAffinity', document['spec']['template']['spec'].get('affinity', {}), service)
+            pod = document['spec']['template']['spec']
+            if service in ('assistant-service', 'user-service', 'event-service'):
+                self.assertEqual(pod['affinity']['podAntiAffinity'], {
+                    'requiredDuringSchedulingIgnoredDuringExecution': [{
+                        'labelSelector': {'matchLabels': {'app.kubernetes.io/part-of': 'flash-ticket'}},
+                        'namespaces': ['flash-ticket'], 'topologyKey': 'flash-ticket.io/datastore-slot'}]})
+                self.assertNotIn('nodeSelector', pod)
+                node = pod['affinity']['nodeAffinity']
+                self.assertEqual(node['requiredDuringSchedulingIgnoredDuringExecution']['nodeSelectorTerms'], [
+                    {'matchExpressions': [{'key': 'flash-ticket/role', 'operator': 'In', 'values': ['application']}]},
+                    {'matchExpressions': [{'key': 'flash-ticket.io/datastore-slot', 'operator': 'In',
+                                           'values': ['ft176', 'ft197', 'ft205', 'ft254']}]}])
+                self.assertEqual(node['preferredDuringSchedulingIgnoredDuringExecution'], [
+                    {'weight': 100, 'preference': {'matchExpressions': [
+                        {'key': 'flash-ticket/role', 'operator': 'In', 'values': ['application']}]}}])
+                self.assertEqual(pod['tolerations'], [{'key': 'flash-ticket.io/dedicated', 'operator': 'Equal',
+                                                     'value': 'datastore', 'effect': 'NoSchedule'}])
+            else:
+                self.assertNotIn('podAntiAffinity', pod.get('affinity', {}), service)
+                self.assertEqual(pod['nodeSelector'], {'flash-ticket/role': 'application'})
+                self.assertFalse(pod.get('tolerations'))
 
     def test_renderer_rejects_unapproved_rollout_policy(self):
         root = self.revision('booking-service')
@@ -327,52 +357,47 @@ class CapacityProfileTests(unittest.TestCase):
             with self.subTest(field=field), self.assertRaises(ValueError):
                 self.profile.capacity_contract({**metadata, field: value}, 'booking-service')
 
-    def test_baseline_booking_manifest_passes_real_admission(self):
-        (self.state / 'capacity-profile.env').write_text('K8S_CAPACITY_PROFILE=baseline\n')
-        root = self.revision('booking-service')
-        path = root / 'deployment.json'
-        deployment = json.loads(path.read_text())
-        deployment['spec']['template']['metadata'].setdefault('annotations', {})['flash-ticket/release'] = root.name
-        path.write_text(json.dumps(deployment))
-        secret_path = root / 'secret-env.json'
-        secret = json.loads(secret_path.read_text())
-        secret['data']['PG_WRITE_POOL_SIZE'] = base64.b64encode(b'5').decode()
-        secret_path.write_text(json.dumps(secret))
-        self.profile.render_revision(root, REPO, self.state, 'booking-service', self.sha, 'final')
-        source = (REPO / 'deploy/scripts/deploy-k8s-service.sh').read_text(encoding='utf-8')
-        section = source.split("if [[ $service == booking-service ]]; then\n  # Contract", 1)[1]
-        script = section.split("<<'PY'", 1)[1].split('\nPY\n', 1)[0]
-        accepted = subprocess.run([sys.executable, '-I', '-c', script, str(root), '', 'deploy',
-            (root / 'image').read_text(), self.sha, str(HELPER)], capture_output=True, text=True)
-        self.assertEqual(accepted.returncode, 0, accepted.stderr)
-        hpa = json.loads((root / 'hpa.json').read_text())['spec']
-        self.assertEqual((hpa['minReplicas'], hpa['maxReplicas']), (1, 1))
-        self.assertEqual(hpa['metrics'][0]['resource']['target']['averageUtilization'], 70)
-        self.assertEqual(hpa['behavior']['scaleUp']['policies'], [{'type': 'Pods', 'value': 1, 'periodSeconds': 60}])
+    def test_native_manifests_own_scaling_and_pool_configuration(self):
+        expected = {
+            'api-gateway': (2, 4, 70, '350m', '512Mi', '1024Mi', None),
+            'booking-service': (2, 7, 60, '600m', '768Mi', '1536Mi', ('8', '2')),
+            'payment-service': (2, 5, 70, '400m', '640Mi', '1024Mi', ('6', '2')),
+            'ticket-service': (2, 4, 70, '400m', '512Mi', '1024Mi', ('6', '2')),
+            'event-service': (2, 3, 70, '350m', '512Mi', '1024Mi', ('2', '4')),
+            'user-service': (1, 3, 70, '100m', '384Mi', '768Mi', None),
+            'assistant-service': (1, 2, 70, '200m', '512Mi', '768Mi', None),
+        }
+        for service, (minimum, maximum, cpu, request, memory, limit, pools) in expected.items():
+            with self.subTest(service=service):
+                directory = REPO / 'deploy/k8s' / service
+                deployment = yaml.safe_load((directory / 'deployment.yaml').read_text(encoding='utf-8'))
+                hpa = yaml.safe_load((directory / 'hpa.yaml').read_text(encoding='utf-8'))['spec']
+                self.assertNotIn('replicas', deployment['spec'])
+                self.assertEqual((hpa['minReplicas'], hpa['maxReplicas']), (minimum, maximum))
+                self.assertEqual(hpa['scaleTargetRef'], {'apiVersion': 'apps/v1', 'kind': 'Deployment', 'name': service})
+                self.assertEqual(hpa['metrics'][0]['resource']['target']['averageUtilization'], cpu)
+                container = deployment['spec']['template']['spec']['containers'][0]
+                self.assertEqual(container['resources'], {'requests': {'cpu': request, 'memory': memory},
+                                                         'limits': {'memory': limit}})
+                config = yaml.safe_load((directory / 'configmap.yaml').read_text(encoding='utf-8'))['data']
+                explicit = {entry['name']: entry for entry in container['env']}
+                self.assertEqual(container['envFrom'], [{'secretRef': {'name': service + '-secret'}},
+                                                       {'configMapRef': {'name': service + '-config'}}])
+                for key in ('SPRING_APPLICATION_JSON', *(('PG_WRITE_POOL_SIZE', 'PG_READ_POOL_SIZE') if pools else ())):
+                    self.assertEqual(explicit[key]['valueFrom'], {'configMapKeyRef': {'name': service + '-config', 'key': key}})
+                if pools:
+                    self.assertEqual((config['PG_WRITE_POOL_SIZE'], config['PG_READ_POOL_SIZE']), pools)
 
-    def test_booking_admission_accepts_adaptive_hpa_and_rejects_wider_range(self):
-        root = self.revision('booking-service')
-        path = root / 'deployment.json'
-        document = json.loads(path.read_text())
-        document['spec']['template']['metadata'].setdefault('annotations', {})['flash-ticket/release'] = root.name
-        path.write_text(json.dumps(document))
-        self.profile.render_revision(root, REPO, self.state, 'booking-service', self.sha, 'final')
-        source = (REPO / 'deploy/scripts/deploy-k8s-service.sh').read_text(encoding='utf-8')
-        section = source.split("if [[ $service == booking-service ]]; then\n  # Contract", 1)[1]
-        script = section.split("<<'PY'", 1)[1].split('\nPY\n', 1)[0]
-        args = [sys.executable, '-I', '-c', script, str(root), '', 'deploy',
-                (root / 'image').read_text(), self.sha]
-        if '"$capacity_helper"' in section.split("<<'PY'", 1)[0]:
-            args.append(str(HELPER))
-        accepted = subprocess.run(args, capture_output=True, text=True)
-        self.assertEqual(accepted.returncode, 0, accepted.stderr)
-        hpa_path = root / 'hpa.json'
-        hpa = json.loads(hpa_path.read_text())
-        hpa['spec']['maxReplicas'] = 8
-        hpa_path.write_text(json.dumps(hpa))
-        rejected = subprocess.run(args, capture_output=True, text=True)
-        self.assertNotEqual(rejected.returncode, 0)
-        self.assertIn('INVALID_BOOKING_POD_HA', rejected.stderr)
+    def test_native_hpa_uses_bounded_scale_up_and_stabilized_scale_down(self):
+        for service in ('api-gateway', 'booking-service', 'payment-service', 'ticket-service',
+                        'event-service', 'user-service', 'assistant-service'):
+            with self.subTest(service=service):
+                hpa = yaml.safe_load((REPO / 'deploy/k8s' / service / 'hpa.yaml').read_text(encoding='utf-8'))['spec']
+                value, seconds = (2, 30) if service == 'booking-service' else (1, 60)
+                self.assertEqual(hpa['behavior']['scaleUp'], {'stabilizationWindowSeconds': 0,
+                    'policies': [{'type': 'Pods', 'value': value, 'periodSeconds': seconds}]})
+                self.assertEqual(hpa['behavior']['scaleDown'], {'stabilizationWindowSeconds': 300,
+                    'policies': [{'type': 'Pods', 'value': 1, 'periodSeconds': 60}]})
 
     def test_legacy_event_can_transition_back_from_reviewed_secondary_placement(self):
         root = self.revision('event-service')

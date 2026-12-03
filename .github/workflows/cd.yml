@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       action:
-        description: "deploy = build + deploy; restart = recreate the running digest (after updating secret ENV_<SVC>); rollback = run a given digest"
+        description: "deploy = build + deploy; restart = running digest with current YAML/env; rollback = selected image with current YAML/env (not DB/Secret rollback)"
         type: choice
         options: [deploy, restart, rollback]
         default: deploy

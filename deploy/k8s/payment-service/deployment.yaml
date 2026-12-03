@@ -20,11 +20,20 @@ spec:
       labels: *id001
     spec:
       automountServiceAccountToken: false
+      nodeSelector:
+        flash-ticket/role: application
       terminationGracePeriodSeconds: 180
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
         runAsGroup: 10001
+      topologySpreadConstraints:
+      - maxSkew: 1
+        topologyKey: kubernetes.io/hostname
+        whenUnsatisfiable: ScheduleAnyway
+        labelSelector:
+          matchLabels:
+            app.kubernetes.io/name: payment-service
       containers:
       - name: payment-service
         image: ghcr.io/levanminh04/flash-ticket-platform/payment-service:render-required
@@ -39,10 +48,10 @@ spec:
             - ALL
         resources:
           requests:
-            cpu: 150m
-            memory: 512Mi
+            cpu: 400m
+            memory: 640Mi
           limits:
-            memory: 768Mi
+            memory: 1024Mi
         env:
         - name: POD_IP
           valueFrom:
@@ -52,11 +61,56 @@ spec:
           valueFrom:
             fieldRef:
               fieldPath: metadata.uid
+        - name: PAYMENT_DECISION_CONCURRENCY
+          valueFrom:
+            configMapKeyRef:
+              name: payment-service-config
+              key: PAYMENT_DECISION_CONCURRENCY
+        - name: PAYMENT_ISSUANCE_CONCURRENCY
+          valueFrom:
+            configMapKeyRef:
+              name: payment-service-config
+              key: PAYMENT_ISSUANCE_CONCURRENCY
+        - name: PAYMENT_OUTBOX_PUBLISH_BATCH_SIZE
+          valueFrom:
+            configMapKeyRef:
+              name: payment-service-config
+              key: PAYMENT_OUTBOX_PUBLISH_BATCH_SIZE
+        - name: PAYMENT_WORKER_BATCH_SIZE
+          valueFrom:
+            configMapKeyRef:
+              name: payment-service-config
+              key: PAYMENT_WORKER_BATCH_SIZE
+        - name: PAYMENT_OUTBOX_POLL_DELAY
+          valueFrom:
+            configMapKeyRef:
+              name: payment-service-config
+              key: PAYMENT_OUTBOX_POLL_DELAY
+        - name: SPRING_TASK_SCHEDULING_POOL_SIZE
+          valueFrom:
+            configMapKeyRef:
+              name: payment-service-config
+              key: SPRING_TASK_SCHEDULING_POOL_SIZE
+        - name: PG_WRITE_POOL_SIZE
+          valueFrom:
+            configMapKeyRef:
+              name: payment-service-config
+              key: PG_WRITE_POOL_SIZE
+        - name: PG_READ_POOL_SIZE
+          valueFrom:
+            configMapKeyRef:
+              name: payment-service-config
+              key: PG_READ_POOL_SIZE
+        - name: SPRING_APPLICATION_JSON
+          valueFrom:
+            configMapKeyRef:
+              name: payment-service-config
+              key: SPRING_APPLICATION_JSON
         envFrom:
-        - configMapRef:
-            name: payment-service-config
         - secretRef:
             name: payment-service-secret
+        - configMapRef:
+            name: payment-service-config
         startupProbe:
           exec:
             command:
