@@ -163,6 +163,10 @@ eureka:
       enabled: true
 
 resilience4j:
+  bulkhead:
+    instances:
+      eventServiceBreaker:
+        maxConcurrentCalls: 64
   circuitbreaker:
     configs:
       default:

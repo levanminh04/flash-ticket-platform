@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 
+import io.github.resilience4j.bulkhead.BulkheadRegistry;
 import io.github.resilience4j.circuitbreaker.CircuitBreakerConfig;
 import io.github.resilience4j.circuitbreaker.CircuitBreakerRegistry;
 import io.github.resilience4j.timelimiter.TimeLimiterRegistry;
@@ -19,6 +20,7 @@ import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.cloud.client.circuitbreaker.ReactiveCircuitBreakerFactory;
 import org.springframework.cloud.gateway.filter.ratelimit.RedisRateLimiter;
 import org.springframework.cloud.gateway.route.Route;
 import org.springframework.cloud.gateway.route.RouteLocator;
@@ -36,6 +38,8 @@ class GatewayRouteConfigurationTests {
   @Autowired private RedisRateLimiter redisRateLimiter;
   @Autowired private CircuitBreakerRegistry breakers;
   @Autowired private TimeLimiterRegistry timeLimiters;
+  @Autowired private ReactiveCircuitBreakerFactory<?, ?> circuitBreakerFactory;
+  @Autowired private BulkheadRegistry bulkheads;
 
   /** Toàn bộ endpoint công khai (/api/v1/**) của 5 service, trích từ controller. */
   @ParameterizedTest(name = "{0} {1} -> {2}")
@@ -194,6 +198,12 @@ class GatewayRouteConfigurationTests {
         "userServiceBreaker"
       })
   void everyBreakerSharesTheDefaultConfigAndHasAnExplicitTimeLimit(String name) {
+    circuitBreakerFactory.create(name).run(Mono.just("ok")).block(Duration.ofSeconds(5));
+    int expectedConcurrentCalls = name.equals("eventServiceBreaker") ? 64 : 25;
+    assertEquals(
+        expectedConcurrentCalls,
+        bulkheads.find(name).orElseThrow().getBulkheadConfig().getMaxConcurrentCalls());
+
     CircuitBreakerConfig config = breakers.circuitBreaker(name).getCircuitBreakerConfig();
     assertEquals(CircuitBreakerConfig.SlidingWindowType.COUNT_BASED, config.getSlidingWindowType());
     assertEquals(10, config.getSlidingWindowSize());
