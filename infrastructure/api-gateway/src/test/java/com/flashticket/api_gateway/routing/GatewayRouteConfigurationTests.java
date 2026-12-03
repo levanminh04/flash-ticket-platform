@@ -138,7 +138,8 @@ class GatewayRouteConfigurationTests {
             "payment",
             "payment-vnpay-callbacks",
             "ticket",
-            "user"),
+            "user",
+            "user-organizers-batch"),
         routesById().keySet().stream().sorted().toList());
   }
 
@@ -157,6 +158,13 @@ class GatewayRouteConfigurationTests {
     routesById().values().stream()
         .filter(route -> !route.getId().equals("payment-vnpay-callbacks"))
         .forEach(route -> assertEquals(2, route.getFilters().size(), route.getId()));
+    assertEquals("user-organizers-batch", resolve("GET", "/api/v1/organizers/batch").getId());
+    assertEquals("user", resolve("GET", "/api/v1/organizers/id-1").getId());
+    assertEquals("user", resolve("POST", "/api/v1/organizers/batch").getId());
+    RedisRateLimiter.Config batchLimit = redisRateLimiter.getConfig().get("user-organizers-batch");
+    assertNotNull(batchLimit);
+    assertEquals(60, batchLimit.getReplenishRate());
+    assertEquals(120, batchLimit.getBurstCapacity());
   }
 
   @Test
