@@ -6,6 +6,7 @@ import static com.mongodb.client.model.Updates.unset;
 import com.flashticket.user_service.domain.UserModels.*;
 import com.flashticket.user_service.persistence.UserStore;
 import com.flashticket.user_service.service.OrganizerImages;
+import com.flashticket.user_service.service.PublicOrganizerCacheService;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.Size;
@@ -41,15 +42,25 @@ public class UserController {
 
   private final UserStore store;
   private final OrganizerImages images;
+  private final PublicOrganizerCacheService publicOrganizerCacheService;
 
   public UserController(UserStore store) {
     this(store, null);
   }
 
-  @org.springframework.beans.factory.annotation.Autowired
   public UserController(UserStore store, OrganizerImages images) {
+    // Caller Java cũ giữ đường DB-only; Spring dùng constructor đầy đủ bên dưới.
+    this(store, images, null);
+  }
+
+  @org.springframework.beans.factory.annotation.Autowired
+  public UserController(
+      UserStore store,
+      OrganizerImages images,
+      PublicOrganizerCacheService publicOrganizerCacheService) {
     this.store = store;
     this.images = images;
+    this.publicOrganizerCacheService = publicOrganizerCacheService;
   }
 
   @GetMapping("/api/v1/me")
@@ -185,12 +196,17 @@ public class UserController {
   @GetMapping("/api/v1/organizers/batch")
   public List<PublicOrganizer> organizersBatch(
       @RequestParam(required = false) List<String> subjects) {
-    return store.publicOrganizers(subjects);
+    return publicOrganizerCacheService == null
+        ? store.publicOrganizers(subjects)
+        : publicOrganizerCacheService.getPublicOrganizers(subjects);
   }
 
   @GetMapping("/api/v1/organizers/featured")
   public List<PublicOrganizer> featuredOrganizers(@RequestParam(defaultValue = "3") int limit) {
-    return store.featuredOrganizers(Math.max(1, Math.min(limit, 20)));
+    int normalizedLimit = Math.max(1, Math.min(limit, 20));
+    return publicOrganizerCacheService == null
+        ? store.featuredOrganizers(normalizedLimit)
+        : publicOrganizerCacheService.getFeaturedOrganizers(normalizedLimit);
   }
 
   @GetMapping("/api/v1/organizers/following-status")
@@ -201,19 +217,28 @@ public class UserController {
 
   @GetMapping("/api/v1/organizers/{organizerSubject}")
   public PublicOrganizer organizer(@PathVariable String organizerSubject) {
-    return store.publicOrganizer(pathSubject(organizerSubject));
+    String subject = pathSubject(organizerSubject);
+    return publicOrganizerCacheService == null
+        ? store.publicOrganizer(subject)
+        : publicOrganizerCacheService.getPublicOrganizer(subject);
   }
 
   @PutMapping("/api/v1/organizers/{organizerSubject}/follow")
   public FollowState follow(
       @AuthenticationPrincipal Jwt jwt, @PathVariable String organizerSubject) {
-    return store.follow(subject(jwt), pathSubject(organizerSubject));
+    FollowState followState = store.follow(subject(jwt), pathSubject(organizerSubject));
+    if (publicOrganizerCacheService != null)
+      publicOrganizerCacheService.invalidateOrganizer(followState.organizerSubject());
+    return followState;
   }
 
   @DeleteMapping("/api/v1/organizers/{organizerSubject}/follow")
   public FollowState unfollow(
       @AuthenticationPrincipal Jwt jwt, @PathVariable String organizerSubject) {
-    return store.unfollow(subject(jwt), pathSubject(organizerSubject));
+    FollowState followState = store.unfollow(subject(jwt), pathSubject(organizerSubject));
+    if (publicOrganizerCacheService != null)
+      publicOrganizerCacheService.invalidateOrganizer(followState.organizerSubject());
+    return followState;
   }
 
   @GetMapping("/api/v1/organizers/{organizerSubject}/follow")

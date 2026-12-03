@@ -14,6 +14,14 @@ spring:
   data:
     mongodb:
       auto-index-creation: false
+    redis:
+      host: ${REDIS_HOST}
+      port: ${REDIS_PORT:6379}
+      username: ${REDIS_USERNAME:}
+      password: ${REDIS_PASSWORD}
+      database: ${REDIS_DATABASE:0}
+      connect-timeout: ${USER_REDIS_CONNECT_TIMEOUT:PT0.2S}
+      timeout: ${USER_REDIS_COMMAND_TIMEOUT:PT0.2S}
   rabbitmq:
     host: ${USER_RABBITMQ_HOST:${RABBITMQ_HOST}}
     port: ${USER_RABBITMQ_PORT:${RABBITMQ_PORT:5672}}
@@ -50,6 +58,9 @@ logging:
         stack_trace: stackTrace
 
 user:
+  public-organizer-cache:
+    ttl: ${USER_PUBLIC_ORGANIZER_CACHE_TTL:PT30S}
+    key-prefix: ${USER_PUBLIC_ORGANIZER_CACHE_KEY_PREFIX:flash-ticket:dev:user:organizer-public:v1:}
   images:
     cloud-name: ${USER_IMAGE_CLOUD_NAME:}
     api-key: ${USER_IMAGE_API_KEY:}
@@ -89,6 +100,9 @@ eureka:
       enabled: true
 
 management:
+  health:
+    redis:
+      enabled: false
   endpoints:
     web:
       exposure:
