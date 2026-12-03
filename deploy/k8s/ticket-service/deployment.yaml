@@ -20,12 +20,21 @@ spec:
       labels: *id001
     spec:
       automountServiceAccountToken: false
+      nodeSelector:
+        flash-ticket/role: application
       terminationGracePeriodSeconds: 180
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
         runAsGroup: 10001
         fsGroup: 10001
+      topologySpreadConstraints:
+      - maxSkew: 1
+        topologyKey: kubernetes.io/hostname
+        whenUnsatisfiable: ScheduleAnyway
+        labelSelector:
+          matchLabels:
+            app.kubernetes.io/name: ticket-service
       containers:
       - name: ticket-service
         image: ghcr.io/levanminh04/flash-ticket-platform/ticket-service:render-required
@@ -40,10 +49,10 @@ spec:
             - ALL
         resources:
           requests:
-            cpu: 100m
-            memory: 384Mi
+            cpu: 400m
+            memory: 512Mi
           limits:
-            memory: 768Mi
+            memory: 1024Mi
         env:
         - name: POD_IP
           valueFrom:
@@ -53,11 +62,51 @@ spec:
           valueFrom:
             fieldRef:
               fieldPath: metadata.uid
+        - name: TICKET_ISSUANCE_CONCURRENCY
+          valueFrom:
+            configMapKeyRef:
+              name: ticket-service-config
+              key: TICKET_ISSUANCE_CONCURRENCY
+        - name: TICKET_OUTBOX_BATCH_SIZE
+          valueFrom:
+            configMapKeyRef:
+              name: ticket-service-config
+              key: TICKET_OUTBOX_BATCH_SIZE
+        - name: TICKET_OUTBOX_POLL_DELAY
+          valueFrom:
+            configMapKeyRef:
+              name: ticket-service-config
+              key: TICKET_OUTBOX_POLL_DELAY
+        - name: TICKET_WORKER_BATCH_SIZE
+          valueFrom:
+            configMapKeyRef:
+              name: ticket-service-config
+              key: TICKET_WORKER_BATCH_SIZE
+        - name: TICKET_WORKER_POLL_DELAY
+          valueFrom:
+            configMapKeyRef:
+              name: ticket-service-config
+              key: TICKET_WORKER_POLL_DELAY
+        - name: PG_WRITE_POOL_SIZE
+          valueFrom:
+            configMapKeyRef:
+              name: ticket-service-config
+              key: PG_WRITE_POOL_SIZE
+        - name: PG_READ_POOL_SIZE
+          valueFrom:
+            configMapKeyRef:
+              name: ticket-service-config
+              key: PG_READ_POOL_SIZE
+        - name: SPRING_APPLICATION_JSON
+          valueFrom:
+            configMapKeyRef:
+              name: ticket-service-config
+              key: SPRING_APPLICATION_JSON
         envFrom:
-        - configMapRef:
-            name: ticket-service-config
         - secretRef:
             name: ticket-service-secret
+        - configMapRef:
+            name: ticket-service-config
         startupProbe:
           exec:
             command:

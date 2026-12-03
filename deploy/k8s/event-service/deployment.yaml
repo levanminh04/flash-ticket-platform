@@ -20,11 +20,56 @@ spec:
       labels: *id001
     spec:
       automountServiceAccountToken: false
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+            - matchExpressions:
+              - key: flash-ticket/role
+                operator: In
+                values:
+                - application
+            - matchExpressions:
+              - key: flash-ticket.io/datastore-slot
+                operator: In
+                values:
+                - ft176
+                - ft197
+                - ft205
+                - ft254
+          preferredDuringSchedulingIgnoredDuringExecution:
+          - weight: 100
+            preference:
+              matchExpressions:
+              - key: flash-ticket/role
+                operator: In
+                values:
+                - application
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+          - labelSelector:
+              matchLabels:
+                app.kubernetes.io/part-of: flash-ticket
+            namespaces:
+            - flash-ticket
+            topologyKey: flash-ticket.io/datastore-slot
+      tolerations:
+      - key: flash-ticket.io/dedicated
+        operator: Equal
+        value: datastore
+        effect: NoSchedule
       terminationGracePeriodSeconds: 180
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
         runAsGroup: 10001
+      topologySpreadConstraints:
+      - maxSkew: 1
+        topologyKey: kubernetes.io/hostname
+        whenUnsatisfiable: ScheduleAnyway
+        labelSelector:
+          matchLabels:
+            app.kubernetes.io/name: event-service
       containers:
       - name: event-service
         image: ghcr.io/levanminh04/flash-ticket-platform/event-service:render-required
@@ -39,10 +84,10 @@ spec:
             - ALL
         resources:
           requests:
-            cpu: 100m
-            memory: 384Mi
-          limits:
+            cpu: 350m
             memory: 512Mi
+          limits:
+            memory: 1024Mi
         env:
         - name: POD_IP
           valueFrom:
@@ -52,11 +97,26 @@ spec:
           valueFrom:
             fieldRef:
               fieldPath: metadata.uid
+        - name: PG_WRITE_POOL_SIZE
+          valueFrom:
+            configMapKeyRef:
+              name: event-service-config
+              key: PG_WRITE_POOL_SIZE
+        - name: PG_READ_POOL_SIZE
+          valueFrom:
+            configMapKeyRef:
+              name: event-service-config
+              key: PG_READ_POOL_SIZE
+        - name: SPRING_APPLICATION_JSON
+          valueFrom:
+            configMapKeyRef:
+              name: event-service-config
+              key: SPRING_APPLICATION_JSON
         envFrom:
-        - configMapRef:
-            name: event-service-config
         - secretRef:
             name: event-service-secret
+        - configMapRef:
+            name: event-service-config
         startupProbe:
           exec:
             command:

@@ -20,6 +20,8 @@ spec:
         flash-ticket/discovery-generation: peers
     spec:
       automountServiceAccountToken: false
+      nodeSelector:
+        flash-ticket/role: application
       terminationGracePeriodSeconds: 120
       securityContext:
         runAsNonRoot: true
@@ -56,6 +58,11 @@ spec:
           valueFrom:
             fieldRef:
               fieldPath: metadata.name
+        - name: SPRING_APPLICATION_JSON
+          valueFrom:
+            configMapKeyRef:
+              name: discovery-server-config
+              key: SPRING_APPLICATION_JSON
         envFrom:
         - configMapRef:
             name: discovery-server-config

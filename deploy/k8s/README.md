@@ -1,4 +1,74 @@
-# 8 ứng dụng Flash Ticket trên K3s — nguồn triển khai
+# Flash Ticket trên K3s — YAML thuần
+
+## Đường triển khai hiện hành — source03/12/2026
+
+**Source đã chuyển sang YAML thuần; chưa deploy/quota/placement live trong task này.** Mở YAML từng service để xem cấu hình cuối, không Kustomize hoặc profile override. Các ghi nhận từ những đợt cũ nằm ở phần **Lịch sử** bên dưới; không dùng lệnh/helper cũ cho ordinary CD.
+
+### Nguồn cấu hình
+
+- `.github/services.json` hiện có10service runtime=k8s. CD tại [cd.yml](../../.github/workflows/cd.yml) gọi [_deploy-service.yml](../../.github/workflows/_deploy-service.yml), giữ Maven build-only, GHCR multi-arch/digest và strict SSH.
+- `deploy/k8s/<service>/`: Deployment hoặc StatefulSet, ConfigMap và Service/Ingress/HPA/PDB **nếu có**. Không tạo Service cho Assistant/User/Payment/Ticket chỉ để thỏa guard; chúng dùng Eureka theo topology hiện có.
+- Workload source giữ placeholder `:render-required`; workflow dùng `kubectl set image --local` gắn exact digest **trước** apply. Không apply recursive cây `deploy/k8s`, không envsubst các `${POD_IP}`/`${POD_UID}`/Spring placeholders.
+- Cấu hình non-secret nằm ở ConfigMap; Secret envFrom đứng trước ConfigMap envFrom. Pool/worker/SPRING_APPLICATION_JSON dùng configMapKeyRef explicit; Keycloak pool là env explicit. Credential không ở ConfigMap.
+
+| Service | HPA min–max / CPU | CPU request | RAM request / limit | Pool write/read |
+|---|---|---|---|---|
+| Gateway | 2–4 /70% | 350m | 512Mi /1024Mi | — |
+| Booking | 2–7 /60% | 600m | 768Mi /1536Mi | 8/2 |
+| Payment | 2–5 /70% | 400m | 640Mi /1024Mi | 6/2 |
+| Ticket | 2–4 /70% | 400m | 512Mi /1024Mi | 6/2 |
+| Event | 2–3 /70% | 350m | 512Mi /1024Mi | 2/4 |
+| User | 1–3 /70% | 100m | 384Mi /768Mi | — |
+| Assistant | 1–2 /70% thiết kế | 200m | 512Mi /768Mi | — |
+| Keycloak | cố định1 | 250m | 512Mi /1024Mi | initial/min5, max20 |
+| Discovery | cố định1, standalone | 50m | 256Mi /384Mi | — |
+| Frontend | cố định1 | 25m | 32Mi /64Mi | — |
+
+HPA sở hữu scale nên Deployment tương ứng không có `spec.replicas`. CPU utilization tính theo requests, không theo quota host. Booking tăng tối đa2Pod/30s; nhóm khác1Pod/60s; giảm1Pod/60s sau stabilization300s. CPU70% của Assistant theo đề xuất thiết kế, chưa có đo tải. CPU không phản ánh đầy đủ latency khi chờ I/O.
+
+**DB headroom:** tại maxHPA, trần pool là136writer (đã gồm Keycloak20),44reader. Source PostgreSQL150connections/reserved3 chỉ còn11ordinary slots trước client khác. Nếu service khác đều ở max, surge100% riêng Booking có thể đẩy trần writer lên192; Payment166, Ticket160, Event142, chưa kể Pod đang drain. Đây không phải số connection đo live; phải kiểm headroom trước rollout, không tự tăng DB hoặc đổi HPA/surge.
+
+### Luồng CD
+
+1. Source service đổi → build/publish; YAML service đổi → recreate với digest đang chạy. Namespace hoặc shared `_deploy-service.yml` đổi → recreate tất cả K8s; build thắng recreate, không trùng, Discovery đi trước. Docs/examples và legacy profile/helper không trigger deploy native.
+2. `publish_only=true` chỉ build/publish, không SSH. Deploy truyền namespace, đúng thư mục service và template env tương ứng; không chuyển renderer/Python/profile legacy.
+3. Remote giữ global `state/k8s/deploy.lock` tối đa600s để lấy khóa; kiểm maintenance, marker K8s enabled và Keycloak cutover trong cùng khóa. Không cài cluster hoặc fallback runtime.
+4. `deploy` dùng published digest; `restart`/`recreate` đọc image của đúng container từ workload live dưới khóa; workload chưa tồn tại thì dừng. `rollback` nhận exact digest đã chọn, **dùng YAML/env hiện tại**, không restore snapshot legacy, Secret hay DB. Operator phải xác minh image tương thích config/schema; đúng định dạng digest chưa đủ.
+5. Tạo Secret client-side vào file0600, stderr bảo vệ; local image patch + restart timestamp/runID-attempt thành một template cuối. Apply namespace, Secret/QR và các ConfigMap/Service/Ingress/HPA/PDB hiện có rồi workload. Không apply placeholder trước hoặc restart lần hai.
+6. Chờ `kubectl rollout status` tối đa600s; deploy job30phút gồm cả chờ khóa. Lỗi trả failure, **không automatic restore/rollout undo**. Apply nhiều resource không atomic; khi lỗi có thể đã đổi ConfigMap/Secret. Cancellation/mất host/SIGKILL không bảo đảm cleanup/rollback; dừng và xác minh trạng thái trước lần chạy khác, không retry CD tự động.
+
+Native CD không ghi current/previous pointers, snapshot/epoch/checkpoint hoặc chạy admission DB/Eureka custom. YAML source không bí mật lưu dưới release SHA; input/env/Secret tạm có umask077 và cleanup khi script kết thúc bình thường/lỗi. Không ghi dirty source vào SHA cũ, không upload thư mục có env/Secret/error bảo vệ.
+
+### Secret/env-file — canonical native
+
+- Nguồn `ENV_<SERVICE>` → file private; rollback đọc `/opt/flash-ticket-app/env/<service>.env`. Discovery/Frontend không tạo env Secret. Không thay giá trị Secret thật trong task source.
+- Dùng danh sách key trong `examples/<service>.secret.env.example`: trước `# Optional` là required/nonempty, sau đó optional; key rỗng optional bị bỏ như parser cũ. Thiếu/unknown/duplicate key dừng và chỉ báo tên key.
+- Format UTF-8 **không BOM**, mỗi dòng `KEY=literal`, không `export`, quote bọc ngoài, inline comment hoặc whitespace quanh tên key. `$`/`#`/dấu quote **bên trong** giá trị được giữ nguyên; không shell expansion. Giới hạn parser: giá trị bắt đầu bằng dấu quote bị chặn để tránh âm thầm đổi semantics của dotenv cũ; nếu credential thật thuộc dạng này cần xử lý format riêng trước rollout, không tự đổi credential.
+- Không `source`/eval, bỏ quote, map alias hay rewrite Mongo URI. User bắt buộc `USER_MONGO_URI` có endpoint đã xác minh, không chỉ `MONGO_URI`; Mongo localhost/127.0.0.1 bị chặn. Chuẩn hóa quote/export/alias/endpoint cũ trong nguồn env riêng trước CD; không đoán IP hoặc dùng env/CLI/JVM override bù cấu hình.
+- Pool keys và các Booking cache keys còn trong template cho legacy tooling; **native lấy cấu hình canonical ở YAML**, không dùng chúng để thay pool/cache. Không cho SPRING_APPLICATION_JSON/JAVA_TOOL_OPTIONS/relaxed config overrides vào ENV_*; allowlist chặn key ngoài template.
+- Ticket giữ `/opt/flash-ticket-app/secrets/ticket-qr/key-ring.json`; tạo Secret `ticket-qr-key-ring` bằng from-file, mount hiện có giữ nguyên. Không sinh khóa thay thế, không in/upload key. Operator xác minh active-version khớp key-ring và quyền đọc; Kubernetes schema không kiểm nội dung crypto.
+- GHCR private vẫn cần `ghcr-pull`/ServiceAccount credential đọc bền vững đã chuẩn bị riêng; job GITHUB_TOKEN không phải credential pull lâu dài. Không in token vào lệnh/log.
+
+### Điều kiện vận hành trước rollout đầu tiên
+
+- Xác minh schema/outbox/role/ACL/TLS và endpoint thật tương thích image; native CD không chạy DDL/GRANT hay tự sửa env. Không suy Pod Ready là reader/business/HA/capacity proof.
+- Application-first và max1app/datastore phụ thuộc labels/quota/Pod cũ/admission; làm theo [runbook700m/3Gi](../k3s/datastore-pod-budget/README.md). Chưa mở eligibility chỉ bằng merge source.
+- Chuyển ownership live-only cũ (last-applied replicas, readinessGates, Service serving selector/labels/annotations) theo runbook, dưới khóa và quyền riêng. Native apply không tự hoàn tất migration hoặc operation `secondary-20261203-03` đang cần xử lý.
+- Giữ probes, drain, inherited topologySpread, security/TLS/auth và PDB hiện có. RollingUpdate100%/maxUnavailable0 không bảo đảm đủ surge capacity/zero downtime; Keycloak Recreate và Discovery1 có thể gián đoạn.
+
+### Legacy còn giữ và kiểm chứng
+
+`deploy-k8s-service.sh`, `migrate-k8s-discovery.py`, `k6-capacity-profile.py`, `datastore-pod-budget.py`, `activate-secondary-workloads.sh` và profile/gateway patch vẫn tồn tại vì test k6/import/runbook lịch sử. **Không được gọi chúng để apply YAML native mới.** Chúng còn policy500m/fixed counts/old pools và không là nguồn cấu hình đích. Xem [secondary legacy](../migration/k6-capacity/secondary-workloads.md).
+
+Giữ suite k6 capacity/restore và toàn bộ `tests/load`; suite capacity hiện kiểm cả manifest native lẫn renderer legacy bằng input riêng. Sáu suite K8s mô phỏng và CI callers đã gỡ; không khôi phục để kiểm thiết kế này. Local syntax/ShellCheck/kubectl client-only không chứng minh admission, scheduling, cgroup hoặc rollout production. CI vẫn giữ lint chuẩn, k6/PyYAML, CodeQL/dependency review và Maven build-only.
+
+---
+
+## Lịch sử — không phải hướng dẫn ordinary CD hiện hành
+
+**Toàn bộ phần bên dưới giữ nguyên ghi nhận cũ.** Các số replicas/HPA/pools, topology/placement, parser alias, current/previous và script auto-restore trong đó không thay thế cấu hình native03/12/2026 ở trên. Chưa sửa snapshot/evidence hoặc phục hồi runtime bằng thay đổi tài liệu.
+
+### Nguồn triển khai lịch sử
 
 Gateway/Eureka và Booking/Payment/Ticket/Event/User chạy trong namespace
 `flash-ticket`. Nguồn FE nay dùng K3s; **chưa bootstrap/cutover FE live** trong lượt

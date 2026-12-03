@@ -127,7 +127,7 @@ jobs:
     needs: [verify, publish]
     if: ${{ always() && !inputs.publish_only && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     environment: production
     concurrency:
       group: deploy-${{ inputs.service }}
@@ -161,11 +161,22 @@ jobs:
           ENV_SECRET: ${{ secrets[format('ENV_{0}', fromJSON('{"discovery-server":"DISCOVERY_SERVER","api-gateway":"API_GATEWAY","user-service":"USER_SERVICE","event-service":"EVENT_SERVICE","ticket-service":"TICKET_SERVICE","booking-service":"BOOKING_SERVICE","payment-service":"PAYMENT_SERVICE","assistant-service":"ASSISTANT_SERVICE","keycloak":"KEYCLOAK"}')[inputs.service])] }}
         run: |
           set -euo pipefail
-          [[ $SERVICE =~ ^[a-z-]+$ ]]
+          case "$SERVICE" in discovery-server|api-gateway|booking-service|payment-service|ticket-service|event-service|user-service|frontend|assistant-service|keycloak) ;; *) exit 1;; esac
           [[ $SSH_HOST =~ ^[A-Za-z0-9.-]+$ && $SSH_USER =~ ^[A-Za-z0-9_-]+$ && $SSH_PORT =~ ^[0-9]+$ ]]
-          [[ $REGISTRY_USER =~ ^[A-Za-z0-9-]+$ ]]
+          [[ $REGISTRY_USER =~ ^[A-Za-z0-9-]+$ && $GITHUB_SHA =~ ^[a-f0-9]{40}$ ]]
+          [[ $GITHUB_RUN_ID =~ ^[0-9]+$ && $GITHUB_RUN_ATTEMPT =~ ^[0-9]+$ ]]
           [[ $RUNTIME == k8s || $RUNTIME == compose ]]
+          case "$MODE" in
+            build-and-deploy) image="$REGISTRY_IMAGE@$PUBLISHED_DIGEST" ;;
+            rollback) image="$REGISTRY_IMAGE@$ROLLBACK_DIGEST" ;;
+            recreate) image='' ;;
+            *) exit 1 ;;
+          esac
+          if [[ $MODE != recreate ]]; then
+            [[ $image == "$REGISTRY_IMAGE@sha256:"* && $image =~ @sha256:[a-f0-9]{64}$ ]]
+          fi
           test -n "$SSH_KEY" && test -n "$SSH_KNOWN_HOSTS"
+          umask 077
           dir=$(mktemp -d "$RUNNER_TEMP/ssh.XXXXXXXX")
           trap 'rm -rf -- "$dir"' EXIT
           printf '%s\n' "$SSH_KEY" > "$dir/key"
@@ -173,78 +184,135 @@ jobs:
           chmod 600 "$dir/key" "$dir/known_hosts"
           opts=(-i "$dir/key" -p "$SSH_PORT" -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=15 -o "UserKnownHostsFile=$dir/known_hosts")
           dest="$SSH_USER@$SSH_HOST"
-          state_path="$APP_ROOT/state"
-          if [[ $RUNTIME == k8s ]]; then state_path="$state_path/k8s"; fi
-          # Respect cutover before writing env/config for either runtime.
-          # shellcheck disable=SC2029
-          ssh "${opts[@]}" "$dest" "test ! -e '$APP_ROOT/state/maintenance'"
-
-          if [[ $SERVICE == keycloak ]]; then
-            # shellcheck disable=SC2029
-            if [[ $RUNTIME == k8s ]]; then
-              ssh "${opts[@]}" "$dest" "test -f '$APP_ROOT/state/k8s/keycloak-enabled'"
-            else
-              ssh "${opts[@]}" "$dest" "test ! -e '$APP_ROOT/state/k8s/keycloak-enabled'"
-            fi
-          fi
-
-          case "$MODE" in
-            build-and-deploy) image="$REGISTRY_IMAGE@$PUBLISHED_DIGEST" ;;
-            rollback) image="$REGISTRY_IMAGE@$ROLLBACK_DIGEST" ;;
-            recreate)
-              # shellcheck disable=SC2029
-              image=$(ssh "${opts[@]}" "$dest" "cat '$state_path/$SERVICE.current'")
-              [[ $image == "$REGISTRY_IMAGE@sha256:"* ]] || { echo "No digest recorded for $SERVICE: deploy it first"; exit 1; } ;;
-            *) echo "Unknown mode $MODE"; exit 1 ;;
-          esac
-          [[ $image =~ ^[a-z0-9./-]+@sha256:[a-f0-9]{64}$ ]]
-
-          # BOOKING_DATABASE_PRE_ENV_BEGIN
-          if [[ $SERVICE == booking-service && $RUNTIME == k8s && $MODE == recreate ]]; then
-            # TrÆ°á»›c khi overwrite env-file: legacy image pháº£i build láº¡i, khÃ´ng Ä‘Æ°á»£c recreate báº±ng PG_*.
-            # shellcheck disable=SC2029
-            ssh "${opts[@]}" "$dest" "python3 - '$APP_ROOT' '$image'" <<'PY_BOOKING'
-          import json, pathlib, re, sys
-          try:
-              root = pathlib.Path(sys.argv[1]) / 'state/k8s'
-              image = sys.argv[2]
-              current = (root / 'booking-service/current').read_text().strip()
-              assert re.fullmatch('[0-9]+-[a-f0-9]{12}-[0-9]+', current)
-              snapshot = root / 'booking-service' / current
-              saved = json.loads((snapshot / 'booking-database-contract.json').read_text())
-              deployment = json.loads((snapshot / 'deployment.json').read_text())
-              secret = json.loads((snapshot / 'secret-env.json').read_text())['data']
-              assert saved.get('format') == 'booking-tx-ro-v1'
-              assert re.fullmatch('[a-f0-9]{40}', saved.get('sourceSha', ''))
-              assert saved.get('image') == image == (root / 'booking-service.current').read_text().strip() == (snapshot / 'image').read_text().strip()
-              assert deployment['spec']['template']['spec']['containers'][0]['image'] == image
-              assert deployment['spec']['template']['metadata']['annotations']['flash-ticket/release'] == current
-              assert all(secret.get(key) for key in ('PG_RW_HOST', 'PG_RO_HOST', 'PG_DB', 'PG_USER', 'PG_PASSWORD'))
-          except (OSError, ValueError, KeyError, TypeError, AssertionError):
-              sys.exit('BOOKING_DATABASE_REBUILD_REQUIRED')
-          PY_BOOKING
-          fi
-
-          if [[ $KIND == maven && ( $MODE == build-and-deploy || $MODE == recreate ) ]]; then
-            [[ -n $ENV_SECRET ]] || { echo "DEPLOY_REJECTED MISSING_ENV_SECRET $SERVICE"; exit 1; }
-            # shellcheck disable=SC2029
-            printf '%s\n' "$ENV_SECRET" | ssh "${opts[@]}" "$dest" "umask 077; mkdir -p '$APP_ROOT/env' && cat > '$APP_ROOT/env/$SERVICE.env.tmp' && chmod 600 '$APP_ROOT/env/$SERVICE.env.tmp' && mv -f '$APP_ROOT/env/$SERVICE.env.tmp' '$APP_ROOT/env/$SERVICE.env'"
-          fi
-          # BOOKING_DATABASE_ENV_END
 
           if [[ $RUNTIME == k8s ]]; then
             release="$APP_ROOT/releases/$GITHUB_SHA"
-            # Each commit has its own input tree; another job cannot replace it mid-deploy.
+            run_key="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+            input="$release/.native-$SERVICE-$run_key"
+            mkdir -p "$dir/bundle/deploy/k8s/examples"
+            cp deploy/k8s/namespace.yaml "$dir/bundle/deploy/k8s/"
+            cp -R "deploy/k8s/$SERVICE" "$dir/bundle/deploy/k8s/"
+            if [[ $SERVICE != discovery-server && $SERVICE != frontend ]]; then
+              cp "deploy/k8s/examples/$SERVICE.secret.env.example" "$dir/bundle/deploy/k8s/examples/"
+              if [[ $MODE != rollback ]]; then
+                [[ -n $ENV_SECRET ]] || { echo "DEPLOY_REJECTED MISSING_ENV_SECRET $SERVICE"; exit 1; }
+                printf '%s\n' "$ENV_SECRET" > "$dir/bundle/candidate.env"
+              fi
+            fi
+            cat > "$dir/bundle/native.sh" <<'NATIVE'
+          set -euo pipefail
+          umask 077
+          app=$1; service=$2; sha=$3; mode=$4; image=$5; input=$6; run_key=$7
+          namespace=flash-ticket
+          fail() { printf 'DEPLOY_REJECTED %s\n' "$1" >&2; exit 1; }
+          [[ $app == /opt/flash-ticket-app && $sha =~ ^[a-f0-9]{40}$ && $run_key =~ ^[0-9]+-[0-9]+$ ]] || fail INVALID_INPUT
+          case "$service" in discovery-server|api-gateway|booking-service|payment-service|ticket-service|event-service|user-service|frontend|assistant-service|keycloak) ;; *) fail UNKNOWN_SERVICE;; esac
+          [[ $input == "$app/releases/$sha/.native-$service-$run_key" ]] || fail INVALID_INPUT_PATH
+          case "$mode" in build-and-deploy|recreate|rollback) ;; *) fail INVALID_MODE;; esac
+          trap 'rm -rf -- "$input"' EXIT
+          mkdir -p "$app/state/k8s"
+          exec 9> "$app/state/k8s/deploy.lock"
+          flock -w 600 9 || fail DEPLOY_LOCK_TIMEOUT
+          [[ ! -e $app/state/maintenance ]] || fail MAINTENANCE_ACTIVE
+          [[ -f $app/state/k8s/enabled ]] || fail K8S_NOT_ENABLED
+          [[ $service != keycloak || -f $app/state/k8s/keycloak-enabled ]] || fail KEYCLOAK_CUTOVER_REQUIRED
+          source_dir="$input/deploy/k8s/$service"
+          kind=deployment
+          [[ ! -f $source_dir/statefulset.yaml ]] || kind=statefulset
+          if [[ $mode == recreate ]]; then
+            image=$(kubectl -n "$namespace" get "$kind" "$service" -o "jsonpath={.spec.template.spec.containers[?(@.name==\"$service\")].image}")
+          fi
+          [[ $image =~ ^ghcr.io/levanminh04/flash-ticket-platform/$service@sha256:[a-f0-9]{64}$ ]] || fail INVALID_IMAGE
+          work=$(mktemp -d "$input/work.XXXXXXXX")
+
+          if [[ $service != discovery-server && $service != frontend ]]; then
+            template="$input/deploy/k8s/examples/$service.secret.env.example"
+            env_file="$input/candidate.env"
+            if [[ $mode == rollback ]]; then env_file="$app/env/$service.env"; fi
+            [[ ! -L $app/env && ! -L $app/env/$service.env ]] || fail ENV_FILE_SYMLINK
+            [[ -f $env_file && ! -L $env_file ]] || fail ENV_FILE_REQUIRED
+            declare -A allowed=() required=() seen=()
+            optional=false
+            while IFS= read -r line || [[ -n $line ]]; do
+              line=${line%$'\r'}
+              if [[ $line == '# Optional' ]]; then optional=true; fi
+              if [[ $line =~ ^([A-Z][A-Z0-9_]*)=$ ]]; then
+                key=${BASH_REMATCH[1]}
+                allowed[$key]=1
+                if [[ $optional == false ]]; then required[$key]=1; fi
+              fi
+            done < "$template"
+            : > "$work/service.env"
+            while IFS= read -r line || [[ -n $line ]]; do
+              line=${line%$'\r'}
+              [[ -z $line || $line == \#* ]] && continue
+              [[ $line =~ ^([A-Z][A-Z0-9_]*)= ]] || fail INVALID_ENV_FORMAT
+              key=${BASH_REMATCH[1]}; value=${line#*=}
+              [[ ${allowed[$key]:-} == 1 && -z ${seen[$key]:-} ]] || fail "ENV_KEY_REJECTED $key"
+              # kubectl nhận literal, không bỏ quote/export hoặc tự map alias.
+              [[ $value != \"* && $value != \'* ]] || fail "ENV_LITERAL_REQUIRED $key"
+              if [[ $key == USER_MONGO_URI && $value =~ ^mongodb(\+srv)?://([^/@]+@)?(localhost|127\.0\.0\.1)(:|/|,|$) ]]; then
+                fail MONGO_HOST_NOT_MIGRATED
+              fi
+              seen[$key]=1
+              # Bỏ optional rỗng để không che fallback của ứng dụng.
+              if [[ -n $value ]]; then
+                unset 'required[$key]'
+                printf '%s=%s\n' "$key" "$value" >> "$work/service.env"
+              fi
+            done < "$env_file"
+            for key in "${!required[@]}"; do fail "MISSING_SECRET_KEY $key"; done
+            kubectl -n "$namespace" create secret generic "$service-secret" --from-env-file="$work/service.env" --dry-run=client -o yaml > "$work/secret.yaml" 2> "$work/secret.error" || fail SECRET_CREATE_FAILED
+            if [[ $service == ticket-service ]]; then
+              kubectl -n "$namespace" create secret generic ticket-qr-key-ring --from-file="key-ring.json=$app/secrets/ticket-qr/key-ring.json" --dry-run=client -o yaml > "$work/qr.yaml" 2> "$work/secret.error" || fail QR_SECRET_UNAVAILABLE
+            fi
+          fi
+
+          kubectl set image --local -f "$source_dir/$kind.yaml" "$service=$image" -o yaml > "$work/image.yaml"
+          stamp=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          kubectl patch --local -f "$work/image.yaml" --type=merge -p "{\"spec\":{\"template\":{\"metadata\":{\"annotations\":{\"kubectl.kubernetes.io/restartedAt\":\"$stamp\",\"flash-ticket/deploy-run\":\"$run_key\"}}}}}" -o yaml > "$work/workload.yaml"
+          # Mọi input đã hợp lệ; chỉ từ đây mới ghi cấu hình đang phục vụ.
+          kubectl apply -f "$input/deploy/k8s/namespace.yaml"
+          if [[ -f $work/secret.yaml ]]; then
+            kubectl apply -f "$work/secret.yaml" > /dev/null 2> "$work/secret.error" || fail SECRET_APPLY_FAILED
+            if [[ -f $work/qr.yaml ]]; then
+              kubectl apply -f "$work/qr.yaml" > /dev/null 2> "$work/secret.error" || fail QR_SECRET_APPLY_FAILED
+            fi
+            if [[ $mode != rollback ]]; then
+              mkdir -p "$app/env"
+              mv "$work/service.env" "$app/env/$service.env"
+            fi
+          fi
+          for resource in configmap peer-service service ingress hpa pdb; do
+            if [[ -f $source_dir/$resource.yaml ]]; then kubectl apply -f "$source_dir/$resource.yaml"; fi
+          done
+          kubectl apply -f "$work/workload.yaml"
+          kubectl -n "$namespace" rollout status "$kind/$service" --timeout=600s
+          # Chỉ lưu YAML source, không lưu Secret/snapshot hoặc cập nhật pointer legacy.
+          mkdir -p "$app/releases/$sha/deploy/k8s"
+          cp -R "$source_dir" "$app/releases/$sha/deploy/k8s/"
+          printf 'DEPLOY_OK %s %s\n' "$service" "$image"
+          NATIVE
             # shellcheck disable=SC2029
-            ssh "${opts[@]}" "$dest" "umask 077; mkdir -p '$release'"
-            # shellcheck disable=SC2029
-            tar -cf - deploy/k8s deploy/scripts/deploy-k8s-service.sh deploy/scripts/migrate-k8s-discovery.py deploy/scripts/k6-capacity-profile.py | ssh "${opts[@]}" "$dest" "tar -C '$release' -xf -"
-            deploy_mode=deploy
-            if [[ $MODE == recreate || $MODE == rollback ]]; then deploy_mode=$MODE; fi
-            # GHCR pull authentication, if needed, is provisioned persistently on the cluster.
-            # shellcheck disable=SC2029
-            ssh "${opts[@]}" "$dest" "bash '$release/deploy/scripts/deploy-k8s-service.sh' '$SERVICE' '$image' '$GITHUB_SHA' '$deploy_mode'"
+            tar -C "$dir/bundle" -cf - . | ssh "${opts[@]}" "$dest" "umask 077; mkdir -p '$release' && mkdir '$input' && tar -C '$input' -xf - && bash '$input/native.sh' '$APP_ROOT' '$SERVICE' '$GITHUB_SHA' '$MODE' '$image' '$input' '$run_key'"
           else
+            # Giữ nhánh Compose; không dùng pointer legacy cho nhánh K8s ở trên.
+            # shellcheck disable=SC2029
+            ssh "${opts[@]}" "$dest" "test ! -e '$APP_ROOT/state/maintenance'"
+            if [[ $SERVICE == keycloak ]]; then
+              # shellcheck disable=SC2029
+              ssh "${opts[@]}" "$dest" "test ! -e '$APP_ROOT/state/k8s/keycloak-enabled'"
+            fi
+            if [[ $MODE == recreate ]]; then
+              # shellcheck disable=SC2029
+              image=$(ssh "${opts[@]}" "$dest" "cat '$APP_ROOT/state/$SERVICE.current'")
+              [[ $image == "$REGISTRY_IMAGE@sha256:"* && $image =~ @sha256:[a-f0-9]{64}$ ]]
+            fi
+            if [[ $KIND == maven && ( $MODE == build-and-deploy || $MODE == recreate ) ]]; then
+              [[ -n $ENV_SECRET ]] || { echo "DEPLOY_REJECTED MISSING_ENV_SECRET $SERVICE"; exit 1; }
+              # shellcheck disable=SC2029
+              printf '%s\n' "$ENV_SECRET" | ssh "${opts[@]}" "$dest" "umask 077; mkdir -p '$APP_ROOT/env' && cat > '$APP_ROOT/env/$SERVICE.env.tmp' && chmod 600 '$APP_ROOT/env/$SERVICE.env.tmp' && mv -f '$APP_ROOT/env/$SERVICE.env.tmp' '$APP_ROOT/env/$SERVICE.env'"
+            fi
             # shellcheck disable=SC2029
             tar -C deploy/app -cf - . | ssh "${opts[@]}" "$dest" "tar -C '$APP_ROOT/compose' -xf -"
             # shellcheck disable=SC2029

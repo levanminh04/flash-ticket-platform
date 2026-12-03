@@ -3,6 +3,8 @@ kind: Deployment
 metadata:
   name: keycloak
   namespace: flash-ticket
+  labels:
+    app.kubernetes.io/part-of: flash-ticket
 spec:
   replicas: 1
   strategy:
@@ -14,10 +16,11 @@ spec:
     metadata:
       labels:
         app.kubernetes.io/name: keycloak
+        app.kubernetes.io/part-of: flash-ticket
     spec:
       automountServiceAccountToken: false
       nodeSelector:
-        flash-ticket.io/pool: application
+        flash-ticket/role: application
       terminationGracePeriodSeconds: 30
       containers:
         - name: keycloak
@@ -26,15 +29,22 @@ spec:
           ports:
             - name: http
               containerPort: 8080
+          env:
+          - name: KC_DB_POOL_INITIAL_SIZE
+            value: '5'
+          - name: KC_DB_POOL_MIN_SIZE
+            value: '5'
+          - name: KC_DB_POOL_MAX_SIZE
+            value: '20'
           envFrom:
             - secretRef:
                 name: keycloak-secret
           resources:
             requests:
+              cpu: 250m
               memory: 512Mi
-              cpu: 100m
             limits:
-              memory: 768Mi
+              memory: 1024Mi
           startupProbe:
             httpGet:
               path: /realms/flash-ticket/.well-known/openid-configuration

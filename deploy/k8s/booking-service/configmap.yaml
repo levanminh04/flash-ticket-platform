@@ -7,6 +7,11 @@ metadata:
     app.kubernetes.io/name: booking-service
     app.kubernetes.io/part-of: flash-ticket
 data:
+  BOOKING_ACCEPT_PAYMENT_CONCURRENCY: '2'
+  BOOKING_OUTBOX_BATCH_SIZE: '100'
+  BOOKING_OUTBOX_POLL_INTERVAL: 'PT0.02S'
+  PG_WRITE_POOL_SIZE: '8'
+  PG_READ_POOL_SIZE: '2'
   SERVER_ADDRESS: 0.0.0.0
   EUREKA_SERVER_URL: http://discovery-server:8761/eureka/
   EUREKA_CLIENT_ENABLED: 'true'

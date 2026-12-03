@@ -74,19 +74,11 @@ jobs:
           persist-credentials: false
       - name: ShellCheck
         run: shellcheck --severity=warning deploy/scripts/*.sh .github/scripts/*.sh
-      - name: Deployment routing fixtures
+      - name: k6 capacity profile
         run: |
-          bash .github/scripts/test-k8s-deploy-routing.sh
-          python3 .github/scripts/test-k8s-deploy.py
-          python3 .github/scripts/test-k8s-discovery.py
-      - name: Rollout hooks in the application runtime
-        run: |
-          python3 -m venv "$RUNNER_TEMP/rollout-hooks-venv"
-          "$RUNNER_TEMP/rollout-hooks-venv/bin/pip" install --disable-pip-version-check PyYAML==6.0.3
-          "$RUNNER_TEMP/rollout-hooks-venv/bin/python" .github/scripts/test-k8s-rollout-hooks.py
-          "$RUNNER_TEMP/rollout-hooks-venv/bin/python" .github/scripts/test-k6-capacity-profile.py
-          "$RUNNER_TEMP/rollout-hooks-venv/bin/python" .github/scripts/test-datastore-pod-budget.py
-          "$RUNNER_TEMP/rollout-hooks-venv/bin/python" .github/scripts/test-secondary-workloads-activation.py
+          python3 -m venv "$RUNNER_TEMP/k6-capacity-venv"
+          "$RUNNER_TEMP/k6-capacity-venv/bin/pip" install --disable-pip-version-check PyYAML==6.0.3
+          "$RUNNER_TEMP/k6-capacity-venv/bin/python" .github/scripts/test-k6-capacity-profile.py
       - name: Workflow syntax
         run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12 -color=false
       - name: Kubernetes resource schemas

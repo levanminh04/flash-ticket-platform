@@ -1,6 +1,10 @@
-# Secondary datastore workloads — runbook
+# Secondary datastore workloads — runbook legacy
 
-**Phạm vi:** config-only operation, không phải migration dữ liệu hay release Java.
+> **Không dùng cho CD native hoặc quota đích03/12/2026.** Nội dung bên dưới mô tả controller/profile cũ500m, datastore-first, fixed counts và Booking6/2. Cấu hình đích nay là YAML thuần, application-first, quota700m/3Gi/max1app/datastore; xem [runbook quota mới](../../k3s/datastore-pod-budget/README.md) và [CD hiện hành](../../k8s/README.md).
+>
+> Helper/profile vẫn giữ cho dependency k6 và thao tác migration lịch sử có phê duyệt riêng; không được ship/gọi từ ordinary CD. Sáu suite K8s đã gỡ nên đoạn mô tả fixture dưới đây chỉ là bằng chứng lịch sử, không là coverage CI hiện tại. Lỗi EndpointSlice Assistant/User và operation `secondary-20261203-03` chưa được xử lý bằng việc bỏ caller; không chạy lại hoặc sửa frozen bundle/checkpoint để áp thiết kế mới.
+
+**Phạm vi legacy:** config-only operation, không phải migration dữ liệu hay release Java.
 Cấu hình và manifest đầu ra: [profile k6-full-flow](../../k8s/profiles/k6-full-flow/README.md).
 Các mục dưới đây là contract vận hành của thiết kế đã duyệt; không phụ thuộc tài liệu local bị Git ignore.
 Không coi test fixture hoặc thiết kế đã duyệt là bằng chứng đã activation live.
