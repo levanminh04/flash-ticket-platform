@@ -248,17 +248,17 @@ jobs:
               [[ -z $line || $line == \#* ]] && continue
               [[ $line =~ ^([A-Z][A-Z0-9_]*)= ]] || fail INVALID_ENV_FORMAT
               key=${BASH_REMATCH[1]}; value=${line#*=}
+              # Key không dùng bị lọc trước validation, không được đưa vào Secret.
+              [[ ${allowed[$key]:-} == 1 ]] || continue
               [[ -z ${seen[$key]:-} ]] || fail "ENV_KEY_REJECTED $key"
               seen[$key]=1
-              # Chặn override ứng dụng/JVM, không âm thầm lọc cấu hình nguy hiểm.
+              # Không cho template vô tình mở quyền override cấu hình ứng dụng/JVM.
               case "$key" in
                 APP_DB_*|SPRING_APPLICATION_JSON|SPRING_CONFIG*|SPRING_PROFILES*|\
                 SPRING_DATASOURCE_*|SPRING_JPA_*|SPRING_JACKSON_*|JAVA_TOOL_OPTIONS|\
                 JDK_JAVA_OPTIONS|JAVA_OPTS|JAVA_OPTIONS|*_JAVA_OPTIONS|*_JAVA_OPTS)
                   fail "ENV_KEY_REJECTED $key" ;;
               esac
-              # ENV cũ còn key config/legacy; chỉ whitelist mới được ghi vào Secret.
-              [[ ${allowed[$key]:-} == 1 ]] || continue
               # kubectl nhận literal, không bỏ quote/export hoặc tự map alias.
               [[ $value != \"* && $value != \'* ]] || fail "ENV_LITERAL_REQUIRED $key"
               if [[ $key == USER_MONGO_URI && $value =~ ^mongodb(\+srv)?://([^/@]+@)?(localhost|127\.0\.0\.1)(:|/|,|$) ]]; then

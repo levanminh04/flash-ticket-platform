@@ -388,6 +388,59 @@ class CapacityProfileTests(unittest.TestCase):
                 if pools:
                     self.assertEqual((config['PG_WRITE_POOL_SIZE'], config['PG_READ_POOL_SIZE']), pools)
 
+    def test_native_secret_filters_unused_overrides_before_validation(self):
+        workflow = yaml.safe_load((REPO / '.github/workflows/_deploy-service.yml').read_text(encoding='utf-8'))
+        script = next(step['run'] for step in workflow['jobs']['deploy']['steps']
+                      if "<<'NATIVE'" in step.get('run', ''))
+        remote = script.split("<<'NATIVE'\n", 1)[1].split('\nNATIVE\n', 1)[0]
+        # Chạy parser thật trước kubectl; không giả lập Secret API hoặc gọi cluster.
+        validation = remote.split('if [[ $service != discovery-server && $service != frontend ]]; then\n', 1)[1]
+        validation = validation.split('  kubectl -n "$namespace" create secret', 1)[0]
+        self.assertFalse(any(line.lstrip().startswith(('kubectl ', 'ssh ')) for line in validation.splitlines()))
+        runner = ('set -euo pipefail\nservice=$1; input=$2; app=$2; work=$2/work; mode=build-and-deploy\n'
+                  'fail() { printf "DEPLOY_REJECTED %s\\n" "$1" >&2; exit 1; }\n' + validation)
+        bash = 'C:/Program Files/Git/bin/bash.exe' if sys.platform == 'win32' else 'bash'
+        for source in sorted((REPO / 'deploy/k8s/examples').glob('*.secret.env.example')):
+            service = source.name.removesuffix('.secret.env.example')
+            root = Path(self.directory.name) / service
+            template = root / 'deploy/k8s/examples' / source.name
+            template.parent.mkdir(parents=True)
+            (root / 'work').mkdir()
+            text = source.read_text(encoding='utf-8')
+            required = [line for line in text.split('# Optional', 1)[0].splitlines()
+                        if line and not line.startswith('#') and line.endswith('=')]
+            canonical = ''.join(line + 'fixture$literal#value\n' for line in required)
+            prefix = service.removesuffix('-service').upper().replace('-', '_')
+            unused = ''.join(key + "='ignored$literal#value'\n" for key in (
+                prefix + '_JAVA_OPTIONS', prefix + '_JAVA_OPTS', 'JAVA_TOOL_OPTIONS', 'JDK_JAVA_OPTIONS',
+                'JAVA_OPTS', 'JAVA_OPTIONS', 'APP_DB_WRITE_JDBC_URL', 'SPRING_APPLICATION_JSON',
+                'SPRING_CONFIG_LOCATION', 'SPRING_PROFILES_ACTIVE', 'SPRING_DATASOURCE_URL',
+                'SPRING_JPA_HIBERNATE_DDL_AUTO', 'SPRING_JACKSON_DATE_FORMAT', 'KEYCLOAK_AUDIENCE'))
+            first = required[0][:-1]
+            cases = [
+                ('canonical', canonical, text, None),
+                ('unused-overrides', unused + canonical + unused, text, None),
+                ('missing-required', unused + canonical.split('\n', 1)[1], text, 'MISSING_SECRET_KEY ' + first),
+                ('duplicate-used', canonical + required[0] + 'other\n', text, 'ENV_KEY_REJECTED ' + first),
+                ('override-in-template', canonical + 'JAVA_TOOL_OPTIONS=unused\n',
+                 text + '\nJAVA_TOOL_OPTIONS=\n', 'ENV_KEY_REJECTED JAVA_TOOL_OPTIONS'),
+            ]
+            for name, content, template_text, error in cases:
+                with self.subTest(service=service, case=name):
+                    template.write_text(template_text, encoding='utf-8', newline='\n')
+                    (root / 'candidate.env').write_text(content, encoding='utf-8', newline='\n')
+                    result = subprocess.run([bash, '-s', '--', service, root.as_posix()],
+                                            input=runner.encode(), capture_output=True, timeout=15)
+                    output = (result.stdout + result.stderr).decode('utf-8', errors='replace')
+                    self.assertNotIn('fixture$literal#value', output)
+                    self.assertNotIn('ignored$literal#value', output)
+                    if error:
+                        self.assertEqual(result.returncode, 1, output)
+                        self.assertEqual(output.strip(), 'DEPLOY_REJECTED ' + error)
+                    else:
+                        self.assertEqual(result.returncode, 0, output)
+                        self.assertEqual((root / 'work/service.env').read_text(encoding='utf-8'), canonical)
+
     def test_native_hpa_uses_bounded_scale_up_and_stabilized_scale_down(self):
         for service in ('api-gateway', 'booking-service', 'payment-service', 'ticket-service',
                         'event-service', 'user-service', 'assistant-service'):
