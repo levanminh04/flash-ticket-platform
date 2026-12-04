@@ -279,7 +279,10 @@ jobs:
 
           kubectl set image --local -f "$source_dir/$kind.yaml" "$service=$image" -o yaml > "$work/image.yaml"
           stamp=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-          kubectl patch --local -f "$work/image.yaml" --type=merge -p "{\"spec\":{\"template\":{\"metadata\":{\"annotations\":{\"kubectl.kubernetes.io/restartedAt\":\"$stamp\",\"flash-ticket/deploy-run\":\"$run_key\"}}}}}" -o yaml > "$work/workload.yaml"
+          # kubectl render làm mất value:null; thêm lại sau bước render cuối để xóa inline value cũ.
+          # Giữ JSON qua apply để không bị serializer EnvVar bỏ null khi chuyển sang valueFrom.
+          kubectl patch --local -f "$work/image.yaml" --type=merge -p "{\"spec\":{\"template\":{\"metadata\":{\"annotations\":{\"kubectl.kubernetes.io/restartedAt\":\"$stamp\",\"flash-ticket/deploy-run\":\"$run_key\"}}}}}" -o json \
+            | jq '(.spec.template.spec.containers[]?.env[]? | select(.valueFrom != null) | .value) = null' > "$work/workload.yaml"
           # Mọi input đã hợp lệ; chỉ từ đây mới ghi cấu hình đang phục vụ.
           kubectl apply -f "$input/deploy/k8s/namespace.yaml"
           if [[ -f $work/secret.yaml ]]; then
