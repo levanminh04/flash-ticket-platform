@@ -11,6 +11,7 @@ Bốn node `ft176`, `ft197`, `ft205` và `ft254` cấp **1.650m CPU và 6 GB RAM
 ## Placement và rollout
 
 - Giữ taint `flash-ticket.io/dedicated=datastore:NoSchedule` và role hiện tại. Gắn `flash-ticket.io/datastore-slot=<tên node>` lên từng node sau khi xác minh ngân sách. Sáu node có `flash-ticket/role=application` vẫn là lựa chọn ưu tiên.
+- Trước rollout, đối chiếu các địa chỉ nguồn với `pg_hba_file_rules`. PostgreSQL primary trên `ft197` cần các rule trong `pg-hba-primary.conf` cho từng cặp database/user và các IP nguồn `/32`. Áp dụng trước rule `reject`, xác thực cấu hình qua `pg_hba_file_rules`, rồi reload PostgreSQL. Địa chỉ `172.18.0.1` là nguồn Docker bridge đã quan sát khi pod kết nối đến primary trên cùng host.
 - Cả 10 workload đăng ký trong `.github/services.json` có affinity cho hai nhóm node và toleration đúng taint. Scheduler có thể xếp nhiều Pod lên một node theo requests và ngân sách tổng. Các quy tắc phân tán theo hostname hiện có vẫn áp dụng.
 - Deploy manifest bằng workflow CD. Gateway và Event dùng HPA 4–15 Pod với CPU mục tiêu 70%. Đối chiếu template đang chạy, replicas Ready, sự kiện `FailedScheduling`, CPU/RAM và health datastore khi chạy k6.
 
