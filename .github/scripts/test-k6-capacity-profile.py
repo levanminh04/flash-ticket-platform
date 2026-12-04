@@ -110,7 +110,7 @@ class CapacityProfileTests(unittest.TestCase):
                 self.assertEqual((hpa['minReplicas'], hpa['maxReplicas']),
                                  (2, 7) if service == 'booking-service' else (bounds[0], bounds[0]), service)
 
-    def test_deployments_roll_out_in_parallel_without_anti_affinity(self):
+    def test_deployments_roll_out_with_bounded_capacity(self):
         for service in self.profile.LIMITS:
             for selection in ('baseline', 'k6-full-flow'):
                 with self.subTest(service=service, selection=selection):
@@ -127,7 +127,8 @@ class CapacityProfileTests(unittest.TestCase):
                         path.write_text(json.dumps(document))
                         self.profile.render_revision(root, REPO, self.state, service, self.sha, 'final')
                         actual = json.loads(path.read_text())
-                        self.assertEqual(actual['spec']['strategy'], {'type': 'RollingUpdate', 'rollingUpdate': {'maxUnavailable': 0, 'maxSurge': '100%'}})
+                        expected_update = {'maxUnavailable': 0, 'maxSurge': '100%'} if service in ('frontend', 'assistant-service') else {'maxUnavailable': 1, 'maxSurge': 0}
+                        self.assertEqual(actual['spec']['strategy'], {'type': 'RollingUpdate', 'rollingUpdate': expected_update})
                         self.assertNotIn('podAntiAffinity', actual['spec']['template']['spec'].get('affinity', {}))
                         self.assertEqual(actual['spec']['template']['spec']['affinity']['podAffinity'], {'preferredDuringSchedulingIgnoredDuringExecution': []})
                     for child in root.iterdir():
@@ -143,8 +144,11 @@ class CapacityProfileTests(unittest.TestCase):
                 kind = 'statefulset' if service == 'discovery-server' else 'deployment'
                 document = yaml.safe_load((directory / (kind + '.yaml')).read_text(encoding='utf-8'))
                 if kind == 'deployment' and service not in ('keycloak', 'frontend'):
+                    bounded = service in ('api-gateway', 'booking-service', 'payment-service',
+                                          'ticket-service', 'event-service', 'user-service')
                     self.assertEqual(document['spec']['strategy'], {'type': 'RollingUpdate',
-                        'rollingUpdate': {'maxUnavailable': 0, 'maxSurge': '100%'}})
+                        'rollingUpdate': {'maxUnavailable': 1, 'maxSurge': 0} if bounded else
+                                         {'maxUnavailable': 0, 'maxSurge': '100%'}})
                 pod = document['spec']['template']['spec']
                 self.assertNotIn('nodeSelector', pod)
                 self.assertNotIn('podAntiAffinity', pod['affinity'])
@@ -153,9 +157,18 @@ class CapacityProfileTests(unittest.TestCase):
                     {'matchExpressions': [{'key': 'flash-ticket/role', 'operator': 'In', 'values': ['application']}]},
                     {'matchExpressions': [{'key': 'flash-ticket.io/datastore-slot', 'operator': 'In',
                                            'values': ['ft176', 'ft197', 'ft205', 'ft254']}]}])
-                self.assertEqual(node['preferredDuringSchedulingIgnoredDuringExecution'], [
-                    {'weight': 100, 'preference': {'matchExpressions': [
-                        {'key': 'flash-ticket/role', 'operator': 'In', 'values': ['application']}]}}])
+                if service in ('api-gateway', 'booking-service', 'payment-service',
+                               'ticket-service', 'event-service', 'user-service'):
+                    self.assertNotIn('preferredDuringSchedulingIgnoredDuringExecution', node)
+                    spread = pod['topologySpreadConstraints'][0]
+                    self.assertEqual(spread['whenUnsatisfiable'], 'DoNotSchedule')
+                    self.assertEqual(spread['maxSkew'], 1)
+                    self.assertEqual(spread['matchLabelKeys'], ['pod-template-hash'])
+                    self.assertEqual(spread['nodeTaintsPolicy'], 'Honor')
+                else:
+                    self.assertEqual(node['preferredDuringSchedulingIgnoredDuringExecution'], [
+                        {'weight': 100, 'preference': {'matchExpressions': [
+                            {'key': 'flash-ticket/role', 'operator': 'In', 'values': ['application']}]}}])
                 self.assertEqual(pod['tolerations'], [{'key': 'flash-ticket.io/dedicated', 'operator': 'Equal',
                                                      'value': 'datastore', 'effect': 'NoSchedule'}])
 
@@ -355,8 +368,8 @@ class CapacityProfileTests(unittest.TestCase):
     def test_native_manifests_own_scaling_and_pool_configuration(self):
         expected = {
             'api-gateway': (4, 15, 70, '350m', '512Mi', '1024Mi', None),
-            'booking-service': (10, 15, 60, '600m', '768Mi', '1536Mi', ('8', '2')),
-            'payment-service': (10, 15, 70, '400m', '640Mi', '1024Mi', ('6', '2')),
+            'booking-service': (10, 15, 60, '400m', '768Mi', '1536Mi', ('4', '2')),
+            'payment-service': (10, 15, 70, '400m', '640Mi', '1024Mi', ('3', '2')),
             'ticket-service': (2, 4, 70, '400m', '512Mi', '1024Mi', ('6', '2')),
             'event-service': (4, 15, 70, '350m', '512Mi', '1024Mi', ('2', '4')),
             'user-service': (8, 8, 70, '100m', '384Mi', '768Mi', None),
@@ -379,7 +392,11 @@ class CapacityProfileTests(unittest.TestCase):
                 self.assertEqual(container['envFrom'], [{'secretRef': {'name': service + '-secret'}},
                                                        {'configMapRef': {'name': service + '-config'}}])
                 for key in ('SPRING_APPLICATION_JSON', *(('PG_WRITE_POOL_SIZE', 'PG_READ_POOL_SIZE') if pools else ())):
-                    self.assertEqual(explicit[key]['valueFrom'], {'configMapKeyRef': {'name': service + '-config', 'key': key}})
+                    if service == 'payment-service' and key == 'SPRING_APPLICATION_JSON':
+                        self.assertIsNone(explicit[key]['value'])
+                        self.assertEqual(explicit[key]['valueFrom'], {'secretKeyRef': {'name': 'payment-vnpay-load-smoke', 'key': key}})
+                    else:
+                        self.assertEqual(explicit[key]['valueFrom'], {'configMapKeyRef': {'name': service + '-config', 'key': key}})
                 if pools:
                     self.assertEqual((config['PG_WRITE_POOL_SIZE'], config['PG_READ_POOL_SIZE']), pools)
 

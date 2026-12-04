@@ -1,6 +1,7 @@
 package com.flashticket.booking_service.promotion.service.impl;
 
-import com.flashticket.booking_service.availability.repository.EventSalesSnapshotRepository;
+import com.flashticket.booking_service.availability.repository.EventSalesMetadataRepository;
+import com.flashticket.booking_service.availability.service.SalesConfigurationCacheService;
 import com.flashticket.booking_service.dto.request.ApplyPromotionRequest;
 import com.flashticket.booking_service.dto.response.OrderView;
 import com.flashticket.booking_service.dto.snapshot.PromotionConfig;
@@ -28,7 +29,8 @@ public class PromotionServiceImpl implements PromotionService {
   private final PromotionInventoryRepository promotionInventoryRepository;
   private final PromotionUsageRepository promotionUsageRepository;
   private final OrderRepository orderRepository;
-  private final EventSalesSnapshotRepository eventSalesSnapshotRepository;
+  private final EventSalesMetadataRepository eventSalesMetadataRepository;
+  private final SalesConfigurationCacheService salesConfigurationCacheService;
   private final ReservationRepository reservationRepository;
   private final OrderViewAssembler orderViewAssembler;
   private final ApplicationEventPublisher applicationEventPublisher;
@@ -54,7 +56,7 @@ public class PromotionServiceImpl implements PromotionService {
             .findEventIdByIdAndBuyerSubject(orderId, buyerSubject)
             .orElseThrow(() -> new BusinessException(ErrorCode.ORDER_NOT_FOUND));
     var storedSnapshot =
-        eventSalesSnapshotRepository
+        eventSalesMetadataRepository
             .findForBookingByEventId(eventId)
             .orElseThrow(() -> new BusinessException(ErrorCode.CONFIG_NOT_READY));
     var lockedOrder =
@@ -96,7 +98,11 @@ public class PromotionServiceImpl implements PromotionService {
       throw new BusinessException(ErrorCode.ORDER_ALREADY_HAS_PROMOTION);
     }
     var matchingPromotions =
-        storedSnapshot.getConfigurationSnapshot().promotions().stream()
+        salesConfigurationCacheService
+            .getConfiguration(eventId, storedSnapshot.getSourceConfigVersion())
+            .getConfiguration()
+            .promotions()
+            .stream()
             .filter(p -> requestedPromotionCode.equals(p.code().trim().toUpperCase(Locale.ROOT)))
             .toList();
     if (matchingPromotions.isEmpty()) throw new BusinessException(ErrorCode.PROMOTION_NOT_FOUND);

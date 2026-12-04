@@ -202,7 +202,7 @@ if expected.get('minReplicas') == expected.get('maxReplicas') == 1 and not ((roo
         sys.exit('TICKET_RECOVERY_REPLICA_COUNT_MISMATCH')
 PY
   fi
-  kubectl -n "$namespace" rollout status "$kind/$service" --timeout=600s || return 1
+  kubectl -n "$namespace" rollout status "$kind/$service" --timeout=3600s || return 1
   if [[ ( $service == booking-service || $service == payment-service ) && -f $revision/pdb.json ]]; then
     kubectl -n "$namespace" get pdb "$service" -o json > "$revision/pdb-live.json" || return 1
     kubectl -n "$namespace" get hpa "$service" -o json > "$revision/hpa-live.json" || return 1

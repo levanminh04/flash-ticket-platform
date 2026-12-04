@@ -13,6 +13,12 @@ import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 
 public interface EventSalesSnapshotRepository extends JpaRepository<EventSalesSnapshot, UUID> {
+  // Chỉ đọc JSON khi cache miss, không đưa full entity vào persistence context.
+  @Query(
+      "select s.configurationSnapshot from EventSalesSnapshot s where s.eventId = :eventId and s.sourceConfigVersion = :sourceConfigVersion")
+  Optional<Object> findConfigurationByEventIdAndSourceConfigVersion(
+      @Param("eventId") UUID eventId, @Param("sourceConfigVersion") Long sourceConfigVersion);
+
   @Query(
       value =
           """
