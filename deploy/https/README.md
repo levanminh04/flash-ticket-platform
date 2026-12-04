@@ -1,5 +1,17 @@
 # Domain + HTTPS trên máy 84
 
+## Traefik DaemonSet và TLS
+
+Sau khi cài cert-manager, chạy `kubectl apply -f deploy/https/certificates.yaml`.
+Chờ Certificate `flash-ticket-public` ở namespace `flash-ticket` báo Ready trước
+khi apply hai manifest Ingress. Nếu chuyển từ Traefik có ACME tích hợp, bật tạm
+`--entrypoints.web.allowacmebypass=true` trên Traefik cũ để HTTP-01 tới cert-manager.
+
+Gắn nhãn `node-role.kubernetes.io/worker-ingress=true` cho mỗi worker cần chạy
+Traefik. Cài `traefik-config.yaml` vào manifest K3s theo lệnh bên dưới rồi kiểm
+tra DaemonSet Ready trên các worker đã gắn nhãn. Service public giữ pool
+`ft-ingress` và chuyển tiếp đến các pod Traefik trong cụm.
+
 ## Cập nhật sau cutover HTTPS — 17/11/2026
 
 Nguồn HTTPS đã hợp nhất vào main qua

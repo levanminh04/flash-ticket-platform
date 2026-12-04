@@ -16,16 +16,15 @@ def documents(path):
 def check():
     chart = documents('deploy/https/traefik-config.yaml')[0]
     values = yaml.safe_load(chart['spec']['valuesContent'])
-    assert values['deployment']['replicas'] == 1
-    assert values['updateStrategy']['type'] == 'Recreate'
-    assert values['persistence']['enabled']
-    acme = values['certificatesResolvers']['letsencrypt']['acme']
-    assert acme['storage'] == '/data/acme.json'
-    assert acme['httpChallenge']['entryPoint'] == 'web'
-    assert acme['email']
-    init = values['deployment']['initContainers'][0]
-    assert 'chmod 600 /data/acme.json' in init['command'][-1]
-    assert '> /data/acme.json' not in init['command'][-1]
+    assert values['deployment']['kind'] == 'DaemonSet'
+    assert values['updateStrategy']['type'] == 'RollingUpdate'
+    assert 'persistence' not in values
+    assert 'certificatesResolvers' not in values
+    issuer, certificate = documents('deploy/https/certificates.yaml')
+    assert issuer['kind'] == 'Issuer'
+    assert certificate['spec']['issuerRef']['name'] == issuer['metadata']['name']
+    assert set(certificate['spec']['dnsNames']) == {APP, AUTH}
+    secret = certificate['spec']['secretName']
     assert 'ports' not in values, 'Do not redirect unrelated legacy HTTP clients'
 
     routes = documents('deploy/https/ingress.yaml')
@@ -44,9 +43,9 @@ def check():
         annotations = ingress['metadata']['annotations']
         assert annotations[ANNOTATION + 'router.entrypoints'] == 'websecure'
         assert annotations[ANNOTATION + 'router.tls'] == 'true'
-        assert annotations[ANNOTATION + 'router.tls.certresolver'] == 'letsencrypt'
+        assert ANNOTATION + 'router.tls.certresolver' not in annotations
         assert int(annotations[ANNOTATION + 'router.priority']) == priority
-        assert ingress['spec']['tls'] == [{'hosts': [host]}]
+        assert ingress['spec']['tls'] == [{'hosts': [host], 'secretName': secret}]
         assert {r['host'] for r in ingress['spec']['rules']} == {host}
     paths = api['spec']['rules'][0]['http']['paths']
     assert [(p['path'], p['pathType']) for p in paths] == [('/api', 'Prefix')]

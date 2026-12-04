@@ -50,11 +50,11 @@ metadata:
     traefik.ingress.kubernetes.io/router.entrypoints: websecure
     traefik.ingress.kubernetes.io/router.priority: '100'
     traefik.ingress.kubernetes.io/router.tls: 'true'
-    traefik.ingress.kubernetes.io/router.tls.certresolver: letsencrypt
 spec:
   ingressClassName: traefik
   tls:
     - hosts: [flashticket.sondimid.cloud]
+      secretName: flash-ticket-public-tls
   rules:
     - host: flashticket.sondimid.cloud
       http:
@@ -76,11 +76,11 @@ metadata:
     traefik.ingress.kubernetes.io/router.entrypoints: websecure
     traefik.ingress.kubernetes.io/router.priority: '100'
     traefik.ingress.kubernetes.io/router.tls: 'true'
-    traefik.ingress.kubernetes.io/router.tls.certresolver: letsencrypt
 spec:
   ingressClassName: traefik
   tls:
     - hosts: [auth.flashticket.sondimid.cloud]
+      secretName: flash-ticket-public-tls
   rules:
     - host: auth.flashticket.sondimid.cloud
       http:
