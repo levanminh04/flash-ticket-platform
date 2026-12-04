@@ -379,7 +379,11 @@ class CapacityProfileTests(unittest.TestCase):
                 self.assertEqual(container['envFrom'], [{'secretRef': {'name': service + '-secret'}},
                                                        {'configMapRef': {'name': service + '-config'}}])
                 for key in ('SPRING_APPLICATION_JSON', *(('PG_WRITE_POOL_SIZE', 'PG_READ_POOL_SIZE') if pools else ())):
-                    self.assertEqual(explicit[key]['valueFrom'], {'configMapKeyRef': {'name': service + '-config', 'key': key}})
+                    if service == 'payment-service' and key == 'SPRING_APPLICATION_JSON':
+                        self.assertIsNone(explicit[key]['value'])
+                        self.assertEqual(explicit[key]['valueFrom'], {'secretKeyRef': {'name': 'payment-vnpay-load-smoke', 'key': key}})
+                    else:
+                        self.assertEqual(explicit[key]['valueFrom'], {'configMapKeyRef': {'name': service + '-config', 'key': key}})
                 if pools:
                     self.assertEqual((config['PG_WRITE_POOL_SIZE'], config['PG_READ_POOL_SIZE']), pools)
 

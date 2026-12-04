@@ -130,9 +130,10 @@ spec:
               name: payment-service-config
               key: PG_READ_POOL_SIZE
         - name: SPRING_APPLICATION_JSON
+          value: null
           valueFrom:
-            configMapKeyRef:
-              name: payment-service-config
+            secretKeyRef:
+              name: payment-vnpay-load-smoke
               key: SPRING_APPLICATION_JSON
         envFrom:
         - secretRef:
