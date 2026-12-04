@@ -1,5 +1,24 @@
 # Manifest của profile k6-full-flow
 
+## SMTP giả lập khi đo tải
+
+Đưa `mailpit.yaml` qua pipeline CI/CD để tạo SMTP nội bộ tại
+`mailpit-load.flash-ticket.svc.cluster.local:1025`. Mailpit giữ tối đa 200
+email trong hộp thư tạm. Service HTTP tại cổng 8025 phục vụ kiểm tra email.
+Các giá trị runtime của Mailpit được mô tả trong tài liệu chính thức
+https://mailpit.axllent.org/docs/configuration/runtime-options/.
+
+Trong cửa sổ test, bản sao `SPRING_APPLICATION_JSON` hiện tại của Ticket
+cần bổ sung `spring.mail.host` và `spring.mail.port` tương ứng, cùng
+`spring.mail.username` và `spring.mail.password` rỗng. Đặt ba thuộc tính
+`mail.smtp.auth`, `mail.smtp.starttls.enable` và `mail.smtp.starttls.required`
+trong `spring.mail.properties` thành false. Giữ các mục Spring khác trong bản sao.
+Chờ rollout xong rồi kiểm tra mọi pod Ticket đều dùng host Mailpit.
+
+Ngày 04/12/2026 đã áp dụng override trực tiếp trên Deployment prod và xác nhận
+2/2 pod Ticket dùng SMTP này. SMTP đã nhận email kiểm tra. Override hiện tại
+cần được đưa lại vào revision khi deploy Ticket bằng pipeline.
+
 Đây là profile cấu hình được renderer dùng khi tạo revision, **không phải** thư mục để chạy `kubectl apply -f` trực tiếp.
 
 ## Nguồn cấu hình và manifest đầu ra

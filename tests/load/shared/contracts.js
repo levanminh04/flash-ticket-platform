@@ -36,10 +36,19 @@ export function validateFullFlowEvidence({intent,order,payment,tickets,expectedT
   }
   return {kind:'success',orderId:intent.orderId,chargeId:payment.acceptedChargeId,ticketIds:[...ticketIds]};
 }
-export function validateRead(endpoint,status,body) {
+function matchesIds(expected,actual) {
+  if(!Array.isArray(expected)||!expected.length||!Array.isArray(actual)||expected.length!==actual.length)return false;
+  const unique=new Set(actual);
+  return unique.size===expected.length&&expected.every(id=>unique.has(id));
+}
+
+export function validateRead(endpoint,status,body,expected) {
   if(status===401||status===403) return {kind:'auth',code:'AUTH_FAILED'};
   if(status!==200) return {kind:'system',code:`HTTP_${status}`};
-  const valid= endpoint==='list' ? Array.isArray(body?.items) && ('nextCursor' in body)
+  const valid= endpoint==='organizers-batch' ? Array.isArray(body)&&matchesIds(expected,body.map(item=>item?.organizerSubject))
+    : endpoint==='payment-status' ? !!expected?.orderId&&body?.success===true&&body.data?.orderId===expected.orderId&&UUID.test(body.data.acceptedChargeId??'')&&body.data.latestAttempt?.attemptState==='SUCCEEDED'
+    : endpoint==='buyer-tickets' ? body?.issuanceState==='COMPLETED'&&Array.isArray(body.tickets)&&body.tickets.every(ticket=>ticket?.state==='VALID'&&UUID.test(ticket.ticketId??''))&&matchesIds(expected?.ticketIds,body.tickets.map(ticket=>ticket.ticketId))
+    : endpoint==='list'  ? Array.isArray(body?.items) && ('nextCursor' in body)
     : endpoint==='detail' ? UUID.test(body?.eventId??'') && body.mode==='SEAT_MAP' && Array.isArray(body?.seatMap?.sectors)
     : endpoint==='availability' ? UUID.test(body?.eventId??'') && ['seats','sectors','ticketTypes'].every(k=>Array.isArray(body[k]))
     : endpoint==='home' ? typeof body?.totalLiveEvents==='number' && Array.isArray(body.featured) && Array.isArray(body.upcoming)
