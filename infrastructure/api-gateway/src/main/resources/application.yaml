@@ -9,14 +9,11 @@ spring:
       resourceserver:
         jwt:
           issuer-uri: ${KEYCLOAK_ISSUER_URI}
-  data:
-    redis:
-      host: ${REDIS_HOST}
-      port: ${REDIS_PORT}
-      password: ${REDIS_PASSWORD}
-      connect-timeout: ${GATEWAY_REDIS_TIMEOUT:10s}
-      timeout: ${GATEWAY_REDIS_TIMEOUT:10s}
   cloud:
+    circuitbreaker:
+      bulkhead:
+        resilience4j:
+          enabled: false
     gateway:
       server:
         webflux:
@@ -28,7 +25,7 @@ spring:
               enabled: false
           # Route cụ thể đứng trước: nhiều path của payment/ticket/booking nằm dưới prefix của service khác.
           routes:
-            - id: payment-vnpay-callbacks   # VNPay gọi vào: không token, không rate limit, không breaker
+            - id: payment-vnpay-callbacks   # VNPay gọi vào: không token, không breaker
               uri: lb://payment-service
               order: -10
               predicates:
@@ -40,10 +37,6 @@ spring:
               predicates:
                 - Path=/api/v1/payments/**,/api/v1/orders/*/payment,/api/v1/events/*/reconciliation,/api/v1/admin/events/*/payout,/api/v1/admin/events/*/reconciliation,/api/v1/admin/events/*/refund-progress,/api/v1/admin/refunds/**
               filters:
-                - name: RequestRateLimiter
-                  args:
-                    rate-limiter: "#{@redisRateLimiter}"
-                    key-resolver: "#{@remoteAddressKeyResolver}"
                 - CircuitBreaker=paymentServiceBreaker
             - id: ticket
               uri: lb://ticket-service
@@ -51,10 +44,6 @@ spring:
               predicates:
                 - Path=/api/v1/tickets/**,/api/v1/events/*/check-ins,/api/v1/orders/*/tickets,/api/v1/orders/*/ticket-deliveries
               filters:
-                - name: RequestRateLimiter
-                  args:
-                    rate-limiter: "#{@redisRateLimiter}"
-                    key-resolver: "#{@remoteAddressKeyResolver}"
                 - CircuitBreaker=ticketServiceBreaker
             - id: booking
               uri: lb://booking-service
@@ -62,10 +51,6 @@ spring:
               predicates:
                 - Path=/api/v1/events/*/availability,/api/v1/orders/**,/api/v1/organizer/events/*/sales-summary,/api/v1/admin/sales/summary,/api/v1/admin/sales/chart,/api/v1/admin/events/sales-statistics,/api/v1/organizers/*/sales/summary,/api/v1/organizers/*/sales/chart,/api/v1/organizers/*/events/sales-statistics,/api/v1/events/*/sales-statistics
               filters:
-                - name: RequestRateLimiter
-                  args:
-                    rate-limiter: "#{@redisRateLimiter}"
-                    key-resolver: "#{@remoteAddressKeyResolver}"
                 - CircuitBreaker=bookingServiceBreaker
             - id: event-images
               uri: lb://event-service
@@ -75,10 +60,6 @@ spring:
               metadata:
                 response-timeout: ${gateway.event-images.response-timeout-ms:45000}
               filters:
-                - name: RequestRateLimiter
-                  args:
-                    rate-limiter: "#{@redisRateLimiter}"
-                    key-resolver: "#{@remoteAddressKeyResolver}"
                 - CircuitBreaker=eventImageServiceBreaker
             - id: user-organizers-batch
               uri: lb://user-service
@@ -87,13 +68,6 @@ spring:
                 - Path=/api/v1/organizers/batch
                 - Method=GET
               filters:
-                - name: RequestRateLimiter
-                  args:
-                    rate-limiter: "#{@redisRateLimiter}"
-                    key-resolver: "#{@remoteAddressKeyResolver}"
-                    redis-rate-limiter.replenishRate: 60
-                    redis-rate-limiter.burstCapacity: 120
-                    redis-rate-limiter.requestedTokens: 1
                 - CircuitBreaker=userServiceBreaker
             - id: user
               uri: lb://user-service
@@ -101,10 +75,6 @@ spring:
               predicates:
                 - Path=/api/v1/me,/api/v1/me/avatar,/api/v1/organizers/**,/api/v1/organizer-applications/**,/api/v1/admin/organizer-applications/**
               filters:
-                - name: RequestRateLimiter
-                  args:
-                    rate-limiter: "#{@redisRateLimiter}"
-                    key-resolver: "#{@remoteAddressKeyResolver}"
                 - CircuitBreaker=userServiceBreaker
             - id: assistant
               uri: lb://assistant-service
@@ -114,10 +84,6 @@ spring:
               metadata:
                 response-timeout: ${ASSISTANT_GATEWAY_RESPONSE_TIMEOUT_MS:55000}
               filters:
-                - name: RequestRateLimiter
-                  args:
-                    rate-limiter: "#{@redisRateLimiter}"
-                    key-resolver: "#{@remoteAddressKeyResolver}"
                 - CircuitBreaker=assistantServiceBreaker
             - id: event
               uri: lb://event-service
@@ -125,10 +91,6 @@ spring:
               predicates:
                 - Path=/api/v1/events/**,/api/v1/categories/**,/api/v1/venues/**,/api/v1/admin/venues,/api/v1/admin/venues/**,/api/v1/organizer/**,/api/v1/admin/events/**,/api/v1/admin/cancellation-requests/**
               filters:
-                - name: RequestRateLimiter
-                  args:
-                    rate-limiter: "#{@redisRateLimiter}"
-                    key-resolver: "#{@remoteAddressKeyResolver}"
                 - CircuitBreaker=eventServiceBreaker
 
 flashticket:
@@ -163,10 +125,6 @@ eureka:
       enabled: true
 
 resilience4j:
-  bulkhead:
-    instances:
-      eventServiceBreaker:
-        maxConcurrentCalls: 64
   circuitbreaker:
     configs:
       default:

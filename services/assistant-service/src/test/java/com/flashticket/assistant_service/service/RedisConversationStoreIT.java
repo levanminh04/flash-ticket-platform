@@ -38,7 +38,7 @@ class RedisConversationStoreIT {
     assertTrue(configuredPrefix.contains(":test:") && configuredPrefix.matches("[a-zA-Z0-9:_-]{1,100}"), "Chỉ chạy với namespace chứa :test: riêng trong env-file.");
     prefix = configuredPrefix + UUID.randomUUID() + ":";
     String base = prefix + "{" + owner + "}:";
-    testKeys = List.of(base + "state", base + "lease", base + "quota");
+    testKeys = List.of(base + "state", base + "lease");
     var standalone = new RedisStandaloneConfiguration(host, Integer.parseInt(port));
     String password = System.getenv("REDIS_PASSWORD");
     assertNotNull(password, "Khai báo REDIS_PASSWORD trong env-file, có thể rỗng nếu test instance không auth.");
@@ -89,7 +89,6 @@ class RedisConversationStoreIT {
     UUID oldLease = UUID.randomUUID(); UUID newLease = UUID.randomUUID();
     first.beginTurn(owner, request, "hash", oldLease);
     assertEquals("CONVERSATION_BUSY", assertThrows(AssistantProblem.class, () -> second.beginTurn(owner, request, "hash", newLease)).getCode());
-    assertEquals("1", redis.opsForValue().get(testKeys.get(2)));
     var reset = new ResetConversationRequest(); reset.setConversationId(state.getConversationId()); reset.setVersion(state.getVersion());
     var fresh = second.reset(owner, reset);
     assertFalse(first.isLeaseCurrent(owner, state.getConversationId(), oldLease));
@@ -108,7 +107,7 @@ class RedisConversationStoreIT {
   }
 
   @Test
-  void commitsAtomicallyAndCountsOnlyNewAttemptsForQuota() {
+  void commitsAndReplaysAtomicallyAndAllowsMoreThanSixAttempts() {
     var state = first.open(owner);
     var request = new ChatRequest(); request.setConversationId(state.getConversationId()); request.setVersion(state.getVersion()); request.setRequestId(UUID.randomUUID()); request.setMessage("Hello");
     UUID lease = UUID.randomUUID(); first.beginTurn(owner, request, "hash", lease);
@@ -124,16 +123,13 @@ class RedisConversationStoreIT {
     redis.expire(testKeys.getFirst(), Duration.ofSeconds(5));
     long before = redis.getExpire(testKeys.getFirst(), TimeUnit.MILLISECONDS);
     assertEquals("Saved", second.beginTurn(owner, request, "hash", UUID.randomUUID()).getLastResponse().getMessage());
-    assertEquals("1", redis.opsForValue().get(testKeys.get(2)));
     assertTrue(redis.getExpire(testKeys.getFirst(), TimeUnit.MILLISECONDS) <= before);
     assertEquals("REQUEST_ID_CONFLICT", assertThrows(AssistantProblem.class, () -> second.beginTurn(owner, request, "different", UUID.randomUUID())).getCode());
     request.setVersion(committed.getVersion());
-    for (int attempt = 0; attempt < 5; attempt++) {
+    for (int attempt = 0; attempt < 7; attempt++) {
       request.setRequestId(UUID.randomUUID()); UUID attemptLease = UUID.randomUUID();
       first.beginTurn(owner, request, "new-hash", attemptLease); first.release(owner, attemptLease);
     }
-    request.setRequestId(UUID.randomUUID());
-    assertEquals("RATE_LIMITED", assertThrows(AssistantProblem.class, () -> second.beginTurn(owner, request, "new-hash", UUID.randomUUID())).getCode());
     for (String corrupt : List.of("broken", "{}", "[]")) {
       redis.opsForValue().set(testKeys.getFirst(), corrupt, Duration.ofSeconds(5));
       assertEquals("CONVERSATION_STORE_UNAVAILABLE", assertThrows(AssistantProblem.class, () -> first.read(owner)).getCode());

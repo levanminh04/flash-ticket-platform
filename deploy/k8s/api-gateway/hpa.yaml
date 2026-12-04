@@ -11,8 +11,8 @@ spec:
     apiVersion: apps/v1
     kind: Deployment
     name: api-gateway
-  minReplicas: 2
-  maxReplicas: 4
+  minReplicas: 4
+  maxReplicas: 8
   metrics:
   - type: Resource
     resource:
@@ -25,8 +25,8 @@ spec:
       stabilizationWindowSeconds: 0
       policies:
       - type: Pods
-        value: 1
-        periodSeconds: 60
+        value: 2
+        periodSeconds: 30
     scaleDown:
       stabilizationWindowSeconds: 300
       policies:

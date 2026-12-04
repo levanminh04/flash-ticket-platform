@@ -48,7 +48,7 @@ Gateway không triển khai các handler nghiệp vụ còn thiếu trong Bookin
 
 `KEYCLOAK_ISSUER_URI` phải khớp chính xác claim `iss` trong token; JVM phải truy cập
 được metadata và JWKS do Keycloak công bố để xác thực token.
-Gateway và Booking kiểm JWT độc lập. Các credential và địa chỉ Redis lấy từ `.env`.
+Gateway và Booking kiểm JWT độc lập. Cấu hình issuer lấy từ `.env`.
 Service nội bộ gọi thẳng `/internal/v1/**` của service đích bằng JWT nội bộ;
 Gateway public chặn `/internal/v1/**`, `/fallback/**` và `/actuator/**`.
 
@@ -60,24 +60,21 @@ CORS expose cả hai header cho frontend. ID là dữ liệu truy vết, không 
 
 Lỗi do Gateway sinh dùng `{code,message,correlationId,violations:[]}`:
 401 `UNAUTHENTICATED`, 403 `ACCESS_DENIED`, 404 `ROUTE_NOT_FOUND`,
-429 `RATE_LIMIT_EXCEEDED`, 503 `DEPENDENCY_UNAVAILABLE`, 504 `DEPENDENCY_TIMEOUT`.
+503 `DEPENDENCY_UNAVAILABLE`, 504 `DEPENDENCY_TIMEOUT`.
 Response nghiệp vụ từ downstream được giữ nguyên. Log JSON ghi route/service đích,
 status, reasonCode, loại exception, duration và các ID; không ghi JWT/body/query.
 
 Không tự retry HTTP. Timeout kết nối là 2s, response 8s, circuit breaker 10s;
 POST timeout không chứng minh transaction downstream đã rollback. Client cần đọc
 trạng thái hoặc retry cùng idempotency key theo hợp đồng nghiệp vụ.
-Redis rate limiter dùng địa chỉ kết nối trực tiếp: 10 request/s, burst 20;
-chưa dùng header forwarded để xác định IP qua reverse proxy. RedisRateLimiter
-của Spring Cloud Gateway cho request đi tiếp khi Redis lỗi; rate limit không thay
-JWT, idempotency hoặc kiểm tồn kho tại Booking.
+Gateway chuyển tiếp lưu lượng qua circuit breaker và timeout của từng route. HPA
+của Gateway chạy 4–8 pod với mục tiêu CPU 70%.
 
 ## Kiểm tra
 
 Với JDK 21, tại thư mục này chạy `.\mvnw.cmd -B -ntp verify`.
 `GatewayHttpTests` chạy Gateway thật trên random port, JWT ký RSA và HTTP downstream
-fixture; thay thế Eureka/Redis để kiểm route, security, header, lỗi và timeout.
-Đây không phải nghiệm thu end-to-end với Keycloak/Redis và API Booking nghiệp vụ thật.
+fixture; thay thế Eureka để kiểm route, security, header, lỗi và timeout.
 
 ## Route thống kê bán vé (2026-11-10)
 

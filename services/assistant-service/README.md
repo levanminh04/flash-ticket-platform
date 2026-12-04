@@ -39,18 +39,18 @@ Prefix `/api/v1/assistant`, JWT hợp lệ + realm role BUYER; response `Cache-C
 | POST `/messages` | `{conversationId, version, requestId, message}`; không nhận lịch sử/owner/token từ body. |
 | POST `/conversations/reset` | `{conversationId, version}`; reset có CAS và fence worker cũ. |
 
-401 thiếu/invalid JWT; 403 không BUYER; 409 busy/stale/conflicting request; 410 hết phiên; 429 quota; 503 dependency/capacity; 504 deadline. Downstream không hợp lệ có thể trả 502. Không echo raw exception/body lỗi.
+401 thiếu/invalid JWT; 403 không BUYER; 409 busy/stale/conflicting request; 410 hết phiên; 503 dependency/capacity; 504 deadline. Downstream không hợp lệ có thể trả 502. Không echo raw exception/body lỗi.
 
 ## Memory, retry và giới hạn
 
-- Redis state/lease/quota cùng owner hash slot; key không chứa subject hoặc JWT thô.
+- Redis state/lease cùng owner hash slot; key không chứa subject hoặc JWT thô.
 - State TTL 24 giờ chỉ khởi tạo/renew khi tạo mới, reset hoặc commit nguyên lượt thành công. Read/open-existing/replay không renew.
 - Một lease 60 giây/owner; commit kiểm conversation + version + live lease, không upsert state đã hết/reset. Release compare-delete không xóa lease mới.
 - Mỗi lượt có memory/tools/AI service riêng; framework không ghi Redis sau từng tool. Chỉ outer service commit thành công toàn lượt. Cancel Future không bảo đảm provider HTTP đã dừng hoặc không tính phí.
 - Replay thành công gần nhất với requestId + exact normalized hash trả saved response; khác hash conflict. Sau uncertainty đọc GET để reconcile, không tự resend nội dung cũ hoặc tạo key mới.
 - Input 2.000 ký tự; reply 8.000; context 30 framework messages/96 KiB; transcript 50 messages/96 KiB, trim nguyên lượt.
 - 3 tool-containing model round trips và 6 individual tool executions; output 2.048 tokens; provider retries 0.
-- Turn 45 giây; model call 15 giây; HTTP connect/read 2/5 giây; Redis 2 giây. Executor 4 jobs/replica, không queue; 6 new attempts/phút/owner, failures tính quota. Chưa có global daily spend cap.
+- Turn 45 giây; model call 15 giây; HTTP connect/read 2/5 giây; Redis 2 giây. Executor 4 jobs/replica, không queue, và lease một lượt đang xử lý cho mỗi hội thoại. Chưa có global daily spend cap.
 - Tool result 16 KiB; downstream body 256 KiB sau giải nén; page 5; description 1.000 ký tự. Payload lớn fail closed, không tải seat-map vào model.
 - Một draft/lượt, 10 phút, tối đa 10 ticket lines, quantity 1–99/line. Trần này không thay purchase limit của Booking.
 

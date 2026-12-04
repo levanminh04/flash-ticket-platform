@@ -43,7 +43,7 @@ npm --prefix frontend run lint
 - `AssistantConversationServiceTests`: success-only whole-turn commit, replay, owner separation/redaction, byte budget và tool pairing, late result/reset/deadline với store mock. Mock fencing không chứng minh Redis Lua thật.
 - `BuyerAssistantAgentContractTests`: giữ test scripted cho schema, memory riêng và tool-round bound. Test loopback mới dùng `OpenAiChatModel` thật: `POST /v1/chat/completions`, đúng model và Bearer fixture, `max_tokens=2048`, sáu tool schemas, khứ hồi `tool_calls`/`tool_call_id` và trả lời cuối. JWT BUYER chỉ đi tới Booking mock, không xuất hiện trong request model. Không chứng minh proxy thật hỗ trợ alias, giới hạn hoặc tool calling.
 - `AssistantControllerTests`, `AssistantSecurityTests`: bốn ca PASS với issuer fixture, gồm validation, safe errors/no-store, buyer role và signed-token fixtures.
-- `RedisConversationStoreIT`: hai store instances, TTL/open/read/replay, CAS/reset/lease fencing, quota và corrupt state. Acquire giữa hai instance hiện là tuần tự, **chưa chứng minh contention đồng thời bằng load/barrier**.
+- `RedisConversationStoreIT`: hai store instances, TTL/open/read/replay, CAS/reset/lease fencing, hơn sáu lượt liên tiếp và corrupt state. Acquire giữa hai instance hiện là tuần tự, **chưa chứng minh contention đồng thời bằng load/barrier**.
 - Gateway: các ca buyer matcher/preflight không lỗi; suite còn một assertion đếm route cũ. Chưa kiểm lưu lượng qua Gateway thật.
 
 ## Điều kiện để chạy tiếp
@@ -53,7 +53,7 @@ npm --prefix frontend run lint
 - Env-file runtime cần đồng bộ ba biến `ASSISTANT_MODEL_*` theo [`.env.example`](.env.example); nhập key mới trực tiếp vào file riêng. Template không chứa secret thật. Lần kiểm này không sửa `.env` local.
 - Trước live, kiểm port, Event/Booking origins và Redis namespace của đúng môi trường. Chỉ dùng dữ liệu giả/công khai để kiểm alias `gemini-3.8-flash-high`, tool calling nhiều lượt, giới hạn và latency trên proxy thật. Chưa kiểm log, retention và chính sách dữ liệu của proxy/upstream; không gửi đơn riêng tư hoặc tạo order/reservation thật khi chưa được phép.
 
-### Redis IT — chưa chạy
+### Redis IT
 
 Chỉ sau khi env-file test đã được xác nhận và nạp, có Redis instance được phép ghi key test:
 
@@ -61,7 +61,7 @@ Chỉ sau khi env-file test đã được xác nhận và nạp, có Redis insta
 mvn -B -f services/assistant-service/pom.xml -Pintegration verify
 ```
 
-IT đọc `REDIS_HOST`, `REDIS_PORT`, `REDIS_PASSWORD`, `ASSISTANT_REDIS_KEY_PREFIX` từ môi trường đã nạp. Prefix test bắt buộc chứa `:test:` và dùng bộ ký tự giới hạn; mỗi test nối UUID riêng. Không dùng prefix runtime/Booking. Cleanup chỉ đúng state/lease/quota test; không FLUSHDB hoặc quét xóa namespace rộng. Thiếu host/port/prefix có thể khiến IT skip — **skip không phải PASS**. Giữ issuer fixture hợp lệ để `verify` chạy cả unit suite.
+IT đọc `REDIS_HOST`, `REDIS_PORT`, `REDIS_PASSWORD`, `ASSISTANT_REDIS_KEY_PREFIX` từ môi trường đã nạp. Prefix test bắt buộc chứa `:test:` và dùng bộ ký tự giới hạn; mỗi test nối UUID riêng. Không dùng prefix runtime/Booking. Cleanup chỉ đúng state/lease test; không FLUSHDB hoặc quét xóa namespace rộng. Thiếu host/port/prefix có thể khiến IT skip — **skip không phải PASS**. Giữ issuer fixture hợp lệ để `verify` chạy cả unit suite.
 
 ## Checklist nghiệm thu
 

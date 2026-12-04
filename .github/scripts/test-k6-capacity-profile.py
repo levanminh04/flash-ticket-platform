@@ -359,7 +359,7 @@ class CapacityProfileTests(unittest.TestCase):
 
     def test_native_manifests_own_scaling_and_pool_configuration(self):
         expected = {
-            'api-gateway': (2, 4, 70, '350m', '512Mi', '1024Mi', None),
+            'api-gateway': (4, 8, 70, '350m', '512Mi', '1024Mi', None),
             'booking-service': (2, 7, 60, '600m', '768Mi', '1536Mi', ('8', '2')),
             'payment-service': (2, 5, 70, '400m', '640Mi', '1024Mi', ('6', '2')),
             'ticket-service': (2, 4, 70, '400m', '512Mi', '1024Mi', ('6', '2')),
@@ -446,7 +446,7 @@ class CapacityProfileTests(unittest.TestCase):
                         'event-service', 'user-service', 'assistant-service'):
             with self.subTest(service=service):
                 hpa = yaml.safe_load((REPO / 'deploy/k8s' / service / 'hpa.yaml').read_text(encoding='utf-8'))['spec']
-                value, seconds = (2, 30) if service == 'booking-service' else (1, 60)
+                value, seconds = (2, 30) if service in ('api-gateway', 'booking-service') else (1, 60)
                 self.assertEqual(hpa['behavior']['scaleUp'], {'stabilizationWindowSeconds': 0,
                     'policies': [{'type': 'Pods', 'value': value, 'periodSeconds': seconds}]})
                 self.assertEqual(hpa['behavior']['scaleDown'], {'stabilizationWindowSeconds': 300,
@@ -476,7 +476,7 @@ class CapacityProfileTests(unittest.TestCase):
         self.assertEqual(contract['placement']['nodeSelector'], {'flash-ticket/role': 'application'})
         self.assertEqual(metadata, saved)
 
-    def test_gateway_removes_only_four_limiters_and_keeps_existing_json(self):
+    def test_gateway_routes_match_without_rate_limiters_and_keep_existing_json(self):
         root = self.revision('api-gateway')
         config = json.loads((root / 'configmap.json').read_text())
         original = json.loads(config['data']['SPRING_APPLICATION_JSON'])
@@ -485,12 +485,10 @@ class CapacityProfileTests(unittest.TestCase):
         self.assertEqual(actual['eureka'], original['eureka'])
         self.assertEqual(actual['server'], original['server'])
         baseline = yaml.safe_load((REPO / 'infrastructure/api-gateway/src/main/resources/application.yaml').read_text(encoding='utf-8'))['spring']['cloud']['gateway']['server']['webflux']['routes']
-        expected = copy.deepcopy(baseline)
-        for route in expected:
-            if route['id'] in ('event', 'booking', 'payment', 'ticket'):
-                route['filters'] = [f for f in route['filters'] if not isinstance(f, dict) or f.get('name') != 'RequestRateLimiter']
         gateway = actual['spring']['cloud']['gateway']['server']['webflux']
-        self.assertEqual(gateway['routes'], expected)
+        self.assertFalse(any(isinstance(f, dict) and f.get('name') == 'RequestRateLimiter'
+                             for route in baseline for f in route.get('filters', [])))
+        self.assertEqual(gateway['routes'], baseline)
         self.assertEqual(gateway['httpclient']['pool'], {'type': 'fixed', 'max-connections': 128, 'acquire-timeout': 2000})
 
 

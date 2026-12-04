@@ -109,7 +109,6 @@ public class RedisConversationStore {
       if (!result.startsWith("OK\n")) {
         HttpStatus status = switch (result) {
           case "CONVERSATION_EXPIRED" -> HttpStatus.GONE;
-          case "RATE_LIMITED" -> HttpStatus.TOO_MANY_REQUESTS;
           case "CONVERSATION_CONFLICT", "CONVERSATION_BUSY", "REQUEST_ID_CONFLICT", "LEASE_LOST" -> HttpStatus.CONFLICT;
           default -> HttpStatus.SERVICE_UNAVAILABLE;
         };
@@ -131,6 +130,6 @@ public class RedisConversationStore {
   private List<String> keys(String ownerKey) {
     if (ownerKey == null || !ownerKey.matches("[a-f0-9]{64}")) throw new IllegalArgumentException("INVALID_OWNER_KEY");
     String base = prefix + "{" + ownerKey + "}:";
-    return List.of(base + "state", base + "lease", base + "quota");
+    return List.of(base + "state", base + "lease");
   }
 }

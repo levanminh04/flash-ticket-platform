@@ -2,8 +2,6 @@ package com.flashticket.api_gateway;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
-import static org.mockito.ArgumentMatchers.anyString;
-import static org.mockito.Mockito.when;
 
 import com.nimbusds.jose.jwk.JWKSet;
 import com.nimbusds.jose.jwk.RSAKey;
@@ -31,8 +29,6 @@ import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.cloud.client.DefaultServiceInstance;
 import org.springframework.cloud.client.ServiceInstance;
-import org.springframework.cloud.gateway.filter.ratelimit.RateLimiter.Response;
-import org.springframework.cloud.gateway.filter.ratelimit.RedisRateLimiter;
 import org.springframework.cloud.loadbalancer.annotation.LoadBalancerClients;
 import org.springframework.cloud.loadbalancer.core.ServiceInstanceListSupplier;
 import org.springframework.context.annotation.Bean;
@@ -46,22 +42,15 @@ import org.springframework.security.oauth2.jwt.NimbusJwtEncoder;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
-import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.reactive.server.WebTestClient;
 import reactor.core.publisher.Flux;
-import reactor.core.publisher.Mono;
 
-/**
- * Real HTTP proxy and signed JWTs; only discovery, Redis and downstream services are substitutes.
- */
+/** Real HTTP proxy and signed JWTs; only discovery and downstream services are substitutes. */
 @ActiveProfiles("test")
 @SpringBootTest(
     webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
     properties = {
       "API_GATEWAY_PORT=0",
-      "REDIS_HOST=127.0.0.1",
-      "REDIS_PORT=1",
-      "REDIS_PASSWORD=fixture",
       "CORS_ALLOWED_ORIGINS=http://localhost:5173",
       "resilience4j.timelimiter.instances.bookingServiceBreaker.timeoutDuration=1s",
       "resilience4j.circuitbreaker.instances.bookingServiceBreaker.minimumNumberOfCalls=100"
@@ -83,9 +72,6 @@ class GatewayHttpTests {
   @Autowired private CircuitBreakerRegistry breakers;
   private WebTestClient client;
 
-  @MockitoBean(name = "redisRateLimiter")
-  private RedisRateLimiter rateLimiter;
-
   @DynamicPropertySource
   static void identity(DynamicPropertyRegistry properties) {
     properties.add("KEYCLOAK_ISSUER_URI", () -> ISSUER);
@@ -94,8 +80,6 @@ class GatewayHttpTests {
   @BeforeEach
   void allowTraffic() {
     CALLS.set(0);
-    when(rateLimiter.isAllowed(anyString(), anyString()))
-        .thenReturn(Mono.just(new Response(true, Map.of())));
     client =
         WebTestClient.bindToServer()
             .baseUrl("http://127.0.0.1:" + port)
@@ -326,7 +310,7 @@ class GatewayHttpTests {
   }
 
   @Test
-  void doesNotRetryDownstream503AndReturnsCorrelatedRateLimitProblem() {
+  void doesNotRetryDownstream503() {
     client
         .get()
         .uri("/api/v1/events/" + ORDER_ID + "/availability?unready")
@@ -337,21 +321,6 @@ class GatewayHttpTests {
         .jsonPath("$.code")
         .isEqualTo("CONFIG_NOT_READY");
     assertEquals(1, CALLS.get());
-    when(rateLimiter.isAllowed(anyString(), anyString()))
-        .thenReturn(Mono.just(new Response(false, Map.of("X-RateLimit-Remaining", "0"))));
-    client
-        .get()
-        .uri("/api/v1/events/" + ORDER_ID + "/availability")
-        .exchange()
-        .expectStatus()
-        .isEqualTo(429)
-        .expectHeader()
-        .valueEquals("X-RateLimit-Remaining", "0")
-        .expectBody()
-        .jsonPath("$.code")
-        .isEqualTo("RATE_LIMIT_EXCEEDED")
-        .jsonPath("$.correlationId")
-        .exists();
   }
 
   @Test
