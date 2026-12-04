@@ -10,8 +10,8 @@ spec:
   strategy:
     type: RollingUpdate
     rollingUpdate:
-      maxUnavailable: 0
-      maxSurge: "100%"
+      maxUnavailable: 1
+      maxSurge: 0
   selector:
     matchLabels:
       app.kubernetes.io/name: ticket-service
@@ -37,14 +37,6 @@ spec:
                 - ft197
                 - ft205
                 - ft254
-          preferredDuringSchedulingIgnoredDuringExecution:
-          - weight: 100
-            preference:
-              matchExpressions:
-              - key: flash-ticket/role
-                operator: In
-                values:
-                - application
       tolerations:
       - key: flash-ticket.io/dedicated
         operator: Equal
@@ -59,7 +51,11 @@ spec:
       topologySpreadConstraints:
       - maxSkew: 1
         topologyKey: kubernetes.io/hostname
-        whenUnsatisfiable: ScheduleAnyway
+        whenUnsatisfiable: DoNotSchedule
+        nodeAffinityPolicy: Honor
+        nodeTaintsPolicy: Honor
+        matchLabelKeys:
+        - pod-template-hash
         labelSelector:
           matchLabels:
             app.kubernetes.io/name: ticket-service
@@ -126,6 +122,7 @@ spec:
               name: ticket-service-config
               key: PG_READ_POOL_SIZE
         - name: SPRING_APPLICATION_JSON
+          value: null
           valueFrom:
             configMapKeyRef:
               name: ticket-service-config

@@ -330,13 +330,16 @@ def render_revision(root, release, state, service, sha, phase):
     if workload['kind'] == 'Deployment' and service != 'keycloak':
         old_strategy = {'type': 'RollingUpdate', 'rollingUpdate': {'maxUnavailable': 0, 'maxSurge': 1}}
         new_strategy = {'type': 'RollingUpdate', 'rollingUpdate': {'maxUnavailable': 0, 'maxSurge': '100%'}}
+        bounded_strategy = {'type': 'RollingUpdate', 'rollingUpdate': {'maxUnavailable': 1, 'maxSurge': 0}}
         expected_affinity = {'requiredDuringSchedulingIgnoredDuringExecution': [{
             'labelSelector': {'matchLabels': {'app.kubernetes.io/name': service}},
             'namespaces': ['flash-ticket'], 'topologyKey': 'kubernetes.io/hostname'}]}
-        if (workload['spec'].get('strategy') not in (old_strategy, new_strategy)
+        if (workload['spec'].get('strategy') not in (old_strategy, new_strategy, bounded_strategy)
                 or pod.get('affinity', {}).get('podAntiAffinity') not in (None, expected_affinity)):
             raise ValueError('CAPACITY_ROLLOUT_POLICY')
-        workload['spec']['strategy'] = new_strategy
+        workload['spec']['strategy'] = bounded_strategy if service in (
+            'api-gateway', 'booking-service', 'payment-service', 'ticket-service',
+            'event-service', 'user-service') else new_strategy
         pod.get('affinity', {}).pop('podAntiAffinity', None)
         if pod.get('affinity') == {}:
             pod.pop('affinity')

@@ -296,7 +296,7 @@ jobs:
             if [[ -f $source_dir/$resource.yaml ]]; then kubectl apply -f "$source_dir/$resource.yaml"; fi
           done
           kubectl apply -f "$work/workload.yaml"
-          kubectl -n "$namespace" rollout status "$kind/$service" --timeout=600s
+          kubectl -n "$namespace" rollout status "$kind/$service" --timeout=3600s
           # Chỉ lưu YAML source, không lưu Secret/snapshot hoặc cập nhật pointer legacy.
           mkdir -p "$app/releases/$sha/deploy/k8s"
           cp -R "$source_dir" "$app/releases/$sha/deploy/k8s/"
