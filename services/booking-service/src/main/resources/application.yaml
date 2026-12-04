@@ -22,6 +22,9 @@ app:
       read-only: true
 
 booking:
+  sales-config-cache:
+    max-entries: ${BOOKING_SALES_CONFIG_CACHE_MAX_ENTRIES:2}
+    ttl: ${BOOKING_SALES_CONFIG_CACHE_TTL:PT10M}
   listeners:
     accept-payment-concurrency: ${BOOKING_ACCEPT_PAYMENT_CONCURRENCY:1}
   availability-cache:

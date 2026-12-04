@@ -2,6 +2,7 @@ package com.flashticket.booking_service.order.service.impl;
 
 import com.flashticket.booking_service.availability.event.AvailabilityChangedEvent;
 import com.flashticket.booking_service.availability.repository.*;
+import com.flashticket.booking_service.availability.service.SalesConfigurationCacheService;
 import com.flashticket.booking_service.dto.message.AcceptPayment;
 import com.flashticket.booking_service.dto.message.BookingIssuanceResult;
 import com.flashticket.booking_service.dto.message.Envelope;
@@ -17,6 +18,7 @@ import com.flashticket.booking_service.dto.response.OrderView;
 import com.flashticket.booking_service.dto.response.SalesStatisticsChartView;
 import com.flashticket.booking_service.dto.response.SalesStatisticsSummaryView;
 import com.flashticket.booking_service.dto.response.SalesSummaryView;
+import com.flashticket.booking_service.dto.snapshot.CachedSalesConfiguration;
 import com.flashticket.booking_service.dto.snapshot.PurchaseSnapshot;
 import com.flashticket.booking_service.dto.snapshot.SalesConfiguration;
 import com.flashticket.booking_service.dto.snapshot.SeatSelectionSnapshot;
@@ -412,6 +414,8 @@ public class OrderServiceImpl implements OrderService {
   private final IdempotencyRequestRepository idempotencyRequestRepository;
   private final OrderViewAssembler orderViewAssembler;
   private final EventSalesSnapshotRepository eventSalesSnapshotRepository;
+  private final EventSalesMetadataRepository eventSalesMetadataRepository;
+  private final SalesConfigurationCacheService salesConfigurationCacheService;
   private final PurchaseLimitRepository purchaseLimitRepository;
   private final TicketTypeInventoryRepository ticketTypeInventoryRepository;
   private final SectorInventoryRepository sectorInventoryRepository;
@@ -441,7 +445,7 @@ public class OrderServiceImpl implements OrderService {
     var eventId = orderRepository.findEventIdById(orderId).orElse(null);
     if (eventId == null) return;
     var storedSnapshot =
-        eventSalesSnapshotRepository
+        eventSalesMetadataRepository
             .findForBookingByEventId(eventId)
             .orElseThrow(() -> new BusinessException(ErrorCode.CONFIG_NOT_READY));
     if (storedSnapshot.getEventStatus() != EventState.CANCELLED) return;
@@ -710,7 +714,7 @@ public class OrderServiceImpl implements OrderService {
             .findEventIdByIdAndBuyerSubject(orderId, buyerSubject)
             .orElseThrow(() -> new BusinessException(ErrorCode.ORDER_NOT_FOUND));
     var storedSnapshot =
-        eventSalesSnapshotRepository
+        eventSalesMetadataRepository
             .findForBookingByEventId(eventId)
             .orElseThrow(() -> new BusinessException(ErrorCode.CONFIG_NOT_READY));
     var lockedOrder =
@@ -812,7 +816,7 @@ public class OrderServiceImpl implements OrderService {
     var eventId = orderRepository.findEventIdById(orderId).orElse(null);
     if (eventId == null) return;
     var storedSnapshot =
-        eventSalesSnapshotRepository
+        eventSalesMetadataRepository
             .findForBookingByEventId(eventId)
             .orElseThrow(() -> new BusinessException(ErrorCode.CONFIG_NOT_READY));
     var lockedOrder = orderRepository.findLockedById(orderId).orElse(null);
@@ -916,7 +920,7 @@ public class OrderServiceImpl implements OrderService {
             .findEventIdById(message.data().orderId())
             .orElseThrow(() -> new BusinessException(ErrorCode.ISSUANCE_RESULT_NOT_READY));
     var storedSnapshot =
-        eventSalesSnapshotRepository
+        eventSalesMetadataRepository
             .findForBookingByEventId(eventId)
             .orElseThrow(() -> new BusinessException(ErrorCode.ISSUANCE_RESULT_NOT_READY));
     var lockedOrder =
@@ -1294,7 +1298,7 @@ public class OrderServiceImpl implements OrderService {
             .findEventIdById(message.data().orderId())
             .orElseThrow(() -> new BusinessException(ErrorCode.CONFIG_NOT_READY));
     var storedSnapshot =
-        eventSalesSnapshotRepository
+        eventSalesMetadataRepository
             .findForBookingByEventId(eventId)
             .orElseThrow(() -> new BusinessException(ErrorCode.CONFIG_NOT_READY));
     var lockedOrder =
@@ -1385,7 +1389,7 @@ public class OrderServiceImpl implements OrderService {
   private PaymentDecision settlePendingPayment(
       Order lockedOrder,
       Reservation storedReservation,
-      EventSalesSnapshot storedSnapshot,
+      EventSalesMetadata storedSnapshot,
       AcceptPayment requestedPayment) {
     if (!storedReservation.getEventId().equals(lockedOrder.getEventId())
         || !storedReservation.getBuyerSubject().equals(lockedOrder.getBuyerSubject())
@@ -1750,7 +1754,7 @@ public class OrderServiceImpl implements OrderService {
             .findEventIdByIdAndBuyerSubject(orderId, buyerSubject)
             .orElseThrow(() -> new BusinessException(ErrorCode.ORDER_NOT_FOUND));
     var storedSnapshot =
-        eventSalesSnapshotRepository
+        eventSalesMetadataRepository
             .findForBookingByEventId(eventId)
             .orElseThrow(() -> new BusinessException(ErrorCode.CONFIG_NOT_READY));
     var lockedOrder =
@@ -1809,7 +1813,12 @@ public class OrderServiceImpl implements OrderService {
       throw new BusinessException(ErrorCode.CONFIG_NOT_READY);
     var frozen =
         buildPurchaseSnapshot(
-            lockedOrder, storedSnapshot.getConfigurationSnapshot(), storedUsage, decisionAt);
+            lockedOrder,
+            salesConfigurationCacheService
+                .getConfiguration(eventId, storedSnapshot.getSourceConfigVersion())
+                .getConfiguration(),
+            storedUsage,
+            decisionAt);
     if (!validator.validate(frozen).isEmpty())
       throw new BusinessException(ErrorCode.CONFIG_NOT_READY);
     // Không so version order với config hiện tại để từ chối: tiền lấy từ OrderItem đã lưu.
@@ -1926,8 +1935,8 @@ public class OrderServiceImpl implements OrderService {
     if (replay.isPresent()) return replay.get();
 
     // Nhiều đơn cùng đọc snapshot; consumer sửa cấu hình phải chờ transaction này.
-    EventSalesSnapshot snapshot =
-        eventSalesSnapshotRepository
+    EventSalesMetadata snapshot =
+        eventSalesMetadataRepository
             .findForBookingByEventId(request.getEventId())
             .orElseThrow(() -> new BusinessException(ErrorCode.CONFIG_NOT_READY));
     replay = findReplayedOrder(requestId, requestHash);
@@ -1979,7 +1988,9 @@ public class OrderServiceImpl implements OrderService {
         || !decisionAt.isBefore(snapshot.getSaleEndsAt()))
       throw new BusinessException(ErrorCode.EVENT_NOT_ON_SALE);
 
-    SalesConfiguration configuration = snapshot.getConfigurationSnapshot();
+    var cachedConfiguration =
+        salesConfigurationCacheService.getConfiguration(
+            request.getEventId(), snapshot.getSourceConfigVersion());
     Order order = new Order();
     order.setEventId(request.getEventId());
     order.setBuyerSubject(buyerSubject);
@@ -1995,7 +2006,7 @@ public class OrderServiceImpl implements OrderService {
     order.setCreatedAt(decisionAt);
     order.setUpdatedAt(decisionAt);
     order.setExpiresAt(decisionAt.plus(reservationHoldDuration));
-    populateOrderItems(order, request, configuration);
+    populateOrderItems(order, request, cachedConfiguration);
 
     long quantity = order.getItems().stream().mapToLong(OrderItem::getQuantity).sum();
     if (quantity > Integer.MAX_VALUE) throw new BusinessException(ErrorCode.INVALID_SELECTION);
@@ -2063,15 +2074,15 @@ public class OrderServiceImpl implements OrderService {
   }
 
   private void populateOrderItems(
-      Order order, CreateOrderRequest request, SalesConfiguration configuration) {
+      Order order, CreateOrderRequest request, CachedSalesConfiguration cachedConfiguration) {
+    var configuration = cachedConfiguration.getConfiguration();
     OrderSelection selection = request.getSelection();
     if (configuration == null || !configuration.eventId().equals(order.getEventId()))
       throw new BusinessException(ErrorCode.CONFIG_NOT_READY);
     if (!configuration.mode().name().equals(selection.getMode()))
       throw new BusinessException(ErrorCode.INVALID_SELECTION);
 
-    Map<UUID, SalesConfiguration.TicketTypeConfig> types = new HashMap<>();
-    configuration.ticketTypes().forEach(type -> types.put(type.ticketTypeId(), type));
+    var types = cachedConfiguration.getTicketTypesById();
     Map<UUID, Integer> quantities = new TreeMap<>();
     Map<UUID, List<SeatSelectionSnapshot>> selectedSeats = new HashMap<>();
 
@@ -2085,13 +2096,9 @@ public class OrderServiceImpl implements OrderService {
           throw new BusinessException(ErrorCode.INVALID_SELECTION);
       }
     } else if (selection instanceof OrderSelection.StandingSelection standing) {
-      boolean validSector =
-          configuration.sectors().stream()
-              .anyMatch(
-                  sector ->
-                      sector.sectorId().equals(standing.getSectorId())
-                          && sector.kind() == SectorType.STANDING);
-      if (!validSector) throw new BusinessException(ErrorCode.INVALID_SELECTION);
+      var sector = cachedConfiguration.getSectorsById().get(standing.getSectorId());
+      if (sector == null || sector.kind() != SectorType.STANDING)
+        throw new BusinessException(ErrorCode.INVALID_SELECTION);
       for (var item : standing.getItems()) {
         var type = types.get(item.getTicketTypeId());
         if (type == null
@@ -2101,15 +2108,10 @@ public class OrderServiceImpl implements OrderService {
           throw new BusinessException(ErrorCode.INVALID_SELECTION);
       }
     } else if (selection instanceof OrderSelection.SeatedSelection seated) {
-      boolean validSector =
-          configuration.sectors().stream()
-              .anyMatch(
-                  sector ->
-                      sector.sectorId().equals(seated.getSectorId())
-                          && sector.kind() == SectorType.SEATED);
-      if (!validSector) throw new BusinessException(ErrorCode.INVALID_SELECTION);
-      Map<UUID, SalesConfiguration.SeatConfig> seats = new HashMap<>();
-      configuration.seats().forEach(seat -> seats.put(seat.seatId(), seat));
+      var sector = cachedConfiguration.getSectorsById().get(seated.getSectorId());
+      if (sector == null || sector.kind() != SectorType.SEATED)
+        throw new BusinessException(ErrorCode.INVALID_SELECTION);
+      var seats = cachedConfiguration.getSeatsById();
       Set<UUID> seen = new HashSet<>();
       for (UUID seatId : seated.getSeatIds()) {
         var seat = seats.get(seatId);

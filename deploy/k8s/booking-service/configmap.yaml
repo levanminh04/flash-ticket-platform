@@ -7,6 +7,8 @@ metadata:
     app.kubernetes.io/name: booking-service
     app.kubernetes.io/part-of: flash-ticket
 data:
+  BOOKING_SALES_CONFIG_CACHE_MAX_ENTRIES: '2'
+  BOOKING_SALES_CONFIG_CACHE_TTL: PT10M
   BOOKING_ACCEPT_PAYMENT_CONCURRENCY: '2'
   BOOKING_OUTBOX_BATCH_SIZE: '100'
   BOOKING_OUTBOX_POLL_INTERVAL: 'PT0.02S'
