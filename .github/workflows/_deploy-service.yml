@@ -127,7 +127,7 @@ jobs:
     needs: [verify, publish]
     if: ${{ always() && !inputs.publish_only && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 75
     environment: production
     concurrency:
       group: deploy-${{ inputs.service }}
