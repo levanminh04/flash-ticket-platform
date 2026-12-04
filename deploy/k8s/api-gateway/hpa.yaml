@@ -12,7 +12,7 @@ spec:
     kind: Deployment
     name: api-gateway
   minReplicas: 4
-  maxReplicas: 8
+  maxReplicas: 15
   metrics:
   - type: Resource
     resource:

@@ -47,14 +47,6 @@ spec:
                 operator: In
                 values:
                 - application
-        podAntiAffinity:
-          requiredDuringSchedulingIgnoredDuringExecution:
-          - labelSelector:
-              matchLabels:
-                app.kubernetes.io/part-of: flash-ticket
-            namespaces:
-            - flash-ticket
-            topologyKey: flash-ticket.io/datastore-slot
       tolerations:
       - key: flash-ticket.io/dedicated
         operator: Equal

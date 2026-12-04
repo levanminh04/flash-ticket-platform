@@ -20,8 +20,36 @@ spec:
       labels: *id001
     spec:
       automountServiceAccountToken: false
-      nodeSelector:
-        flash-ticket/role: application
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+            - matchExpressions:
+              - key: flash-ticket/role
+                operator: In
+                values:
+                - application
+            - matchExpressions:
+              - key: flash-ticket.io/datastore-slot
+                operator: In
+                values:
+                - ft176
+                - ft197
+                - ft205
+                - ft254
+          preferredDuringSchedulingIgnoredDuringExecution:
+          - weight: 100
+            preference:
+              matchExpressions:
+              - key: flash-ticket/role
+                operator: In
+                values:
+                - application
+      tolerations:
+      - key: flash-ticket.io/dedicated
+        operator: Equal
+        value: datastore
+        effect: NoSchedule
       terminationGracePeriodSeconds: 180
       securityContext:
         runAsNonRoot: true
