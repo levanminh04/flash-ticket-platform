@@ -6,11 +6,6 @@ spring:
       resourceserver:
         jwt:
           issuer-uri: ${KEYCLOAK_ISSUER_URI:https://issuer.invalid/realms/flashticket}
-  data:
-    redis:
-      host: ${REDIS_HOST:127.0.0.1}
-      port: ${REDIS_PORT:1}
-      password: ${REDIS_PASSWORD:fixture}
 
 eureka:
   client:

@@ -1,15 +1,19 @@
 package com.flashticket.event_service.config;
 
+import com.flashticket.event_service.redis.service.RedisService;
 import com.zaxxer.hikari.HikariDataSource;
 import java.util.Map;
 import javax.sql.DataSource;
 import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.boot.ApplicationRunner;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.boot.health.autoconfigure.contributor.ConditionalOnEnabledHealthIndicator;
 import org.springframework.boot.jdbc.health.DataSourceHealthIndicator;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Primary;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.LazyConnectionDataSourceProxy;
 import org.springframework.jdbc.datasource.lookup.AbstractRoutingDataSource;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
@@ -56,5 +60,16 @@ public class EventDataSourceConfig {
   @ConditionalOnEnabledHealthIndicator("db")
   DataSourceHealthIndicator dbHealthContributor(@Qualifier("writeDs") HikariDataSource writeDs) {
     return new DataSourceHealthIndicator(writeDs);
+  }
+
+  @Bean
+  @ConditionalOnProperty(name = "event.dependency-warmup.enabled", havingValue = "true")
+  ApplicationRunner eventDependencyWarmup(
+      @Qualifier("readDs") DataSource readDs, RedisService redisService) {
+    return args -> {
+      // Đọc thử qua cùng Redis client và pool PostgreSQL reader mà các API công khai dùng.
+      redisService.get("flash-ticket:event:startup-probe");
+      new JdbcTemplate(readDs).queryForObject("SELECT 1", Integer.class);
+    };
   }
 }

@@ -12,6 +12,8 @@ data:
   SERVER_ADDRESS: 0.0.0.0
   EUREKA_SERVER_URL: http://discovery-server:8761/eureka/
   EUREKA_CLIENT_ENABLED: 'true'
+  EUREKA_INSTANCE_INITIAL_STATUS: STARTING
+  EVENT_DEPENDENCY_WARMUP_ENABLED: 'true'
   KEYCLOAK_ISSUER_URI: https://auth.flashticket.sondimid.cloud/realms/flash-ticket
   EVENT_SERVICE_PORT: '8086'
   RABBITMQ_HOST: 10.100.1.13

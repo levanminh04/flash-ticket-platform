@@ -1,6 +1,7 @@
 package com.flashticket.api_gateway.routing;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 
@@ -21,7 +22,6 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.cloud.client.circuitbreaker.ReactiveCircuitBreakerFactory;
-import org.springframework.cloud.gateway.filter.ratelimit.RedisRateLimiter;
 import org.springframework.cloud.gateway.route.Route;
 import org.springframework.cloud.gateway.route.RouteLocator;
 import org.springframework.http.HttpMethod;
@@ -35,7 +35,6 @@ import reactor.core.publisher.Mono;
 class GatewayRouteConfigurationTests {
 
   @Autowired private RouteLocator routeLocator;
-  @Autowired private RedisRateLimiter redisRateLimiter;
   @Autowired private CircuitBreakerRegistry breakers;
   @Autowired private TimeLimiterRegistry timeLimiters;
   @Autowired private ReactiveCircuitBreakerFactory<?, ?> circuitBreakerFactory;
@@ -148,7 +147,7 @@ class GatewayRouteConfigurationTests {
   }
 
   @Test
-  void vnpayCallbacksBypassRateLimitAndBreakerAndOnlyMatchGet() {
+  void vnpayCallbacksBypassCircuitBreakerAndOnlyMatchGet() {
     Route callbacks = routesById().get("payment-vnpay-callbacks");
     assertEquals(0, callbacks.getFilters().size());
     assertEquals("payment-vnpay-callbacks", resolve("GET", "/api/v1/payments/vnpay/ipn").getId());
@@ -158,17 +157,13 @@ class GatewayRouteConfigurationTests {
   }
 
   @Test
-  void everyOtherRouteHasRateLimiterAndCircuitBreaker() {
+  void everyOtherRouteHasOnlyCircuitBreaker() {
     routesById().values().stream()
         .filter(route -> !route.getId().equals("payment-vnpay-callbacks"))
-        .forEach(route -> assertEquals(2, route.getFilters().size(), route.getId()));
+        .forEach(route -> assertEquals(1, route.getFilters().size(), route.getId()));
     assertEquals("user-organizers-batch", resolve("GET", "/api/v1/organizers/batch").getId());
     assertEquals("user", resolve("GET", "/api/v1/organizers/id-1").getId());
     assertEquals("user", resolve("POST", "/api/v1/organizers/batch").getId());
-    RedisRateLimiter.Config batchLimit = redisRateLimiter.getConfig().get("user-organizers-batch");
-    assertNotNull(batchLimit);
-    assertEquals(60, batchLimit.getReplenishRate());
-    assertEquals(120, batchLimit.getBurstCapacity());
   }
 
   @Test
@@ -195,14 +190,12 @@ class GatewayRouteConfigurationTests {
         "bookingServiceBreaker",
         "paymentServiceBreaker",
         "ticketServiceBreaker",
-        "userServiceBreaker"
+        "userServiceBreaker",
+        "assistantServiceBreaker"
       })
   void everyBreakerSharesTheDefaultConfigAndHasAnExplicitTimeLimit(String name) {
     circuitBreakerFactory.create(name).run(Mono.just("ok")).block(Duration.ofSeconds(5));
-    int expectedConcurrentCalls = name.equals("eventServiceBreaker") ? 64 : 25;
-    assertEquals(
-        expectedConcurrentCalls,
-        bulkheads.find(name).orElseThrow().getBulkheadConfig().getMaxConcurrentCalls());
+    assertFalse(bulkheads.find(name).isPresent());
 
     CircuitBreakerConfig config = breakers.circuitBreaker(name).getCircuitBreakerConfig();
     assertEquals(CircuitBreakerConfig.SlidingWindowType.COUNT_BASED, config.getSlidingWindowType());
@@ -213,14 +206,14 @@ class GatewayRouteConfigurationTests {
     assertEquals(10_000L, config.getWaitIntervalFunctionInOpenState().apply(1));
     assertEquals(true, config.isAutomaticTransitionFromOpenToHalfOpenEnabled());
     Duration expected =
-        name.equals("eventImageServiceBreaker") ? Duration.ofSeconds(50) : Duration.ofSeconds(25);
+        Duration.ofSeconds(
+            switch (name) {
+              case "assistantServiceBreaker" -> 60;
+              case "eventImageServiceBreaker" -> 50;
+              default -> 25;
+            });
     assertEquals(
         expected, timeLimiters.timeLimiter(name).getTimeLimiterConfig().getTimeoutDuration());
-  }
-
-  @Test
-  void registersTheRedisRateLimiterBean() {
-    assertNotNull(redisRateLimiter);
   }
 
   /** Giống RoutePredicateHandlerMapping: route đầu tiên theo order mà predicate khớp. */

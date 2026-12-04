@@ -53,13 +53,6 @@
         "response-timeout": "${gateway.event-images.response-timeout-ms:45000}"
       },
       "filters": [
-        {
-          "name": "RequestRateLimiter",
-          "args": {
-            "rate-limiter": "#{@redisRateLimiter}",
-            "key-resolver": "#{@remoteAddressKeyResolver}"
-          }
-        },
         "CircuitBreaker=eventImageServiceBreaker"
       ]
     },
@@ -72,16 +65,6 @@
         "Method=GET"
       ],
       "filters": [
-        {
-          "name": "RequestRateLimiter",
-          "args": {
-            "rate-limiter": "#{@redisRateLimiter}",
-            "key-resolver": "#{@remoteAddressKeyResolver}",
-            "redis-rate-limiter.replenishRate": 60,
-            "redis-rate-limiter.burstCapacity": 120,
-            "redis-rate-limiter.requestedTokens": 1
-          }
-        },
         "CircuitBreaker=userServiceBreaker"
       ]
     },
@@ -93,13 +76,6 @@
         "Path=/api/v1/me,/api/v1/me/avatar,/api/v1/organizers/**,/api/v1/organizer-applications/**,/api/v1/admin/organizer-applications/**"
       ],
       "filters": [
-        {
-          "name": "RequestRateLimiter",
-          "args": {
-            "rate-limiter": "#{@redisRateLimiter}",
-            "key-resolver": "#{@remoteAddressKeyResolver}"
-          }
-        },
         "CircuitBreaker=userServiceBreaker"
       ]
     },
@@ -114,13 +90,6 @@
         "response-timeout": "${ASSISTANT_GATEWAY_RESPONSE_TIMEOUT_MS:55000}"
       },
       "filters": [
-        {
-          "name": "RequestRateLimiter",
-          "args": {
-            "rate-limiter": "#{@redisRateLimiter}",
-            "key-resolver": "#{@remoteAddressKeyResolver}"
-          }
-        },
         "CircuitBreaker=assistantServiceBreaker"
       ]
     },

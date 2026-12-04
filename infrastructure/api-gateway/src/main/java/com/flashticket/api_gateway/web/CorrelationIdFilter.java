@@ -9,30 +9,19 @@ import org.slf4j.LoggerFactory;
 import org.springframework.cloud.gateway.route.Route;
 import org.springframework.core.Ordered;
 import org.springframework.core.annotation.Order;
-import org.springframework.http.HttpStatus;
 import org.springframework.http.HttpStatusCode;
-import org.springframework.http.server.reactive.ServerHttpResponseDecorator;
 import org.springframework.stereotype.Component;
 import org.springframework.web.server.ServerWebExchange;
 import org.springframework.web.server.WebFilter;
 import org.springframework.web.server.WebFilterChain;
 import reactor.core.publisher.Mono;
 
-/**
- * Chạy trước security: gắn X-Correlation-Id / X-Request-Id, log request lỗi, và viết lại body 429
- * của rate limiter. Status và body lỗi của service phía sau được giữ nguyên.
- */
+/** Chạy trước security để gắn X-Correlation-Id / X-Request-Id và ghi log request lỗi. */
 @Component
 @Order(Ordered.HIGHEST_PRECEDENCE)
 public final class CorrelationIdFilter implements WebFilter {
   public static final String CORRELATION = "X-Correlation-Id";
   public static final String REQUEST = "X-Request-Id";
-
-  private final GatewayErrorWriter errors;
-
-  CorrelationIdFilter(GatewayErrorWriter errors) {
-    this.errors = errors;
-  }
 
   @Override
   public Mono<Void> filter(ServerWebExchange exchange, WebFilterChain chain) {
@@ -59,21 +48,10 @@ public final class CorrelationIdFilter implements WebFilter {
               }
               return Mono.empty();
             });
-    var response =
-        new ServerHttpResponseDecorator(exchange.getResponse()) {
-          @Override
-          public Mono<Void> setComplete() {
-            if (HttpStatus.TOO_MANY_REQUESTS.equals(getStatusCode()) && !isCommitted()) {
-              return errors.write(exchange, HttpStatus.TOO_MANY_REQUESTS, null);
-            }
-            return super.setComplete();
-          }
-        };
     return chain.filter(
         exchange
             .mutate()
             .request(request -> request.headers(headers -> headers.set(CORRELATION, correlation)))
-            .response(response)
             .build());
   }
 

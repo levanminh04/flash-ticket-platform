@@ -43,7 +43,7 @@ class CapacityProfileTests(unittest.TestCase):
         document = json.loads(workload.read_text())
         document['spec']['template']['spec']['containers'][0]['image'] = image
         # Fixture này chỉ kiểm renderer legacy; native YAML được kiểm trực tiếp ở test_native_*.
-        if service in ('assistant-service', 'user-service', 'event-service'):
+        if document['spec']['template']['spec'].get('tolerations'):
             pod = document['spec']['template']['spec']
             pod['nodeSelector'] = {'flash-ticket/role': 'application'}
             pod.pop('tolerations', None)
@@ -135,20 +135,19 @@ class CapacityProfileTests(unittest.TestCase):
                     root.rmdir()
                     root.parent.rmdir()
 
-    def test_deployment_manifests_use_parallel_policy(self):
-        for service in self.profile.LIMITS:
-            path = REPO / 'deploy/k8s' / service / 'deployment.yaml'
-            if not path.exists() or service == 'keycloak':
-                continue
-            document = yaml.safe_load(path.read_text(encoding='utf-8'))
-            self.assertEqual(document['spec']['strategy'], {'type': 'RollingUpdate', 'rollingUpdate': {'maxUnavailable': 0, 'maxSurge': '100%'}}, service)
-            pod = document['spec']['template']['spec']
-            if service in ('assistant-service', 'user-service', 'event-service'):
-                self.assertEqual(pod['affinity']['podAntiAffinity'], {
-                    'requiredDuringSchedulingIgnoredDuringExecution': [{
-                        'labelSelector': {'matchLabels': {'app.kubernetes.io/part-of': 'flash-ticket'}},
-                        'namespaces': ['flash-ticket'], 'topologyKey': 'flash-ticket.io/datastore-slot'}]})
+    def test_native_workloads_can_use_datastore_nodes_and_prefer_application(self):
+        services = json.loads((REPO / '.github/services.json').read_text(encoding='utf-8'))['services']
+        for service in (entry['name'] for entry in services if entry['runtime'] == 'k8s'):
+            with self.subTest(service=service):
+                directory = REPO / 'deploy/k8s' / service
+                kind = 'statefulset' if service == 'discovery-server' else 'deployment'
+                document = yaml.safe_load((directory / (kind + '.yaml')).read_text(encoding='utf-8'))
+                if kind == 'deployment' and service not in ('keycloak', 'frontend'):
+                    self.assertEqual(document['spec']['strategy'], {'type': 'RollingUpdate',
+                        'rollingUpdate': {'maxUnavailable': 0, 'maxSurge': '100%'}})
+                pod = document['spec']['template']['spec']
                 self.assertNotIn('nodeSelector', pod)
+                self.assertNotIn('podAntiAffinity', pod['affinity'])
                 node = pod['affinity']['nodeAffinity']
                 self.assertEqual(node['requiredDuringSchedulingIgnoredDuringExecution']['nodeSelectorTerms'], [
                     {'matchExpressions': [{'key': 'flash-ticket/role', 'operator': 'In', 'values': ['application']}]},
@@ -159,10 +158,6 @@ class CapacityProfileTests(unittest.TestCase):
                         {'key': 'flash-ticket/role', 'operator': 'In', 'values': ['application']}]}}])
                 self.assertEqual(pod['tolerations'], [{'key': 'flash-ticket.io/dedicated', 'operator': 'Equal',
                                                      'value': 'datastore', 'effect': 'NoSchedule'}])
-            else:
-                self.assertNotIn('podAntiAffinity', pod.get('affinity', {}), service)
-                self.assertEqual(pod['nodeSelector'], {'flash-ticket/role': 'application'})
-                self.assertFalse(pod.get('tolerations'))
 
     def test_renderer_rejects_unapproved_rollout_policy(self):
         root = self.revision('booking-service')
@@ -359,11 +354,11 @@ class CapacityProfileTests(unittest.TestCase):
 
     def test_native_manifests_own_scaling_and_pool_configuration(self):
         expected = {
-            'api-gateway': (2, 4, 70, '350m', '512Mi', '1024Mi', None),
+            'api-gateway': (4, 15, 70, '350m', '512Mi', '1024Mi', None),
             'booking-service': (2, 7, 60, '600m', '768Mi', '1536Mi', ('8', '2')),
             'payment-service': (2, 5, 70, '400m', '640Mi', '1024Mi', ('6', '2')),
             'ticket-service': (2, 4, 70, '400m', '512Mi', '1024Mi', ('6', '2')),
-            'event-service': (4, 6, 70, '350m', '512Mi', '1024Mi', ('2', '4')),
+            'event-service': (4, 15, 70, '350m', '512Mi', '1024Mi', ('2', '4')),
             'user-service': (1, 3, 70, '100m', '384Mi', '768Mi', None),
             'assistant-service': (1, 2, 70, '200m', '512Mi', '768Mi', None),
         }
@@ -446,7 +441,7 @@ class CapacityProfileTests(unittest.TestCase):
                         'event-service', 'user-service', 'assistant-service'):
             with self.subTest(service=service):
                 hpa = yaml.safe_load((REPO / 'deploy/k8s' / service / 'hpa.yaml').read_text(encoding='utf-8'))['spec']
-                value, seconds = (2, 30) if service == 'booking-service' else (1, 60)
+                value, seconds = (2, 30) if service in ('api-gateway', 'booking-service') else (1, 60)
                 self.assertEqual(hpa['behavior']['scaleUp'], {'stabilizationWindowSeconds': 0,
                     'policies': [{'type': 'Pods', 'value': value, 'periodSeconds': seconds}]})
                 self.assertEqual(hpa['behavior']['scaleDown'], {'stabilizationWindowSeconds': 300,
@@ -476,7 +471,7 @@ class CapacityProfileTests(unittest.TestCase):
         self.assertEqual(contract['placement']['nodeSelector'], {'flash-ticket/role': 'application'})
         self.assertEqual(metadata, saved)
 
-    def test_gateway_removes_only_four_limiters_and_keeps_existing_json(self):
+    def test_gateway_routes_match_without_rate_limiters_and_keep_existing_json(self):
         root = self.revision('api-gateway')
         config = json.loads((root / 'configmap.json').read_text())
         original = json.loads(config['data']['SPRING_APPLICATION_JSON'])
@@ -485,12 +480,10 @@ class CapacityProfileTests(unittest.TestCase):
         self.assertEqual(actual['eureka'], original['eureka'])
         self.assertEqual(actual['server'], original['server'])
         baseline = yaml.safe_load((REPO / 'infrastructure/api-gateway/src/main/resources/application.yaml').read_text(encoding='utf-8'))['spring']['cloud']['gateway']['server']['webflux']['routes']
-        expected = copy.deepcopy(baseline)
-        for route in expected:
-            if route['id'] in ('event', 'booking', 'payment', 'ticket'):
-                route['filters'] = [f for f in route['filters'] if not isinstance(f, dict) or f.get('name') != 'RequestRateLimiter']
         gateway = actual['spring']['cloud']['gateway']['server']['webflux']
-        self.assertEqual(gateway['routes'], expected)
+        self.assertFalse(any(isinstance(f, dict) and f.get('name') == 'RequestRateLimiter'
+                             for route in baseline for f in route.get('filters', [])))
+        self.assertEqual(gateway['routes'], baseline)
         self.assertEqual(gateway['httpclient']['pool'], {'type': 'fixed', 'max-connections': 128, 'acquire-timeout': 2000})
 
 
