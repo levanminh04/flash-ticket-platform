@@ -359,7 +359,7 @@ class CapacityProfileTests(unittest.TestCase):
             'payment-service': (2, 5, 70, '400m', '640Mi', '1024Mi', ('6', '2')),
             'ticket-service': (2, 4, 70, '400m', '512Mi', '1024Mi', ('6', '2')),
             'event-service': (4, 15, 70, '350m', '512Mi', '1024Mi', ('2', '4')),
-            'user-service': (1, 3, 70, '100m', '384Mi', '768Mi', None),
+            'user-service': (8, 8, 70, '100m', '384Mi', '768Mi', None),
             'assistant-service': (1, 2, 70, '200m', '512Mi', '768Mi', None),
         }
         for service, (minimum, maximum, cpu, request, memory, limit, pools) in expected.items():

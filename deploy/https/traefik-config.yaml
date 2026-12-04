@@ -6,48 +6,25 @@ metadata:
 spec:
   valuesContent: |-
     deployment:
-      replicas: 1
-      initContainers:
-        - name: acme-permissions
-          image: rancher/mirrored-library-traefik:3.7.15
-          command:
-            - sh
-            - -ec
-            - touch /data/acme.json; chmod 600 /data/acme.json
-          securityContext:
-            allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: true
-            capabilities:
-              drop: [ALL]
-          volumeMounts:
-            - name: data
-              mountPath: /data
-    # Hai process không được cùng ghi acme.json trên PVC.
+      kind: DaemonSet
     updateStrategy:
-      type: Recreate
-    # Chỉ apply sau cold-copy ACME; không đưa public ingress trở lại ft84.
+      type: RollingUpdate
+      rollingUpdate:
+        maxUnavailable: 1
+        maxSurge: 0
     nodeSelector:
-      flash-ticket/ingress: 'true'
-    tolerations: []
+      node-role.kubernetes.io/worker-ingress: 'true'
+    tolerations:
+      - key: flash-ticket.io/dedicated
+        operator: Equal
+        value: datastore
+        effect: NoSchedule
     resources:
       requests:
-        cpu: 500m
+        cpu: 100m
         memory: 256Mi
       limits:
         memory: 1Gi
     service:
       labels:
         svccontroller.k3s.cattle.io/lbpool: ft-ingress
-    podSecurityContext:
-      fsGroup: 65532
-    persistence:
-      enabled: true
-      existingClaim: traefik-acme-ft183
-      size: 128Mi
-    certificatesResolvers:
-      letsencrypt:
-        acme:
-          email: daongocson12022004@gmail.com
-          storage: /data/acme.json
-          httpChallenge:
-            entryPoint: web

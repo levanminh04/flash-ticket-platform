@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import re
 import runpy
+import shlex
 import socket
 import subprocess
 import sys
@@ -23,12 +24,13 @@ STATE = 'opt/flash-ticket-infra/state/secondary-pod-budget'
 KUBELET_FILE = 'var/lib/rancher/k3s/agent/etc/kubelet.conf.d/90-flash-ticket-secondary-budget.conf'
 QUOTA_DIRS = ('etc/systemd/system.control/kubepods.slice.d',
               'run/systemd/system.control/kubepods.slice.d', 'run/systemd/transient/kubepods.slice.d')
+PERSISTENT_QUOTA_FILE = QUOTA_DIRS[0] + '/50-CPUQuota.conf'
 POLICY = runpy.run_path(str(Path(__file__).with_name('k6-capacity-profile.py')))
 
 
-def _run(args):
+def _run(args, input_text=None):
     try:
-        return subprocess.run(args, check=True, capture_output=True, encoding='utf-8', timeout=45).stdout
+        return subprocess.run(args, input=input_text, check=True, capture_output=True, encoding='utf-8', timeout=45).stdout
     except (OSError, subprocess.SubprocessError):
         # Không chuyển raw stderr của Docker/systemd vào nhật ký.
         raise ValueError('NODE_COMMAND_FAILED') from None
@@ -66,7 +68,7 @@ def _snapshot_path(directory):
 
 
 def _owned_files():
-    paths = {ROOT / KUBELET_FILE}
+    paths = {ROOT / KUBELET_FILE, ROOT / PERSISTENT_QUOTA_FILE}
     for relative in QUOTA_DIRS:
         paths.update((ROOT / relative).glob('*CPUQuota*.conf'))
     result = {}
@@ -118,9 +120,35 @@ def inspect_node() -> dict:
         health = state.get('Health', {})
         status = health.get('Status', 'unknown')
         end = (health.get('Log') or [{}])[-1].get('End')
-        # pg_isready chỉ kiểm server nhận kết nối, không ghi SQL hoặc đổi auth.
-        if status == 'unknown' and 'postgres' in name:
-            _run(['docker', 'exec', '--user', 'postgres', container, 'pg_isready'])
+        # Chỉ fallback khi Docker không có Health; không che unhealthy/starting.
+        if not health and state.get('Status') == 'running' and any(
+                kind in name for kind in ('postgres', 'rabbitmq', 'mongodb', 'redis')):
+            if 'postgres' in name:
+                # Chỉ kiểm server nhận kết nối, không ghi SQL hoặc đổi auth.
+                _run(['docker', 'exec', '--user', 'postgres', container, 'pg_isready'])
+            elif 'rabbitmq' in name:
+                _run(['docker', 'exec', container, 'rabbitmq-diagnostics', '-q', 'ping'])
+            elif 'mongodb' in name:
+                reply = _run(['docker', 'exec', container, 'mongosh', '--quiet', '--eval',
+                              'JSON.stringify(db.adminCommand({ping:1}))'])
+                if json.loads(reply).get('ok') != 1:
+                    raise ValueError('DATASTORE_HEALTH_PROBE_FAILED')
+            elif 'redis' in name:
+                mounts = json.loads(_run(['docker', 'inspect', '--format', '{{json .Mounts}}', container]))
+                configs = [ROOT / item['Source'].lstrip('/') / 'redis.conf' for item in mounts
+                           if item.get('Type') == 'bind' and item.get('Destination') == '/run/redis'
+                           and item.get('RW') is False]
+                if len(configs) != 1:
+                    raise ValueError('REDIS_PROBE_CONFIG_REQUIRED')
+                directives = [shlex.split(line, comments=True) for line in configs[0].read_text().splitlines()]
+                passwords = [line[1] for line in directives if len(line) == 2 and line[0] == 'requirepass']
+                if len(passwords) != 1 or not passwords[0] or '\n' in passwords[0] or '\r' in passwords[0]:
+                    raise ValueError('REDIS_PROBE_CONFIG_REQUIRED')
+                # Dùng config đang mount; secret chỉ qua stdin, không argv/env/nhật ký.
+                reply = _run(['docker', 'exec', '-i', container, 'redis-cli', '--raw', '-e', '--askpass', 'PING'],
+                             input_text=passwords[0] + '\n')
+                if reply.strip() != 'PONG':
+                    raise ValueError('DATASTORE_HEALTH_PROBE_FAILED')
             status, end = 'probe-ok', datetime.datetime.now(datetime.timezone.utc).isoformat()
         datastores.append({'name': name, 'pid': pid, 'startedAt': state.get('StartedAt'),
             'status': state.get('Status'), 'health': status, 'healthEnd': end, 'cgroup': group_path})
@@ -181,8 +209,8 @@ def verify_budget(policy: dict) -> dict:
             or facts['memoryMax'] != '3221225472'):
         raise ValueError('NODE_QUOTA_NOT_ENFORCED')
     files = _owned_files()
-    if not any(value and re.search(rb'^CPUQuota=50(?:\.0+)?%\s*$', base64.b64decode(value['data']), re.M)
-               for path, value in files.items() if path.startswith('etc/') and 'CPUQuota' in path):
+    persistent = files.get(PERSISTENT_QUOTA_FILE)
+    if not persistent or not re.search(rb'^CPUQuota=50(?:\.0+)?%\s*$', base64.b64decode(persistent['data']), re.M):
         raise ValueError('NODE_QUOTA_NOT_PERSISTED')
     return {'hostVerified': True, 'apiVerified': False, 'node': policy['nodeBinding']['name'], 'facts': facts}
 
@@ -259,7 +287,7 @@ def apply_budget(policy: dict, snapshot_dir: Path) -> dict:
         if facts['cpuQuota'] != 'max':
             raise ValueError('NODE_EXISTING_QUOTA_REQUIRES_REVIEW')
         before = _owned_files()
-        if before.get(KUBELET_FILE) is not None:
+        if any(before.get(name) is not None for name in (KUBELET_FILE, PERSISTENT_QUOTA_FILE)):
             raise ValueError('NODE_EXISTING_DROPIN_REQUIRES_REVIEW')
         saved = {'format': 1, 'status': 'started', 'policy': policy, 'beforeFiles': before, 'beforeFacts': facts}
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -268,6 +296,9 @@ def apply_budget(policy: dict, snapshot_dir: Path) -> dict:
         _write(path, (json.dumps(saved, indent=2) + '\n').encode())
         try:
             _write(ROOT / KUBELET_FILE, (json.dumps(config, indent=2) + '\n').encode())
+            # Slice transient chỉ được set-property ghi vào /run; persist riêng trong /etc.
+            _write(ROOT / PERSISTENT_QUOTA_FILE, b'[Slice]\nCPUQuota=50%\n')
+            _run(['systemctl', 'daemon-reload'])
             _run(['systemctl', 'set-property', 'kubepods.slice', 'CPUQuota=50%'])
             saved['afterFiles'] = _owned_files()
             _write(path, (json.dumps(saved, indent=2) + '\n').encode())

@@ -325,6 +325,11 @@ print(json.dumps(json.loads(result.stdout)))
         for pod in self.get('pods', extra=('-A',))['items']:
             if pod['spec'].get('nodeName') not in DATASTORES or pod['metadata']['namespace'] == 'flash-ticket':
                 continue
+            # Job đã thành công không còn là system Pod đang phục vụ cần Ready.
+            if pod.get('status', {}).get('phase') == 'Succeeded' and any(
+                    owner.get('kind') == 'Job' and owner.get('controller') is True
+                    for owner in pod['metadata'].get('ownerReferences', [])):
+                continue
             statuses = pod.get('status', {}).get('containerStatuses', [])
             if pod['status'].get('phase') != 'Running' or not statuses or not all(item.get('ready') for item in statuses):
                 raise ValueError('SECONDARY_SYSTEM_POD_NOT_READY')
