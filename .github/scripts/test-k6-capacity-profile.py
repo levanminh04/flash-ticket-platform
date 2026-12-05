@@ -161,7 +161,9 @@ class CapacityProfileTests(unittest.TestCase):
                                'ticket-service', 'event-service', 'user-service'):
                     self.assertNotIn('preferredDuringSchedulingIgnoredDuringExecution', node)
                     spread = pod['topologySpreadConstraints'][0]
-                    self.assertEqual(spread['whenUnsatisfiable'], 'DoNotSchedule')
+                    policy = 'ScheduleAnyway' if service in ('api-gateway', 'booking-service',
+                                                             'payment-service', 'ticket-service') else 'DoNotSchedule'
+                    self.assertEqual(spread['whenUnsatisfiable'], policy)
                     self.assertEqual(spread['maxSkew'], 1)
                     self.assertEqual(spread['matchLabelKeys'], ['pod-template-hash'])
                     self.assertEqual(spread['nodeTaintsPolicy'], 'Honor')
