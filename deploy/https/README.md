@@ -192,11 +192,7 @@ Không apply cả thư mục `deploy/https` một lượt trước preflight.
 
 ### 4.1. Kiểm cấu hình không thay runtime
 
-Tại repo, cần PyYAML đã có trong môi trường kiểm thử:
-
-```bash
-python .github/scripts/test-https-config.py
-```
+Script kiểm chứng HTTPS thủ công đã được bỏ; CI kiểm schema manifest hiện có.
 
 Trên84:
 

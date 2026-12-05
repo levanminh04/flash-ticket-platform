@@ -16,7 +16,7 @@
 - Implementation: [Logic Redis cache danh sách vé](docs/redis-ticket-list-cache.md). Spec/plan local đã được duyệt qua BRAINSTORMING, WRITING-PLANS và EXECUTING-PLANS. Cache GET list TTL10s cố định, buyer generation/payload buyer+order; AFTER_COMMIT khi phát vé đổi trạng thái, check-in USED và worker VOID. QR JSON/PNG/probe không cache; owner/count/RR giữ ở miss, Redis lỗi fallback DB.
 - Đã thêm test unit/controller/config; mở rộng PostgreSQL/Spring physical tests và Redis integration test riêng. Toàn bộ Java test source được testCompile trong fast suite; điều này không chứng minh các `*IT` đã chạy.
 - Lần full fast suite trước format đạt **250 tests, 0 failures/errors/skips**, nhưng `verify` lúc đó **FAIL ở Spotless** do filter đường dẫn không match. Hai lần format filter ban đầu không có hiệu lực hoặc sai regex; đã dùng regex đúng và format scoped11files,9files changed. Chưa coi lần `apply` là full verify PASS.
-- Final Maven verify trên source đã format bằng **JDK21: exit0/BUILD SUCCESS**; **250 tests, 0 failures/errors/skips**, Spotless124filesclean, SpotBugs check BugInstance0/Error0. Log ignored: `target/redis-cache-verify-final.log`. `bash -n .github/scripts/test-ticket-replica.sh` và guard file fixture thiếu trả INVALID_FIXTURE_FILE đúng trước network; scoped diff không whitespace errors.
+- Final Maven verify trên source đã format bằng **JDK21: exit0/BUILD SUCCESS**; **250 tests, 0 failures/errors/skips**, Spotless124filesclean, SpotBugs check BugInstance0/Error0. Log ignored: `target/redis-cache-verify-final.log`. Harness fixture cũ từng đạt shell syntax/guard; harness đã được xóa ngày05/12/2026.
 - JaCoCo report có cảnh báo execution data cũ không khớp một số TicketService/nested classes sau thay đổi bytecode. Không dùng report coverage hiện tại làm bằng chứng; không xóa toàn bộ target vì còn fixture/evidence của user. Build/test/SpotBugs status bên trên vẫn theo output thật.
 - Sau user “Cho dựng fixture”: dựng PostgreSQL16.15 primary/physical standby + Rabbit4.3.6 riêng (id f5d5d26dc1d5), Redis7.4.11 riêng (id d546bcf6f879), chỉ loopback và env-file test. Giữ port25432/25433/25434/6379, outage endpoint1 xác nhận không có TCP listener. Lần prepare đầu gặp race initdb socket-only; sửa wait_db cũ probe TCP127.0.0.1 và cleanup lần dựng dở9dbf8613aca8 trước khi dựng lại thành công.
 - Combined IT lần đầu: **48 tests, 0 failures, 1 error, 0 skips; BUILD FAILURE**. PostgreSQL25/25, physical routing15/15, broker3/3 đạt. Redis lỗi1/5 tại SETNX do Lettuce connection initialization vượt200ms; PING sau lỗi vẫn PONG. Không che kết quả fail hoặc suy nguyên nhân từ lần chạy lại.
@@ -24,7 +24,7 @@
 - Combined verify tiếp theo **FAIL: 22 tests, 0 failures, 18 errors, 0 skips** (`target/redis-cache-combined-verify.log`); không tới Spotless/SpotBugs ở lượt này. Redis tái hiện lỗi handshake200ms ở R4. Các suite DB lỗi setup do tái dùng DB từ JVM trước: schemaInitialized chỉ tồn tại trong JVM, trong khi DDL CREATE DOMAIN không idempotent; domain nonempty_text còn trên fixture. Đây không phải18 lỗi assertion nghiệp vụ và không thay kết quả physical43/43 của lượt đầu. Không đổi production timeout hoặc sửa DDL production để che lỗi test.
 - Redis suite có một lượt5/5PASS nhưng chưa ổn định khi JVM khởi động lạnh; chưa có lượt combined48/48PASS. Chưa nghiệm thu toàn bộ runtime/gate cuối. Fast verify250PASS là lượt đã ghi riêng, không phải lượt combined cuối.
 - Đã cleanup đúng ownership: DB/Rabbit fixturef5d5d26dc1d5 (3containers,2PGvolumes,network), Redisd546bcf6f879; xóa các generated credential/config/env của hai fixture, giữ logs/identity không secret. Không tác động container khác.
-- Loader `test-ticket-replica.sh run-cache` chỉ nạp file env test whitelist, không source/eval, không tạo/dừng Redis. Redis suite chỉ xóa exact keys random prefix của chính lần chạy; không KEYS/SCAN/FLUSHDB. Template: `redis-cache-test.env.example`.
+- Loader fixture cũ (đã xóa ngày05/12/2026) chỉ nạp file env test whitelist, không source/eval, không tạo/dừng Redis. Redis suite chỉ xóa exact keys random prefix của chính lần chạy; không KEYS/SCAN/FLUSHDB. Template: `redis-cache-test.env.example`.
 - Chưa đo HTTP throughput/p95, chưa công bố mức cải thiện; R8 chỉ sample service-level khi có Redis thật. Chưa commit/push/deploy hoặc sửa env/Secret thật. Toàn bộ nội dung lịch sử và thay đổi TESTING.md có sẵn bên dưới được giữ nguyên.
 
 ## Routing mới — local execution 28/11/2026, chưa triển khai
@@ -566,67 +566,7 @@ chưa nghiệmthu, readerOFF và planPENDING. Không yêu cầu lại tài kho�
 
 ## Fixture selective reader Ticket — lịch sử triển khai local đã dừng
 
-Harness tại [test-ticket-replica.sh](../../.github/scripts/test-ticket-replica.sh),
-chạy từ **repo root**, chỉ dùng PostgreSQL/RabbitMQ disposable. Template đầu vào ở
-[src/test/fixtures/replica.env.example](src/test/fixtures/replica.env.example) không
-chứa credential thật và không được dùng để bù biến production còn thiếu.
-
-- `prepare` dự kiến tạo primary `postgres:16.15` ở loopback15432, physical standby
-  cùng image ở loopback15433 và broker `rabbitmq:4.3.6-management` ở loopback5672.
-  Nếu cổng xung đột thì dừng, không đổi cổng hoặc dừng container của người dùng.
-- Generated env nằm trong `target/ticket-replica.<id>/replica.env`, chỉ credential
-  synthetic với quyền file hạn chế. Không in/nộp file này hoặc nội dung env/log bí mật.
-  `run` nạp đúng file qua loader, không `source`/`eval`, không dùng `.env` production.
-- Chỉ primary được init schema canonical. Reader nhận DDL/grants/seed qua physical
-  WAL replay; recovery=true và marker sau backup phải đạt trước test eligible.
-- Cleanup kiểm ownership label rồi chỉ xóa tài nguyên của invocation và private
-  vhost của fixture; không prune hoặc xóa service container của GitHub job.
-- Chọn JDK21 cho Maven trước khi chạy; không skip Enforcer hoặc truyền credential
-  bằng CLI/JVM. Các lệnh dưới là **recipe chưa kiểm runtime**, không phải report đạt.
-
-```powershell
-bash .github/scripts/test-ticket-replica.sh prepare
-```
-
-Dùng đúng đường dẫn generated env mà `prepare` báo (thay placeholder `<id>`), kể cả
-cleanup sau lỗi setup; không chép mật khẩu ra terminal.
-
-```powershell
-bash .github/scripts/test-ticket-replica.sh run 'services/ticket-service/target/ticket-replica.<id>/replica.env' '-Dtest=TicketPostgresIT' test
-```
-
-```powershell
-bash .github/scripts/test-ticket-replica.sh run 'services/ticket-service/target/ticket-replica.<id>/replica.env' '-Dtest=TicketPostgresIT,TicketSagaBrokerIT' test
-```
-
-```powershell
-bash .github/scripts/test-ticket-replica.sh run 'services/ticket-service/target/ticket-replica.<id>/replica.env' verify
-```
-
-```powershell
-bash .github/scripts/test-ticket-replica.sh cleanup 'services/ticket-service/target/ticket-replica.<id>/replica.env'
-```
-
-Trạng thái27/11/2026: shell syntax đã đạt; Docker `prepare` ban đầu bị công cụ từ chối
-trước khi chạy image. Sau user “Duyệt Docker fixture”, preflight TCP phát hiện cổng
-5672 đã có listener Windows PID6284 (không thuộc container Docker đang chạy); dừng
-trước prepare, không đổi port hoặc dùng/dừng broker có sẵn. Read-only ancestry xác
-nhận holder là Windows Service `RabbitMQ` (`erl.exe`→`erlsrv.exe`). User tiếp tục
-“Duyệt dừng tạm”, nhưng lệnh Stop-Service bị classifier chặn trước thực thi vì cần
-xác nhận nêu đầy đủ service; read-only sau đó vẫn Running/listen5672. Không retry
-bằng công cụ/phiên khác; chưa tạo fixture. Dừng broker sẽ gián đoạn ứng dụng local
-đang dùng nó, không được coi duyệt image là quyền đổi cấu hình/port. Harness prepare/run/cleanup, physical routing, ACL, snapshot,
-probe race và Saga **chưa chạy/chưa được chứng minh**. T1–T5 và facade/controller
-chưa triển khai; không dùng mock hoặc full fast suite thay cho integration proof.
-T6/T7 config tests đạt4/4; fast suite hiện tại đạt227/227, không fail/error/skip;
-Lần verify trước exit1 do SpotBugs báo suppression EI_EXPOSE_REP2 trên constructor
-health là thừa. User “Duyệt delta M9” ngày27/11/2026; đã bỏ đúng annotation/import,
-không đổi constructor/logic. Full `mvn -f services/ticket-service/pom.xml -B -ntp verify`
-sau M9 (JDK21) exit0/BUILD SUCCESS:227tests/0fail/0error/0skip, Spotless119files sạch,
-SpotBugs0finding/0error (log local ignored `target/ticket-verify-m9.log`).
-Manifest-only đạt profile1/1/surge/dynamic placement và writer readiness.
-Chưa deploy/activate reader, chưa đo freshness15s hoặc traffic
-continuity trong CD; fixture không phải quyền GRANT/deploy production.
+Harness fixture thủ công đã được xóa ngày05/12/2026; không còn lệnh prepare/run/cleanup cho harness này. Các bộ test Maven hiện có được giữ nguyên.
 
 ## Fixture script CD Ticket — local, không cluster
 
