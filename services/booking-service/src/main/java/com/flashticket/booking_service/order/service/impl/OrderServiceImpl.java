@@ -1967,6 +1967,27 @@ public class OrderServiceImpl implements OrderService {
     replay = findReplayedOrder(requestId, requestHash);
     if (replay.isPresent()) return replay.get();
 
+    Order order = new Order();
+    order.setEventId(request.getEventId());
+    order.setBuyerSubject(buyerSubject);
+    order.setSalesMode(snapshot.getSalesMode());
+    if (request.getSelection() instanceof OrderSelection.StandingSelection standing)
+      order.setSectorId(standing.getSectorId());
+    else if (request.getSelection() instanceof OrderSelection.SeatedSelection seated)
+      order.setSectorId(seated.getSectorId());
+    order.setCustomerEmail(request.getCustomerEmail());
+    order.setCurrency(Currency.VND);
+    order.setSourceConfigVersion(snapshot.getSourceConfigVersion());
+    BusinessException preparationFailure = null;
+    long preparedQuantity = 0;
+    try {
+      populateOrderItems(order, request, cachedConfiguration);
+      preparedQuantity = order.getItems().stream().mapToLong(OrderItem::getQuantity).sum();
+    } catch (BusinessException invalidPreparation) {
+      // Replay và sale window vẫn được phân xử trước lỗi chuẩn bị items.
+      preparationFailure = invalidPreparation;
+    }
+
     OrderSelection selection = request.getSelection();
     List<TicketTypeInventory> ticketInventories = List.of();
     SectorInventory standingSector = null;
@@ -1995,24 +2016,12 @@ public class OrderServiceImpl implements OrderService {
         || !decisionAt.isBefore(snapshot.getSaleEndsAt()))
       throw new BusinessException(ErrorCode.EVENT_NOT_ON_SALE);
 
-    Order order = new Order();
-    order.setEventId(request.getEventId());
-    order.setBuyerSubject(buyerSubject);
-    order.setSalesMode(snapshot.getSalesMode());
-    if (selection instanceof OrderSelection.StandingSelection standing)
-      order.setSectorId(standing.getSectorId());
-    else if (selection instanceof OrderSelection.SeatedSelection seated)
-      order.setSectorId(seated.getSectorId());
+    if (preparationFailure != null) throw preparationFailure;
     order.setLifecycleState(OrderState.PENDING_PAYMENT);
-    order.setCustomerEmail(request.getCustomerEmail());
-    order.setCurrency(Currency.VND);
-    order.setSourceConfigVersion(snapshot.getSourceConfigVersion());
     order.setCreatedAt(decisionAt);
     order.setUpdatedAt(decisionAt);
     order.setExpiresAt(decisionAt.plus(reservationHoldDuration));
-    populateOrderItems(order, request, cachedConfiguration);
-
-    long quantity = order.getItems().stream().mapToLong(OrderItem::getQuantity).sum();
+    long quantity = preparedQuantity;
     if (quantity > Integer.MAX_VALUE) throw new BusinessException(ErrorCode.INVALID_SELECTION);
     if ((long) limit.getHeld() + limit.getPurchased() + quantity > snapshot.getPurchaseLimit())
       throw new BusinessException(ErrorCode.PURCHASE_LIMIT_EXCEEDED);

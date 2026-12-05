@@ -348,18 +348,15 @@ public class PaymentService {
   public PaymentView getPayment(UUID orderId, UUID requestId, String buyerSubject) {
     if (buyerSubject == null || buyerSubject.isBlank())
       throw new PaymentException(PaymentErrorCode.AUTHENTICATION_REQUIRED);
-    var access =
-        snapshots
-            .findAccessByOrderId(orderId)
-            .orElseThrow(() -> new PaymentException(PaymentErrorCode.PAYMENT_NOT_READY));
+    var accessRows =
+        snapshots.findLatestPaymentAccessByOrderId(
+            orderId, org.springframework.data.domain.PageRequest.of(0, 1));
+    if (accessRows.isEmpty()) throw new PaymentException(PaymentErrorCode.PAYMENT_NOT_READY);
+    var access = accessRows.getFirst();
     if (!buyerSubject.equals(access.getBuyerSubject()))
       throw new PaymentException(PaymentErrorCode.RESOURCE_NOT_FOUND);
     var request = requestId == null ? null : requestResult(orderId, requestId);
-    var latest =
-        attempts
-            .findFirstByOrderIdOrderByStartedAtDescIdDesc(orderId)
-            .map(a -> starts.toDto(a, access.getExpiresAt()))
-            .orElse(null);
+    var latest = access.getAttemptId() == null ? null : starts.toDto(access);
     return views.toDto(
         orderId,
         access.getAcceptedChargeId(),

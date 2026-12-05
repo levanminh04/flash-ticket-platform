@@ -3,11 +3,13 @@ package com.flashticket.booking_service.entity;
 import jakarta.persistence.*;
 import java.time.Instant;
 import java.util.UUID;
+import lombok.AccessLevel;
 import lombok.Getter;
 import lombok.NoArgsConstructor;
 import lombok.Setter;
 import org.hibernate.annotations.JdbcTypeCode;
 import org.hibernate.type.SqlTypes;
+import org.springframework.data.domain.Persistable;
 import tools.jackson.databind.JsonNode;
 
 @Entity
@@ -15,7 +17,29 @@ import tools.jackson.databind.JsonNode;
 @Getter
 @Setter
 @NoArgsConstructor
-public class OutboxMessage {
+public class OutboxMessage implements Persistable<UUID> {
+  // Instance mới dùng persist; row đã load giữ đường cập nhật hiện có.
+  @Transient
+  @Getter(AccessLevel.NONE)
+  @Setter(AccessLevel.NONE)
+  private boolean newEntity = true;
+
+  @Override
+  public UUID getId() {
+    return messageId;
+  }
+
+  @Override
+  public boolean isNew() {
+    return newEntity;
+  }
+
+  @PostLoad
+  @PostPersist
+  void markNotNew() {
+    newEntity = false;
+  }
+
   @Id
   @Column(name = "message_id", nullable = false)
   private UUID messageId;

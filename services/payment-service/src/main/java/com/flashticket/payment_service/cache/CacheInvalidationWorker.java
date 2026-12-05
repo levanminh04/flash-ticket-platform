@@ -130,12 +130,19 @@ public class CacheInvalidationWorker {
     emptyPollStep = 0;
     var completedAttempts = new LinkedHashMap<UUID, Integer>();
     var failedJobs = new LinkedHashMap<UUID, String>();
+    var outcomeByGenerationKey = new LinkedHashMap<String, String>();
     boolean budgetExhausted = false;
     for (var claimedJob : claimedJobs) {
       if (Thread.currentThread().isInterrupted()) return;
       String errorCode = null;
       for (String generationKey : claimedJob.getGenerationKeys()) {
         if (Thread.currentThread().isInterrupted()) return;
+        // Chỉ dùng outcome của đúng wave đã claim, không ghi Redis lặp cùng key.
+        if (outcomeByGenerationKey.containsKey(generationKey)) {
+          var previousError = outcomeByGenerationKey.get(generationKey);
+          if (previousError != null) errorCode = previousError;
+          continue;
+        }
         if (System.nanoTime() - startedAt >= latestCommandStart) {
           budgetExhausted = true;
           break;
@@ -143,8 +150,10 @@ public class CacheInvalidationWorker {
         try {
           // Retry luôn đổi token; không hồi sinh namespace có payload cũ.
           redisService.set(generationKey, UUID.randomUUID().toString());
+          outcomeByGenerationKey.put(generationKey, null);
         } catch (DataAccessException exception) {
           errorCode = "REDIS_UNAVAILABLE";
+          outcomeByGenerationKey.put(generationKey, errorCode);
           log.warn(
               "Cache invalidation jobId={} attempt={} errorCode={} errorType={}",
               claimedJob.getId(),
@@ -153,6 +162,7 @@ public class CacheInvalidationWorker {
               exception.getClass().getSimpleName());
         } catch (RuntimeException exception) {
           errorCode = "CACHE_INVALIDATION_FAILED";
+          outcomeByGenerationKey.put(generationKey, errorCode);
           log.warn(
               "Cache invalidation jobId={} attempt={} errorCode={} errorType={}",
               claimedJob.getId(),

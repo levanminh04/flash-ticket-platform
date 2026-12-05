@@ -7,6 +7,9 @@ metadata:
     app.kubernetes.io/name: payment-service
     app.kubernetes.io/part-of: flash-ticket
 data:
+  PAYMENT_JPA_BATCH_SIZE: '32'
+  PAYMENT_JPA_ORDER_UPDATES: 'true'
+  PAYMENT_OUTBOX_WAVE_SIZE: '32'
   PAYMENT_CACHE_INVALIDATION_IDLE_BACKOFF_MAX: 'PT1S'
   PAYMENT_CACHE_INVALIDATION_ERROR_COOLDOWN: 'PT1S'
   PAYMENT_OUTBOX_IDLE_BACKOFF_MAX: 'PT1S'

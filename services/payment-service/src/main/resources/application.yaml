@@ -36,7 +36,10 @@ spring:
     properties:
       hibernate:
         default_schema: payment_schema
+        order_updates: ${PAYMENT_JPA_ORDER_UPDATES:true}
+        order_inserts: false
         jdbc:
+          batch_size: ${PAYMENT_JPA_BATCH_SIZE:32}
           time_zone: UTC
         type:
           json_format_mapper: org.hibernate.type.format.jackson.Jackson3JsonFormatMapper

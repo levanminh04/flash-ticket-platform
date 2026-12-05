@@ -3,6 +3,7 @@ package com.flashticket.payment_service.mapper;
 import com.flashticket.payment_service.dto.response.PaymentStart;
 import com.flashticket.payment_service.entity.PaymentAttempt;
 import com.flashticket.payment_service.entity.enums.PaymentAttemptState;
+import com.flashticket.payment_service.repository.OrderPaymentSnapshotRepository.OrderPaymentAccess;
 import java.time.Instant;
 import org.mapstruct.Mapper;
 import org.mapstruct.Mapping;
@@ -23,6 +24,22 @@ public interface PaymentStartMapper {
   default String pendingPaymentUrl(PaymentAttempt attempt) {
     return attempt != null && attempt.getState() == PaymentAttemptState.PENDING
         ? attempt.getPaymentUrl()
+        : null;
+  }
+
+  @Mapping(target = "orderId", source = "access.orderId")
+  @Mapping(target = "attemptId", source = "access.attemptId")
+  @Mapping(target = "attemptState", source = "access.attemptState")
+  @Mapping(target = "amount", source = "access.expectedAmount", qualifiedByName = "moneyToWire")
+  @Mapping(target = "currency", source = "access.currency")
+  @Mapping(target = "expiresAt", source = "access.expiresAt")
+  @Mapping(target = "paymentUrl", source = "access", qualifiedByName = "pendingAccessPaymentUrl")
+  PaymentStart toDto(OrderPaymentAccess access);
+
+  @Named("pendingAccessPaymentUrl")
+  default String pendingAccessPaymentUrl(OrderPaymentAccess access) {
+    return access != null && access.getAttemptState() == PaymentAttemptState.PENDING
+        ? access.getPaymentUrl()
         : null;
   }
 }

@@ -86,7 +86,10 @@ spring:
         default_schema: booking_schema
         type:
           json_format_mapper: jackson3
+        order_updates: ${BOOKING_JPA_ORDER_UPDATES:true}
+        order_inserts: false
         jdbc:
+          batch_size: ${BOOKING_JPA_BATCH_SIZE:32}
           time_zone: UTC
   data:
     redis:
