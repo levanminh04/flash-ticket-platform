@@ -1,5 +1,6 @@
 package com.flashticket.ticket_service.contract;
 
+import java.lang.reflect.RecordComponent;
 import java.lang.reflect.TypeVariable;
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
@@ -13,6 +14,7 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import tools.jackson.core.StreamReadFeature;
 import tools.jackson.databind.DeserializationFeature;
 import tools.jackson.databind.JavaType;
@@ -31,6 +33,10 @@ public final class TicketContracts {
       Set.of("causationId", "traceparent", "venueName", "sectorId", "promotion");
   private static final String UUID_PATTERN =
       "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}";
+
+  // Chỉ cache cấu trúc type trong code, không giữ payload hoặc dữ liệu người mua.
+  private static final ConcurrentHashMap<Class<?>, List<RecordComponent>> RECORD_COMPONENTS =
+      new ConcurrentHashMap<>();
 
   private TicketContracts() {}
 
@@ -310,16 +316,30 @@ public final class TicketContracts {
   /**
    * Decode using a boundary-specific mapper; application-wide coercion settings cannot weaken it.
    */
+  public static JsonMapper createStrictMapper(JsonMapper source) {
+    return source
+        .rebuild()
+        .enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
+        .enable(
+            DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES,
+            DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+        .disable(DeserializationFeature.ACCEPT_FLOAT_AS_INT)
+        .build();
+  }
+
   public static <T> Envelope<T> decode(JsonMapper json, byte[] body, Class<T> dataType) {
     try {
-      var strict =
-          json.rebuild()
-              .enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
-              .enable(
-                  DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES,
-                  DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
-              .disable(DeserializationFeature.ACCEPT_FLOAT_AS_INT)
-              .build();
+      return decodeStrict(createStrictMapper(json), body, dataType);
+    } catch (InvalidContractException ex) {
+      throw ex;
+    } catch (RuntimeException ex) {
+      throw invalid();
+    }
+  }
+
+  public static <T> Envelope<T> decodeStrict(JsonMapper strict, byte[] body, Class<T> dataType) {
+    try {
+      // Listener dùng mapper strict đã tạo một lần; vẫn kiểm shape và semantic như cũ.
       var type = strict.getTypeFactory().constructParametricType(Envelope.class, dataType);
       JsonNode tree = strict.readTree(body);
       shape(strict, tree, type, false);
@@ -366,7 +386,9 @@ public final class TicketContracts {
     }
     require(raw.isRecord() && node.isObject());
     Set<String> fields = new HashSet<>();
-    for (var component : raw.getRecordComponents()) {
+    for (var component :
+        RECORD_COMPONENTS.computeIfAbsent(
+            raw, recordType -> List.of(recordType.getRecordComponents()))) {
       String name = component.getName();
       fields.add(name);
       require(node.has(name));
@@ -418,7 +440,9 @@ public final class TicketContracts {
     }
     if (value.getClass().isRecord()) {
       ObjectNode object = json.createObjectNode();
-      for (var component : value.getClass().getRecordComponents()) {
+      for (var component :
+          RECORD_COMPONENTS.computeIfAbsent(
+              value.getClass(), recordType -> List.of(recordType.getRecordComponents()))) {
         try {
           object.set(component.getName(), tree(json, component.getAccessor().invoke(value)));
         } catch (ReflectiveOperationException ex) {

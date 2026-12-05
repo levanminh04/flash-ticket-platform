@@ -43,8 +43,20 @@ public class CacheInvalidationWorker {
   @Value("${spring.data.redis.timeout:PT0.2S}")
   private Duration redisCommandTimeout;
 
+  @Value("${cache.invalidation-outbox.idle-backoff-max:PT1S}")
+  private Duration idleBackoffMax = Duration.ofSeconds(1);
+
+  @Value("${cache.invalidation-outbox.error-cooldown:PT1S}")
+  private Duration errorCooldown = Duration.ofSeconds(1);
+
+  private long nextPollAtNanos;
+  private int emptyPollStep;
+
   @PostConstruct
   public void validateConfiguration() {
+    if (idleBackoffMax.compareTo(Duration.ofMillis(100)) < 0
+        || errorCooldown.compareTo(Duration.ofSeconds(1)) < 0)
+      throw new IllegalArgumentException("Invalid invalidation backoff configuration");
     if (batchSize <= 0) {
       throw new IllegalArgumentException("cache.invalidation-outbox.batch-size must be positive");
     }
@@ -59,7 +71,14 @@ public class CacheInvalidationWorker {
   @Scheduled(fixedDelayString = "${cache.invalidation-outbox.poll-interval:PT0.2S}")
   @Transactional(propagation = Propagation.NEVER)
   public void dispatchInvalidations() {
-    if (!workerEnabled || !inFlight.compareAndSet(false, true)) return;
+    if (!workerEnabled
+        || Thread.currentThread().isInterrupted()
+        || !inFlight.compareAndSet(false, true)) return;
+    // Đọc state sau CAS để scheduler không đua với executor.
+    if (emptyPollStep != 0 && System.nanoTime() - nextPollAtNanos < 0) {
+      inFlight.set(false);
+      return;
+    }
     try {
       // CAS bao cả task queued/running; không đưa I/O về scheduler khi executor bận.
       executor.submit(
@@ -71,6 +90,8 @@ public class CacheInvalidationWorker {
             }
           });
     } catch (RejectedExecutionException exception) {
+      emptyPollStep = -1;
+      nextPollAtNanos = System.nanoTime() + errorCooldown.toNanos();
       inFlight.set(false);
       log.warn("Cache invalidation dispatch errorType={}", exception.getClass().getSimpleName());
     }
@@ -86,11 +107,27 @@ public class CacheInvalidationWorker {
       // Proxy commit lease của cả nhóm trước Redis; không giữ connection khi SET.
       claimedJobs = outbox.claimJobs(Math.min(batchSize, 20));
     } catch (RuntimeException exception) {
+      emptyPollStep = -1;
+      nextPollAtNanos = System.nanoTime() + errorCooldown.toNanos();
       log.warn(
           "Cache invalidation operation=claim errorType={}", exception.getClass().getSimpleName());
       return;
     }
-    if (claimedJobs.isEmpty()) return;
+    if (claimedJobs.isEmpty()) {
+      emptyPollStep = Math.min(4, Math.max(0, emptyPollStep) + 1);
+      long delayMillis =
+          switch (emptyPollStep) {
+            case 1 -> 100L;
+            case 2 -> 250L;
+            case 3 -> 500L;
+            default -> 1000L;
+          };
+      nextPollAtNanos =
+          System.nanoTime()
+              + Math.min(Duration.ofMillis(delayMillis).toNanos(), idleBackoffMax.toNanos());
+      return;
+    }
+    emptyPollStep = 0;
     var completedAttempts = new LinkedHashMap<UUID, Integer>();
     var failedJobs = new LinkedHashMap<UUID, String>();
     boolean budgetExhausted = false;
@@ -133,6 +170,8 @@ public class CacheInvalidationWorker {
     try {
       if (!completedAttempts.isEmpty()) outbox.completeJobs(completedAttempts);
     } catch (RuntimeException exception) {
+      emptyPollStep = -1;
+      nextPollAtNanos = System.nanoTime() + errorCooldown.toNanos();
       // Finalize lỗi rollback cả nhóm; để lease phục hồi, không gán lỗi cho Redis.
       log.warn(
           "Cache invalidation operation=complete errorType={}",
@@ -146,6 +185,8 @@ public class CacheInvalidationWorker {
       try {
         outbox.rescheduleJob(claimedJob.getId(), claimedJob.getAttempts(), errorCode);
       } catch (RuntimeException exception) {
+        emptyPollStep = -1;
+        nextPollAtNanos = System.nanoTime() + errorCooldown.toNanos();
         log.warn(
             "Cache invalidation operation=reschedule jobId={} attempt={} errorType={}",
             claimedJob.getId(),

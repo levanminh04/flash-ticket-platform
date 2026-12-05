@@ -2,6 +2,7 @@ package com.flashticket.payment_service.repository;
 
 import com.flashticket.payment_service.entity.PaymentAttempt;
 import jakarta.persistence.LockModeType;
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 import org.springframework.data.jpa.repository.JpaRepository;
@@ -18,6 +19,11 @@ public interface PaymentAttemptRepository extends JpaRepository<PaymentAttempt, 
   Optional<UUID> findOrderIdById(@Param("id") UUID id);
 
   Optional<PaymentAttempt> findByOrderIdAndRequestKey(UUID orderId, UUID requestKey);
+
+  @Query(
+      "select a from PaymentAttempt a where a.orderId=:orderId and (a.requestKey=:requestKey or a.finishedAt is null)")
+  List<PaymentAttempt> findStartCandidates(
+      @Param("orderId") UUID orderId, @Param("requestKey") UUID requestKey);
 
   boolean existsByOrderIdAndFinishedAtIsNull(UUID orderId);
 

@@ -3,6 +3,7 @@ package com.flashticket.payment_service.entity;
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
 import jakarta.persistence.Id;
+import jakarta.persistence.Index;
 import jakarta.persistence.PostLoad;
 import jakarta.persistence.PostPersist;
 import jakarta.persistence.Table;
@@ -19,7 +20,13 @@ import org.springframework.data.domain.Persistable;
 import tools.jackson.databind.JsonNode;
 
 @Entity
-@Table(name = "tbl_outbox_messages", schema = "payment_schema")
+@Table(
+    name = "tbl_outbox_messages",
+    schema = "payment_schema",
+    indexes =
+        @Index(
+            name = "outbox_aggregate_history_idx",
+            columnList = "aggregate_id,occurred_at DESC,message_id DESC"))
 @Getter
 @Setter
 @NoArgsConstructor(access = AccessLevel.PROTECTED)

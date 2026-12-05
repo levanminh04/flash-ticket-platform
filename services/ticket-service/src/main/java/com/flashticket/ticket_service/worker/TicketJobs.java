@@ -42,7 +42,7 @@ public final class TicketJobs {
     safely(() -> outbox.publishBatch(outboxBatchSize));
   }
 
-  @Scheduled(fixedDelayString = "${ticket.workers.poll-delay:1s}")
+  @Scheduled(fixedDelayString = "${ticket.delivery.poll-delay:1s}")
   public void deliver() {
     safely(() -> delivery.deliverBatch(batch));
   }

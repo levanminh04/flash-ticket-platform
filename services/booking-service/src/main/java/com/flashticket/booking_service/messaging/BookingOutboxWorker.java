@@ -84,8 +84,9 @@ public class BookingOutboxWorker {
     // Claim qua proxy đã commit lease/attempt trước khi chạm broker.
     java.util.List<com.flashticket.booking_service.entity.OutboxMessage> claimedMessages;
     try {
-      claimedMessages = messagingService.claimBookingMessages(
-            Math.min(100, Math.min(batchSize, waveSize)), claimLease);
+      claimedMessages =
+          messagingService.claimBookingMessages(
+              Math.min(100, Math.min(batchSize, waveSize)), claimLease);
     } catch (RuntimeException databaseFailure) {
       emptyPollStep = -1;
       nextPollAtNanos = System.nanoTime() + outboxErrorCooldown.toNanos();
@@ -93,14 +94,16 @@ public class BookingOutboxWorker {
     }
     if (claimedMessages.isEmpty()) {
       emptyPollStep = Math.min(4, Math.max(0, emptyPollStep) + 1);
-      long delayMillis = switch (emptyPollStep) {
-        case 1 -> 100L;
-        case 2 -> 250L;
-        case 3 -> 500L;
-        default -> 1000L;
-      };
-      nextPollAtNanos = System.nanoTime()
-          + Math.min(Duration.ofMillis(delayMillis).toNanos(), outboxIdleMax.toNanos());
+      long delayMillis =
+          switch (emptyPollStep) {
+            case 1 -> 100L;
+            case 2 -> 250L;
+            case 3 -> 500L;
+            default -> 1000L;
+          };
+      nextPollAtNanos =
+          System.nanoTime()
+              + Math.min(Duration.ofMillis(delayMillis).toNanos(), outboxIdleMax.toNanos());
       return;
     }
     emptyPollStep = 0;
@@ -171,13 +174,14 @@ public class BookingOutboxWorker {
         resolved[index] = true;
       }
     }
+    var acknowledgedAttempts = new java.util.LinkedHashMap<UUID, Integer>();
     // Thu xong outcomes mới ghi DB; lỗi completion không đổi thành lỗi broker.
     for (int index = 0; index < claimedMessages.size(); index++) {
       if (!resolved[index]) continue;
       var row = claimedMessages.get(index);
       try {
         if (failures[index] == null)
-          messagingService.markBookingMessagePublished(row.getMessageId(), row.getAttempts());
+          acknowledgedAttempts.put(row.getMessageId(), row.getAttempts());
         else
           messagingService.rescheduleBookingMessage(
               row.getMessageId(), row.getAttempts(), failures[index].name());
@@ -187,6 +191,16 @@ public class BookingOutboxWorker {
                 "Outbox messageId={} completionErrorCode={}",
                 row.getMessageId(),
                 ErrorCode.from(databaseFailure));
+      }
+    }
+    if (!acknowledgedAttempts.isEmpty()) {
+      try {
+        messagingService.markBookingMessagesPublished(acknowledgedAttempts);
+      } catch (RuntimeException databaseFailure) {
+        emptyPollStep = -1;
+        nextPollAtNanos = System.nanoTime() + outboxErrorCooldown.toNanos();
+        LoggerFactory.getLogger(BookingOutboxWorker.class)
+            .warn("Outbox batch completionErrorCode={}", ErrorCode.from(databaseFailure));
       }
     }
   }

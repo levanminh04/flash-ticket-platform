@@ -1417,18 +1417,19 @@ public class OrderServiceImpl implements OrderService {
                         || a.getQuantity() <= 0
                         || a.getState() != storedReservation.getState()))
       throw new BusinessException(ErrorCode.RESERVATION_DATA_CONFLICT);
-    // Allocation là phần giữ của chính đơn này; tổng phải khớp từng item đã chốt.
+    var allocatedQuantityByItemId = new HashMap<UUID, Long>();
+    for (var allocation : allocations)
+      allocatedQuantityByItemId.merge(
+          allocation.getOrderItem().getId(), (long) allocation.getQuantity(), Long::sum);
+    var frozenItemById = new HashMap<UUID, PurchaseSnapshot.Item>();
+    for (var frozenItem : lockedOrder.getFrozenPurchaseSnapshot().items())
+      frozenItemById.putIfAbsent(frozenItem.orderItemId(), frozenItem);
+    var storedItemIds = new HashSet<UUID>();
     for (var storedItem : lockedOrder.getItems()) {
-      long allocated =
-          allocations.stream()
-              .filter(a -> a.getOrderItem().getId().equals(storedItem.getId()))
-              .mapToLong(ReservationAllocation::getQuantity)
-              .sum();
-      var frozenItem =
-          lockedOrder.getFrozenPurchaseSnapshot().items().stream()
-              .filter(i -> i.orderItemId().equals(storedItem.getId()))
-              .findFirst()
-              .orElseThrow(() -> new BusinessException(ErrorCode.RESERVATION_DATA_CONFLICT));
+      storedItemIds.add(storedItem.getId());
+      long allocated = allocatedQuantityByItemId.getOrDefault(storedItem.getId(), 0L);
+      var frozenItem = frozenItemById.get(storedItem.getId());
+      if (frozenItem == null) throw new BusinessException(ErrorCode.RESERVATION_DATA_CONFLICT);
       if (allocated != storedItem.getQuantity()
           || allocated != frozenItem.quantity()
           || !storedItem.getTicketTypeId().equals(frozenItem.ticketTypeId())
@@ -1442,11 +1443,7 @@ public class OrderServiceImpl implements OrderService {
           || storedItem.getLineSubtotal().compareTo(new BigDecimal(frozenItem.lineSubtotal())) != 0)
         throw new BusinessException(ErrorCode.RESERVATION_DATA_CONFLICT);
     }
-    if (allocations.stream()
-        .anyMatch(
-            a ->
-                lockedOrder.getItems().stream()
-                    .noneMatch(i -> i.getId().equals(a.getOrderItem().getId()))))
+    if (!storedItemIds.containsAll(allocatedQuantityByItemId.keySet()))
       throw new BusinessException(ErrorCode.RESERVATION_DATA_CONFLICT);
     var limitId = new PurchaseLimitId();
     limitId.setEventId(lockedOrder.getEventId());

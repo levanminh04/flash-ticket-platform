@@ -7,6 +7,8 @@ cache:
     poll-interval: ${PAYMENT_CACHE_INVALIDATION_POLL_INTERVAL:PT0.2S}
     batch-size: ${PAYMENT_CACHE_INVALIDATION_BATCH_SIZE:20}
     claim-lease: ${PAYMENT_CACHE_INVALIDATION_CLAIM_LEASE:PT30S}
+    idle-backoff-max: ${PAYMENT_CACHE_INVALIDATION_IDLE_BACKOFF_MAX:PT1S}
+    error-cooldown: ${PAYMENT_CACHE_INVALIDATION_ERROR_COOLDOWN:PT1S}
 
 spring:
   application:
@@ -30,7 +32,7 @@ spring:
   jpa:
     open-in-view: false
     hibernate:
-      ddl-auto: validate
+      ddl-auto: update
     properties:
       hibernate:
         default_schema: payment_schema

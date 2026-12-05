@@ -4,6 +4,9 @@ import com.flashticket.ticket_service.qr.QrUnavailableException;
 import jakarta.mail.MessagingException;
 import java.net.URI;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
 import java.util.UUID;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnExpression;
@@ -24,6 +27,21 @@ public final class TicketDeliveryWorker {
   private final TicketEmailComposer composer;
   private final String buyerBaseUrl, from;
   private final Duration lease;
+
+  @Value("${ticket.delivery.mock-enabled:false}")
+  private boolean mockEnabled;
+
+  @Value("${ticket.delivery.mock-batch-size:100}")
+  private int mockBatchSize = 100;
+
+  @Value("${ticket.delivery.idle-backoff-max:PT1S}")
+  private Duration idleBackoffMax = Duration.ofSeconds(1);
+
+  @Value("${ticket.delivery.error-cooldown:PT1S}")
+  private Duration errorCooldown = Duration.ofSeconds(1);
+
+  private long nextMockPollAtNanos;
+  private int emptyMockPollStep;
 
   private record Job(UUID id, UUID order, String email, int attempt) {}
 
@@ -50,6 +68,39 @@ public final class TicketDeliveryWorker {
   }
 
   public int deliverBatch(int batch) {
+    if (mockEnabled) {
+      if (mockBatchSize < 1
+          || idleBackoffMax.compareTo(Duration.ofMillis(100)) < 0
+          || errorCooldown.compareTo(Duration.ofSeconds(1)) < 0)
+        throw new IllegalArgumentException("Invalid mock delivery configuration");
+      if (Thread.currentThread().isInterrupted()
+          || (emptyMockPollStep != 0 && System.nanoTime() - nextMockPollAtNanos < 0)) return 0;
+      try {
+        var claimedJobs = claimMockJobs(Math.min(mockBatchSize, 100));
+        if (claimedJobs.isEmpty()) {
+          emptyMockPollStep = Math.min(4, Math.max(0, emptyMockPollStep) + 1);
+          long delayMillis =
+              switch (emptyMockPollStep) {
+                case 1 -> 100L;
+                case 2 -> 250L;
+                case 3 -> 500L;
+                default -> 1000L;
+              };
+          nextMockPollAtNanos =
+              System.nanoTime()
+                  + Math.min(Duration.ofMillis(delayMillis).toNanos(), idleBackoffMax.toNanos());
+          return 0;
+        }
+        emptyMockPollStep = 0;
+        // Shutdown sau claim để lease phục hồi, không bắt đầu completion mới.
+        if (Thread.currentThread().isInterrupted()) return 0;
+        return completeMockJobs(claimedJobs);
+      } catch (RuntimeException databaseFailure) {
+        emptyMockPollStep = -1;
+        nextMockPollAtNanos = System.nanoTime() + errorCooldown.toNanos();
+        throw databaseFailure;
+      }
+    }
     int finished = 0;
     for (int i = 0; i < batch; i++) {
       Job job = claim();
@@ -105,6 +156,50 @@ public final class TicketDeliveryWorker {
       }
     }
     return finished;
+  }
+
+  private List<Job> claimMockJobs(int limit) {
+    return transactions.execute(
+        status -> {
+          var jobs =
+              jdbc.query(
+                  "SELECT d.id,d.recipient_email,d.attempts,i.order_id FROM ticket_schema.tbl_ticket_deliveries d JOIN ticket_schema.tbl_issuances i ON i.id=d.issuance_id WHERE d.finished_at IS NULL AND d.next_attempt_at<=clock_timestamp() ORDER BY d.requested_at,d.id LIMIT ? FOR UPDATE OF d SKIP LOCKED",
+                  (r, n) ->
+                      new Job(
+                          r.getObject("id", UUID.class),
+                          r.getObject("order_id", UUID.class),
+                          r.getString("recipient_email"),
+                          Math.incrementExact(r.getInt("attempts"))),
+                  limit);
+          var leaseUpdates = new ArrayList<Object[]>(jobs.size());
+          for (var job : jobs)
+            leaseUpdates.add(new Object[] {job.attempt(), lease.toMillis(), job.id()});
+          if (!leaseUpdates.isEmpty())
+            jdbc.batchUpdate(
+                "UPDATE ticket_schema.tbl_ticket_deliveries SET attempts=?,next_attempt_at=clock_timestamp()+(? * interval '1 millisecond') WHERE id=?",
+                leaseUpdates,
+                new int[] {java.sql.Types.INTEGER, java.sql.Types.BIGINT, java.sql.Types.OTHER});
+          return jobs;
+        });
+  }
+
+  private int completeMockJobs(List<Job> claimedJobs) {
+    if (claimedJobs.isEmpty()) return 0;
+    var orderedJobs = new ArrayList<>(claimedJobs);
+    orderedJobs.sort(Comparator.comparing(Job::id));
+    return transactions.execute(
+        status -> {
+          int finished = 0;
+          for (var job : orderedJobs) {
+            // Eligibility lấy ngay trong UPDATE; attempt cũ không hoàn tất job của worker mới.
+            finished +=
+                jdbc.update(
+                    "UPDATE ticket_schema.tbl_ticket_deliveries d SET finished_at=clock_timestamp(),outcome='NOT_SENT',failure_code=CASE WHEN EXISTS (SELECT 1 FROM ticket_schema.tbl_issuances i JOIN ticket_schema.tbl_event_access_snapshots e ON e.event_id=i.event_id WHERE i.id=d.issuance_id AND i.state='COMPLETED' AND e.event_status<>'CANCELLED') THEN 'MOCK_DELIVERY' ELSE 'EVENT_OR_ISSUANCE_UNAVAILABLE' END WHERE d.id=? AND d.attempts=? AND d.finished_at IS NULL",
+                    job.id(),
+                    job.attempt());
+          }
+          return finished;
+        });
   }
 
   private Job claim() {

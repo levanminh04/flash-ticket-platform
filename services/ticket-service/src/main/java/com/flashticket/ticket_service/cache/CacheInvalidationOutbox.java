@@ -4,6 +4,7 @@ import jakarta.annotation.PostConstruct;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import lombok.RequiredArgsConstructor;
 import org.springframework.beans.factory.annotation.Value;
@@ -36,24 +37,28 @@ public class CacheInvalidationOutbox {
   }
 
   @Transactional
-  public CacheInvalidationJob claimNextJob() {
-    var dueJobs = repository.findDueForUpdate(Instant.now(), 1);
-    if (dueJobs.isEmpty()) return null;
-    var lockedJob = dueJobs.getFirst();
+  public List<CacheInvalidationJob> claimJobs(int limit) {
+    if (limit <= 0) throw new IllegalArgumentException("Claim limit must be positive");
     var now = Instant.now();
-    // Worker khác có thể đã gia hạn lease trong lúc query chờ khóa.
-    if (lockedJob.getNextAttemptAt().isAfter(now)) return null;
-    lockedJob.setAttempts(Math.incrementExact(lockedJob.getAttempts()));
-    lockedJob.setNextAttemptAt(now.plus(claimLease));
-    return repository.save(lockedJob);
+    var dueJobs = repository.findDueForUpdate(now, Math.min(limit, 20));
+    // Lease và attempt của cả nhóm commit trước mọi Redis I/O.
+    for (var lockedJob : dueJobs) {
+      lockedJob.setAttempts(Math.incrementExact(lockedJob.getAttempts()));
+      lockedJob.setNextAttemptAt(now.plus(claimLease));
+    }
+    return repository.saveAll(dueJobs);
   }
 
   @Transactional
-  public void completeJob(UUID id, int claimedAttempt) {
-    var lockedJob = repository.findLockedById(id).orElse(null);
-    // Không cho attempt hết lease xóa nghĩa vụ đang thuộc attempt mới.
-    if (lockedJob == null || lockedJob.getAttempts() != claimedAttempt) return;
-    repository.delete(lockedJob);
+  public void completeJobs(Map<UUID, Integer> claimedAttempts) {
+    if (claimedAttempts.isEmpty()) return;
+    var lockedJobs = repository.findLockedByIdInOrderByIdAsc(List.copyOf(claimedAttempts.keySet()));
+    // Chỉ xóa job còn thuộc attempt đã claim; worker cũ không xóa nghĩa vụ của lượt mới.
+    repository.deleteAll(
+        lockedJobs.stream()
+            .filter(
+                job -> Integer.valueOf(job.getAttempts()).equals(claimedAttempts.get(job.getId())))
+            .toList());
   }
 
   @Transactional

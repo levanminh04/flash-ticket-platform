@@ -124,8 +124,12 @@ public class PaymentService {
     }
     if (confirmations.existsById(snapshot.getOrderId()))
       throw new PaymentException(PaymentErrorCode.PAYMENT_STATE_INVALID);
+    var startCandidates = attempts.findStartCandidates(snapshot.getOrderId(), requestKey);
     var storedAttempt =
-        attempts.findByOrderIdAndRequestKey(snapshot.getOrderId(), requestKey).orElse(null);
+        startCandidates.stream()
+            .filter(candidate -> requestKey.equals(candidate.getRequestKey()))
+            .findFirst()
+            .orElse(null);
     if (storedAttempt != null) {
       if (!requestHash.equals(storedAttempt.getRequestHash()))
         throw new PaymentException(PaymentErrorCode.IDEMPOTENCY_CONFLICT);
@@ -133,7 +137,7 @@ public class PaymentService {
         throw new PaymentException(PaymentErrorCode.PAYMENT_IN_PROGRESS);
       return starts.toDto(storedAttempt, incomingPurchase.expiresAt());
     }
-    if (attempts.existsByOrderIdAndFinishedAtIsNull(snapshot.getOrderId()))
+    if (startCandidates.stream().anyMatch(candidate -> candidate.getFinishedAt() == null))
       throw new PaymentException(PaymentErrorCode.PAYMENT_IN_PROGRESS);
     var latestAttempt =
         attempts.findFirstByOrderIdOrderByStartedAtDescIdDesc(snapshot.getOrderId());

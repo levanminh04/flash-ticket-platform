@@ -67,6 +67,8 @@ cache:
     poll-interval: ${BOOKING_CACHE_INVALIDATION_POLL_INTERVAL:PT0.2S}
     batch-size: ${BOOKING_CACHE_INVALIDATION_BATCH_SIZE:20}
     claim-lease: ${BOOKING_CACHE_INVALIDATION_CLAIM_LEASE:PT30S}
+    idle-backoff-max: ${BOOKING_CACHE_INVALIDATION_IDLE_BACKOFF_MAX:PT1S}
+    error-cooldown: ${BOOKING_CACHE_INVALIDATION_ERROR_COOLDOWN:PT1S}
 
 spring:
   application:
@@ -78,7 +80,7 @@ spring:
   jpa:
     open-in-view: false
     hibernate:
-      ddl-auto: ${BOOKING_DDL_AUTO:none}
+      ddl-auto: ${BOOKING_DDL_AUTO:update}
     properties:
       hibernate:
         default_schema: booking_schema
