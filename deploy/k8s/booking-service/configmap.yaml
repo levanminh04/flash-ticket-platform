@@ -7,6 +7,8 @@ metadata:
     app.kubernetes.io/name: booking-service
     app.kubernetes.io/part-of: flash-ticket
 data:
+  BOOKING_OUTBOX_IDLE_BACKOFF_MAX: 'PT1S'
+  BOOKING_OUTBOX_ERROR_COOLDOWN: 'PT1S'
   BOOKING_SALES_CONFIG_CACHE_MAX_ENTRIES: '2'
   BOOKING_SALES_CONFIG_CACHE_TTL: PT10M
   BOOKING_ACCEPT_PAYMENT_CONCURRENCY: '2'
@@ -27,5 +29,5 @@ data:
   REDIS_HOST: 10.100.1.12
   REDIS_PORT: '6379'
   KEYCLOAK_TOKEN_URI: http://keycloak.flash-ticket.svc.cluster.local:8080/realms/flash-ticket/protocol/openid-connect/token
-  BOOKING_DDL_AUTO: none
+  BOOKING_DDL_AUTO: update
   SPRING_APPLICATION_JSON: '{"server":{"shutdown":"graceful"},"spring":{"lifecycle":{"timeout-per-shutdown-phase":"30s"},"cloud":{"loadbalancer":{"retry":{"enabled":false},"cache":{"enabled":false}}}},"management":{"endpoint":{"health":{"probes":{"enabled":true},"group":{"liveness":{"include":["livenessState"]},"readiness":{"include":["readinessState"]}}}}},"eureka":{"instance":{"prefer-ip-address":true,"ip-address":"${POD_IP}","instance-id":"${spring.application.name}:${POD_UID}","non-secure-port":"${server.port}"},"client":{"service-url":{"defaultZone":"http://discovery-server:8761/eureka/"},"registry-fetch-interval-seconds":5,"initial-instance-info-replication-interval-seconds":5}}}'
