@@ -11,7 +11,7 @@ spec:
     apiVersion: apps/v1
     kind: Deployment
     name: payment-service
-  minReplicas: 12
+  minReplicas: 11
   maxReplicas: 15
   metrics:
   - type: Resource

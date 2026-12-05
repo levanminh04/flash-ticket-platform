@@ -371,7 +371,7 @@ class CapacityProfileTests(unittest.TestCase):
         expected = {
             'api-gateway': (6, 15, 70, '350m', '512Mi', '1024Mi', None),
             'booking-service': (12, 15, 60, '400m', '768Mi', '1536Mi', ('4', '2')),
-            'payment-service': (12, 15, 70, '400m', '640Mi', '1024Mi', ('3', '2')),
+            'payment-service': (11, 15, 70, '400m', '640Mi', '1024Mi', ('3', '2')),
             'ticket-service': (4, 4, 70, '400m', '512Mi', '1024Mi', ('6', '2')),
             'event-service': (4, 15, 70, '350m', '512Mi', '1024Mi', ('2', '4')),
             'user-service': (8, 8, 70, '100m', '384Mi', '768Mi', None),
