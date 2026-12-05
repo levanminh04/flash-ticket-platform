@@ -24,9 +24,18 @@ public interface OrderPaymentSnapshotRepository extends JpaRepository<OrderPayme
     String getBuyerSubject();
 
     Instant getExpiresAt();
+
+    UUID getAcceptedChargeId();
   }
 
+  // Chưa xác nhận thanh toán vẫn trả snapshot, charge ID khi đó là null.
   @Query(
-      "select s.orderId as orderId, s.buyerSubject as buyerSubject, s.expiresAt as expiresAt from OrderPaymentSnapshot s where s.orderId = :orderId")
+      """
+      select s.orderId as orderId, s.buyerSubject as buyerSubject,
+             s.expiresAt as expiresAt, c.chargeId as acceptedChargeId
+      from OrderPaymentSnapshot s
+      left join s.confirmation c
+      where s.orderId = :orderId
+      """)
   Optional<OrderPaymentAccess> findAccessByOrderId(@Param("orderId") UUID orderId);
 }

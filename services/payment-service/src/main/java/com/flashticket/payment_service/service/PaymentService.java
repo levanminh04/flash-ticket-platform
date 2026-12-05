@@ -341,7 +341,7 @@ public class PaymentService {
             .orElse(null);
     return views.toDto(
         orderId,
-        confirmations.findChargeIdByOrderId(orderId).orElse(null),
+        access.getAcceptedChargeId(),
         latest,
         request,
         refunds.findAllByOrderIdOrderByCreatedAtAscIdAsc(orderId).stream()
