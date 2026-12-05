@@ -21,7 +21,7 @@ Xem [.env.example](.env.example). Chỉ nạp env-file qua cơ chế dự án hi
 - `REDIS_PORT=6379`, `REDIS_USERNAME` optional, `REDIS_DATABASE=0`.
 - `PAYMENT_REDIS_CONNECT_TIMEOUT=PT0.2S`, `PAYMENT_REDIS_COMMAND_TIMEOUT=PT0.2S`.
 - `PAYMENT_READ_CACHE_KEY_PREFIX`: dev/prod/test tách namespace.
-- `PAYMENT_STATUS_CACHE_TTL=PT2S`, `PAYMENT_REFUND_LIST_CACHE_TTL=PT10S`, `PAYMENT_REFUND_PROGRESS_CACHE_TTL=PT5S`, `PAYMENT_RECONCILIATION_CACHE_TTL=PT30S`.
+- `PAYMENT_STATUS_CACHE_TTL=PT10S`, `PAYMENT_REFUND_LIST_CACHE_TTL=PT10S`, `PAYMENT_REFUND_PROGRESS_CACHE_TTL=PT5S`, `PAYMENT_RECONCILIATION_CACHE_TTL=PT30S`.
 - `management.health.redis.enabled=false`: Redis không kéo aggregate health/Eureka xuống chỉ vì optional cache. Không disable DB/Rabbit health.
 
 Rollback cache bằng bốn TTL `PT0S` trong cấu hình được quản lý và reload/redeploy theo quyền riêng. Read/listener đều bỏ Redis; không FLUSHDB/KEYS/SCAN hoặc xóa dữ liệu nghiệp vụ. Đổi file template không đồng nghĩa đã apply/rollout.

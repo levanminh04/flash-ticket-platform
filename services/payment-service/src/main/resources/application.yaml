@@ -112,7 +112,7 @@ payment:
     issuance-concurrency: ${PAYMENT_ISSUANCE_CONCURRENCY:1}
   read-cache:
     key-prefix: ${PAYMENT_READ_CACHE_KEY_PREFIX:flash-ticket:dev:payment:client-read:v1:}
-    payment-status-ttl: ${PAYMENT_STATUS_CACHE_TTL:PT2S}
+    payment-status-ttl: ${PAYMENT_STATUS_CACHE_TTL:PT10S}
     refund-list-ttl: ${PAYMENT_REFUND_LIST_CACHE_TTL:PT10S}
     refund-progress-ttl: ${PAYMENT_REFUND_PROGRESS_CACHE_TTL:PT5S}
     reconciliation-ttl: ${PAYMENT_RECONCILIATION_CACHE_TTL:PT30S}

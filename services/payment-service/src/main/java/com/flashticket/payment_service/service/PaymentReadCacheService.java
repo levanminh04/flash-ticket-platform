@@ -34,7 +34,7 @@ public class PaymentReadCacheService {
   @Value("${payment.read-cache.key-prefix:flash-ticket:dev:payment:client-read:v1:}")
   private String keyPrefix;
 
-  @Value("${payment.read-cache.payment-status-ttl:PT2S}")
+  @Value("${payment.read-cache.payment-status-ttl:PT10S}")
   private Duration paymentStatusTtl;
 
   @Value("${payment.read-cache.refund-list-ttl:PT10S}")
