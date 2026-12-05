@@ -14,6 +14,15 @@ public interface EventSalesMetadataRepository extends Repository<EventSalesMetad
   @Lock(LockModeType.PESSIMISTIC_READ)
   Optional<EventSalesMetadata> findForBookingByEventId(UUID eventId);
 
+  // Chỉ khóa metadata; order vẫn được đọc lại sau khi lấy WRITE lock riêng.
+  @Lock(LockModeType.PESSIMISTIC_READ)
+  @Query(
+      """
+      select s from EventSalesMetadata s
+      where s.eventId = (select o.eventId from Order o where o.id = :orderId)
+      """)
+  Optional<EventSalesMetadata> findForProcessingByOrderId(@Param("orderId") UUID orderId);
+
   // Chỉ khóa metadata; order được khóa sau để giữ thứ tự khóa giữa các luồng.
   @Lock(LockModeType.PESSIMISTIC_READ)
   @Query(

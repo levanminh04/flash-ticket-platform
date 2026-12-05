@@ -442,12 +442,14 @@ public class OrderServiceImpl implements OrderService {
   public void cancelOrderForEventCancellation(UUID orderId) {
     if (orderId == null) throw new BusinessException(ErrorCode.INVALID_REQUEST);
     orderRepository.configureTransactionLockTimeout(reservationLockTimeout);
-    var eventId = orderRepository.findEventIdById(orderId).orElse(null);
-    if (eventId == null) return;
     var storedSnapshot =
-        eventSalesMetadataRepository
-            .findForBookingByEventId(eventId)
-            .orElseThrow(() -> new BusinessException(ErrorCode.CONFIG_NOT_READY));
+        eventSalesMetadataRepository.findForProcessingByOrderId(orderId).orElse(null);
+    if (storedSnapshot == null) {
+      // Order đã mất thì không còn việc; thiếu metadata của order còn tồn tại vẫn là lỗi.
+      if (orderRepository.findEventIdById(orderId).isEmpty()) return;
+      throw new BusinessException(ErrorCode.CONFIG_NOT_READY);
+    }
+    var eventId = storedSnapshot.getEventId();
     if (storedSnapshot.getEventStatus() != EventState.CANCELLED) return;
     var lockedOrder = orderRepository.findLockedById(orderId).orElse(null);
     if (lockedOrder == null
@@ -709,14 +711,18 @@ public class OrderServiceImpl implements OrderService {
       throw new BusinessException(ErrorCode.UNAUTHENTICATED);
     if (orderId == null) throw new BusinessException(ErrorCode.INVALID_REQUEST);
     orderRepository.configureTransactionLockTimeout(reservationLockTimeout);
-    var eventId =
-        orderRepository
-            .findEventIdByIdAndBuyerSubject(orderId, buyerSubject)
-            .orElseThrow(() -> new BusinessException(ErrorCode.ORDER_NOT_FOUND));
     var storedSnapshot =
         eventSalesMetadataRepository
-            .findForBookingByEventId(eventId)
-            .orElseThrow(() -> new BusinessException(ErrorCode.CONFIG_NOT_READY));
+            .findForPurchaseByOrderIdAndBuyerSubject(orderId, buyerSubject)
+            .orElse(null);
+    if (storedSnapshot == null) {
+      // Chỉ nhánh lỗi cần lookup riêng để phân biệt sai buyer/order với thiếu metadata.
+      orderRepository
+          .findEventIdByIdAndBuyerSubject(orderId, buyerSubject)
+          .orElseThrow(() -> new BusinessException(ErrorCode.ORDER_NOT_FOUND));
+      throw new BusinessException(ErrorCode.CONFIG_NOT_READY);
+    }
+    var eventId = storedSnapshot.getEventId();
     var lockedOrder =
         orderRepository
             .findLockedByIdAndBuyerSubject(orderId, buyerSubject)
@@ -813,12 +819,14 @@ public class OrderServiceImpl implements OrderService {
   public void expireOrder(UUID orderId) {
     if (orderId == null) throw new BusinessException(ErrorCode.INVALID_REQUEST);
     orderRepository.configureTransactionLockTimeout(reservationLockTimeout);
-    var eventId = orderRepository.findEventIdById(orderId).orElse(null);
-    if (eventId == null) return;
     var storedSnapshot =
-        eventSalesMetadataRepository
-            .findForBookingByEventId(eventId)
-            .orElseThrow(() -> new BusinessException(ErrorCode.CONFIG_NOT_READY));
+        eventSalesMetadataRepository.findForProcessingByOrderId(orderId).orElse(null);
+    if (storedSnapshot == null) {
+      // Order đã mất thì không còn việc; thiếu metadata của order còn tồn tại vẫn là lỗi.
+      if (orderRepository.findEventIdById(orderId).isEmpty()) return;
+      throw new BusinessException(ErrorCode.CONFIG_NOT_READY);
+    }
+    var eventId = storedSnapshot.getEventId();
     var lockedOrder = orderRepository.findLockedById(orderId).orElse(null);
     // Payment có thể đã commit trong lúc worker chờ khóa order.
     if (lockedOrder == null || lockedOrder.getLifecycleState() != OrderState.PENDING_PAYMENT)
@@ -915,14 +923,11 @@ public class OrderServiceImpl implements OrderService {
       throw new BusinessException(ErrorCode.INVALID_MESSAGE);
     String payloadHash = calculateIssuanceResultHash(message);
     orderRepository.configureTransactionLockTimeout(reservationLockTimeout);
-    UUID eventId =
-        orderRepository
-            .findEventIdById(message.data().orderId())
-            .orElseThrow(() -> new BusinessException(ErrorCode.ISSUANCE_RESULT_NOT_READY));
     var storedSnapshot =
         eventSalesMetadataRepository
-            .findForBookingByEventId(eventId)
+            .findForProcessingByOrderId(message.data().orderId())
             .orElseThrow(() -> new BusinessException(ErrorCode.ISSUANCE_RESULT_NOT_READY));
+    UUID eventId = storedSnapshot.getEventId();
     var lockedOrder =
         orderRepository
             .findLockedById(message.data().orderId())
@@ -1293,14 +1298,11 @@ public class OrderServiceImpl implements OrderService {
       throw new BusinessException(ErrorCode.INVALID_MESSAGE);
     String payloadHash = calculateAcceptPaymentHash(message);
     orderRepository.configureTransactionLockTimeout(reservationLockTimeout);
-    UUID eventId =
-        orderRepository
-            .findEventIdById(message.data().orderId())
-            .orElseThrow(() -> new BusinessException(ErrorCode.CONFIG_NOT_READY));
     var storedSnapshot =
         eventSalesMetadataRepository
-            .findForBookingByEventId(eventId)
+            .findForProcessingByOrderId(message.data().orderId())
             .orElseThrow(() -> new BusinessException(ErrorCode.CONFIG_NOT_READY));
+    UUID eventId = storedSnapshot.getEventId();
     var lockedOrder =
         orderRepository
             .findLockedById(message.data().orderId())
@@ -1945,6 +1947,11 @@ public class OrderServiceImpl implements OrderService {
     replay = findReplayedOrder(requestId, requestHash);
     if (replay.isPresent()) return replay.get();
 
+    // Cold cache được nạp trước khi giữ WRITE lock buyer limit và inventory.
+    var cachedConfiguration =
+        salesConfigurationCacheService.getConfiguration(
+            request.getEventId(), snapshot.getSourceConfigVersion());
+
     PurchaseLimitId limitId = new PurchaseLimitId();
     limitId.setEventId(request.getEventId());
     limitId.setBuyerSubject(buyerSubject);
@@ -1991,9 +1998,6 @@ public class OrderServiceImpl implements OrderService {
         || !decisionAt.isBefore(snapshot.getSaleEndsAt()))
       throw new BusinessException(ErrorCode.EVENT_NOT_ON_SALE);
 
-    var cachedConfiguration =
-        salesConfigurationCacheService.getConfiguration(
-            request.getEventId(), snapshot.getSourceConfigVersion());
     Order order = new Order();
     order.setEventId(request.getEventId());
     order.setBuyerSubject(buyerSubject);

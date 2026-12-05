@@ -12,7 +12,8 @@ import org.springframework.data.repository.query.Param;
 
 public interface CacheInvalidationJobRepository extends JpaRepository<CacheInvalidationJob, UUID> {
   @Query(
-      value = """
+      value =
+          """
       select j.* from booking_schema.tbl_cache_invalidation_jobs j
       where j.next_attempt_at <= :now
       order by j.next_attempt_at, j.created_at, j.id
@@ -20,10 +21,13 @@ public interface CacheInvalidationJobRepository extends JpaRepository<CacheInval
       for update of j skip locked
       """,
       nativeQuery = true)
-  List<CacheInvalidationJob> findDueForUpdate(
-      @Param("now") Instant now, @Param("limit") int limit);
+  List<CacheInvalidationJob> findDueForUpdate(@Param("now") Instant now, @Param("limit") int limit);
 
   @Lock(LockModeType.PESSIMISTIC_WRITE)
   @Query("select j from CacheInvalidationJob j where j.id = :id")
   Optional<CacheInvalidationJob> findLockedById(@Param("id") UUID id);
+
+  @Lock(LockModeType.PESSIMISTIC_WRITE)
+  @Query("select j from CacheInvalidationJob j where j.id in :ids order by j.id")
+  List<CacheInvalidationJob> findLockedByIdInOrderByIdAsc(@Param("ids") List<UUID> ids);
 }
