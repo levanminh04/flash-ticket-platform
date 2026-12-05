@@ -51,6 +51,15 @@ public class BookingOutboxWorker {
   @Value("${spring.rabbitmq.template.exchange:business.ex}")
   private String exchange;
 
+  @Value("${booking.outbox.idle-backoff-max:PT1S}")
+  private Duration outboxIdleMax = Duration.ofSeconds(1);
+
+  @Value("${booking.outbox.error-cooldown:PT1S}")
+  private Duration outboxErrorCooldown = Duration.ofSeconds(1);
+
+  private long nextPollAtNanos;
+  private int emptyPollStep;
+
   @Scheduled(fixedDelayString = "${booking.outbox.poll-interval:PT2S}")
   public void publishDueBookingMessages() {
     if (batchSize < 1
@@ -64,14 +73,37 @@ public class BookingOutboxWorker {
         || confirmTimeout.isZero()
         || claimLease.compareTo(confirmTimeout) <= 0)
       throw new IllegalArgumentException("Invalid outbox configuration");
+    if (outboxIdleMax.compareTo(Duration.ofMillis(100)) < 0
+        || outboxErrorCooldown.compareTo(Duration.ofSeconds(1)) < 0)
+      throw new IllegalArgumentException("Invalid outbox backoff configuration");
     if (Thread.currentThread().isInterrupted()) return;
+    if (emptyPollStep != 0 && System.nanoTime() - nextPollAtNanos < 0) return;
     long startedAt = System.nanoTime();
     long leaseNanos = claimLease.toNanos();
     long timeoutNanos = confirmTimeout.toNanos();
     // Claim qua proxy đã commit lease/attempt trước khi chạm broker.
-    var claimedMessages =
-        messagingService.claimBookingMessages(
+    java.util.List<com.flashticket.booking_service.entity.OutboxMessage> claimedMessages;
+    try {
+      claimedMessages = messagingService.claimBookingMessages(
             Math.min(100, Math.min(batchSize, waveSize)), claimLease);
+    } catch (RuntimeException databaseFailure) {
+      emptyPollStep = -1;
+      nextPollAtNanos = System.nanoTime() + outboxErrorCooldown.toNanos();
+      throw databaseFailure;
+    }
+    if (claimedMessages.isEmpty()) {
+      emptyPollStep = Math.min(4, Math.max(0, emptyPollStep) + 1);
+      long delayMillis = switch (emptyPollStep) {
+        case 1 -> 100L;
+        case 2 -> 250L;
+        case 3 -> 500L;
+        default -> 1000L;
+      };
+      nextPollAtNanos = System.nanoTime()
+          + Math.min(Duration.ofMillis(delayMillis).toNanos(), outboxIdleMax.toNanos());
+      return;
+    }
+    emptyPollStep = 0;
     var correlations = new ArrayList<CorrelationData>(claimedMessages.size());
     long[] deadlines = new long[claimedMessages.size()];
     ErrorCode[] failures = new ErrorCode[claimedMessages.size()];

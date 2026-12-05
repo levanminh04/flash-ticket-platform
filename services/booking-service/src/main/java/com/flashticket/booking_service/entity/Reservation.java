@@ -12,7 +12,10 @@ import lombok.NoArgsConstructor;
 import lombok.Setter;
 
 @Entity
-@Table(name = "tbl_reservations", schema = "booking_schema")
+@Table(
+    name = "tbl_reservations",
+    schema = "booking_schema",
+    indexes = @Index(name = "reservations_event_state_order_idx", columnList = "event_id,state,order_id"))
 @Getter
 @Setter
 @NoArgsConstructor

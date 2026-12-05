@@ -48,6 +48,8 @@ booking:
     poll-interval: PT5S
     batch-size: 20
   outbox:
+    idle-backoff-max: ${BOOKING_OUTBOX_IDLE_BACKOFF_MAX:PT1S}
+    error-cooldown: ${BOOKING_OUTBOX_ERROR_COOLDOWN:PT1S}
     enabled: true
     poll-interval: ${BOOKING_OUTBOX_POLL_INTERVAL:PT2S}
     batch-size: ${BOOKING_OUTBOX_BATCH_SIZE:20}

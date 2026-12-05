@@ -8,7 +8,6 @@ import java.util.UUID;
 import lombok.RequiredArgsConstructor;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
-import org.springframework.data.domain.PageRequest;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
@@ -38,7 +37,7 @@ public class CacheInvalidationOutbox {
 
   @Transactional
   public CacheInvalidationJob claimNextJob() {
-    var dueJobs = repository.findDueForUpdate(Instant.now(), PageRequest.of(0, 1));
+    var dueJobs = repository.findDueForUpdate(Instant.now(), 1);
     if (dueJobs.isEmpty()) return null;
     var lockedJob = dueJobs.getFirst();
     var now = Instant.now();
