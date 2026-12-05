@@ -3,6 +3,9 @@ package com.flashticket.payment_service.cache;
 import com.flashticket.payment_service.redis.service.RedisService;
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
+import java.time.Duration;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -34,10 +37,22 @@ public class CacheInvalidationWorker {
   @Value("${cache.invalidation-outbox.batch-size:20}")
   private int batchSize;
 
+  @Value("${cache.invalidation-outbox.claim-lease:PT30S}")
+  private Duration claimLease;
+
+  @Value("${spring.data.redis.timeout:PT0.2S}")
+  private Duration redisCommandTimeout;
+
   @PostConstruct
   public void validateConfiguration() {
     if (batchSize <= 0) {
       throw new IllegalArgumentException("cache.invalidation-outbox.batch-size must be positive");
+    }
+    if (!claimLease.isPositive()
+        || !redisCommandTimeout.isPositive()
+        || redisCommandTimeout.compareTo(claimLease.dividedBy(2)) >= 0) {
+      throw new IllegalArgumentException(
+          "Redis command timeout must be positive and below half the claim lease");
     }
   }
 
@@ -62,53 +77,79 @@ public class CacheInvalidationWorker {
   }
 
   private void processDueInvalidations() {
-    for (int processed = 0; processed < batchSize; processed++) {
+    if (Thread.currentThread().isInterrupted()) return;
+    long startedAt = System.nanoTime();
+    // Trừ timeout thay vì cộng elapsed để tránh tràn phép cộng thời gian.
+    long latestCommandStart = claimLease.dividedBy(2).minus(redisCommandTimeout).toNanos();
+    List<CacheInvalidationJob> claimedJobs;
+    try {
+      // Proxy commit lease của cả nhóm trước Redis; không giữ connection khi SET.
+      claimedJobs = outbox.claimJobs(Math.min(batchSize, 20));
+    } catch (RuntimeException exception) {
+      log.warn(
+          "Cache invalidation operation=claim errorType={}", exception.getClass().getSimpleName());
+      return;
+    }
+    if (claimedJobs.isEmpty()) return;
+    var completedAttempts = new LinkedHashMap<UUID, Integer>();
+    var failedJobs = new LinkedHashMap<UUID, String>();
+    boolean budgetExhausted = false;
+    for (var claimedJob : claimedJobs) {
       if (Thread.currentThread().isInterrupted()) return;
-      UUID jobId = null;
-      int claimedAttempt = 0;
-      try {
-        // Gọi proxy: claim commit/cleanup xong mới bắt đầu Redis trên thread không TX.
-        var claimedJob = outbox.claimNextJob();
-        if (claimedJob == null) return;
-        jobId = claimedJob.getId();
-        claimedAttempt = claimedJob.getAttempts();
-        String errorCode = null;
-        for (String generationKey : claimedJob.getGenerationKeys()) {
-          if (Thread.currentThread().isInterrupted()) return;
-          try {
-            // Retry luôn sinh token mới, không hồi sinh namespace đã có payload cũ.
-            redisService.set(generationKey, UUID.randomUUID().toString());
-          } catch (DataAccessException exception) {
-            errorCode = "REDIS_UNAVAILABLE";
-            log.warn(
-                "Cache invalidation jobId={} attempt={} errorCode={} errorType={}",
-                jobId,
-                claimedAttempt,
-                errorCode,
-                exception.getClass().getSimpleName());
-          } catch (RuntimeException exception) {
-            errorCode = "CACHE_INVALIDATION_FAILED";
-            log.warn(
-                "Cache invalidation jobId={} attempt={} errorCode={} errorType={}",
-                jobId,
-                claimedAttempt,
-                errorCode,
-                exception.getClass().getSimpleName());
-          }
-        }
+      String errorCode = null;
+      for (String generationKey : claimedJob.getGenerationKeys()) {
         if (Thread.currentThread().isInterrupted()) return;
-        if (errorCode == null) {
-          outbox.completeJob(jobId, claimedAttempt);
-        } else {
-          // Một target lỗi vẫn thử target còn lại; giữ cả job để retry toàn bộ.
-          outbox.rescheduleJob(jobId, claimedAttempt, errorCode);
+        if (System.nanoTime() - startedAt >= latestCommandStart) {
+          budgetExhausted = true;
+          break;
         }
+        try {
+          // Retry luôn đổi token; không hồi sinh namespace có payload cũ.
+          redisService.set(generationKey, UUID.randomUUID().toString());
+        } catch (DataAccessException exception) {
+          errorCode = "REDIS_UNAVAILABLE";
+          log.warn(
+              "Cache invalidation jobId={} attempt={} errorCode={} errorType={}",
+              claimedJob.getId(),
+              claimedJob.getAttempts(),
+              errorCode,
+              exception.getClass().getSimpleName());
+        } catch (RuntimeException exception) {
+          errorCode = "CACHE_INVALIDATION_FAILED";
+          log.warn(
+              "Cache invalidation jobId={} attempt={} errorCode={} errorType={}",
+              claimedJob.getId(),
+              claimedJob.getAttempts(),
+              errorCode,
+              exception.getClass().getSimpleName());
+        }
+      }
+      // Job dở dang giữ lease để retry đủ targets, không được complete.
+      if (budgetExhausted) break;
+      if (errorCode == null) completedAttempts.put(claimedJob.getId(), claimedJob.getAttempts());
+      else failedJobs.put(claimedJob.getId(), errorCode);
+    }
+    if (Thread.currentThread().isInterrupted()) return;
+    try {
+      if (!completedAttempts.isEmpty()) outbox.completeJobs(completedAttempts);
+    } catch (RuntimeException exception) {
+      // Finalize lỗi rollback cả nhóm; để lease phục hồi, không gán lỗi cho Redis.
+      log.warn(
+          "Cache invalidation operation=complete errorType={}",
+          exception.getClass().getSimpleName());
+      return;
+    }
+    for (var claimedJob : claimedJobs) {
+      if (Thread.currentThread().isInterrupted()) return;
+      var errorCode = failedJobs.get(claimedJob.getId());
+      if (errorCode == null) continue;
+      try {
+        outbox.rescheduleJob(claimedJob.getId(), claimedJob.getAttempts(), errorCode);
       } catch (RuntimeException exception) {
-        // DB claim/finalize lỗi: không báo success, không retry trong TX lỗi; lease phục hồi.
         log.warn(
-            "Cache invalidation jobId={} attempt={} errorCode=CACHE_INVALIDATION_FAILED errorType={}",
-            jobId,
-            claimedAttempt,
+            "Cache invalidation operation=reschedule jobId={} attempt={} errorType={}",
+            claimedJob.getId(),
+            claimedJob.getAttempts(),
             exception.getClass().getSimpleName());
         return;
       }

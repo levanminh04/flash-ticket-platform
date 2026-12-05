@@ -15,6 +15,14 @@ public interface OrderPaymentSnapshotRepository extends JpaRepository<OrderPayme
   @Query("select s from OrderPaymentSnapshot s where s.orderId = :orderId")
   Optional<OrderPaymentSnapshot> findForUpdateByOrderId(@Param("orderId") UUID orderId);
 
+  @Lock(LockModeType.PESSIMISTIC_WRITE)
+  @Query(
+      """
+      select s from OrderPaymentSnapshot s
+      where s.orderId = (select a.orderId from PaymentAttempt a where a.id = :attemptId)
+      """)
+  Optional<OrderPaymentSnapshot> findForUpdateByAttemptId(@Param("attemptId") UUID attemptId);
+
   @Query("select s.eventId from OrderPaymentSnapshot s where s.orderId = :orderId")
   Optional<UUID> findEventIdByOrderId(@Param("orderId") UUID orderId);
 

@@ -91,8 +91,9 @@ public class PaymentWorker {
     // Một claim TX commit trước mọi send; không drain nhiều wave trong một invocation.
     java.util.List<com.flashticket.payment_service.entity.OutboxMessage> claimedMessages;
     try {
-      claimedMessages = messaging.claimOutbox(
-            now, now.plus(lease), Math.min(100, Math.min(outboxPublishBatchSize, waveSize)));
+      claimedMessages =
+          messaging.claimOutbox(
+              now, now.plus(lease), Math.min(100, Math.min(outboxPublishBatchSize, waveSize)));
     } catch (RuntimeException databaseFailure) {
       emptyPollStep = -1;
       nextPollAtNanos = System.nanoTime() + outboxErrorCooldown.toNanos();
@@ -100,14 +101,16 @@ public class PaymentWorker {
     }
     if (claimedMessages.isEmpty()) {
       emptyPollStep = Math.min(4, Math.max(0, emptyPollStep) + 1);
-      long delayMillis = switch (emptyPollStep) {
-        case 1 -> 100L;
-        case 2 -> 250L;
-        case 3 -> 500L;
-        default -> 1000L;
-      };
-      nextPollAtNanos = System.nanoTime()
-          + Math.min(Duration.ofMillis(delayMillis).toNanos(), outboxIdleMax.toNanos());
+      long delayMillis =
+          switch (emptyPollStep) {
+            case 1 -> 100L;
+            case 2 -> 250L;
+            case 3 -> 500L;
+            default -> 1000L;
+          };
+      nextPollAtNanos =
+          System.nanoTime()
+              + Math.min(Duration.ofMillis(delayMillis).toNanos(), outboxIdleMax.toNanos());
       return;
     }
     emptyPollStep = 0;
@@ -160,22 +163,34 @@ public class PaymentWorker {
         resolved[index] = true;
       }
     }
+    var acknowledgedAttempts = new java.util.LinkedHashMap<java.util.UUID, Integer>();
     for (int index = 0; index < claimedMessages.size(); index++) {
-      if (!resolved[index]) continue;
+      if (!resolved[index] || failed[index]) continue;
+      var storedMessage = claimedMessages.get(index);
+      acknowledgedAttempts.put(storedMessage.getMessageId(), storedMessage.getAttempts());
+    }
+    if (!acknowledgedAttempts.isEmpty()) {
+      try {
+        messaging.markPublishedBatch(acknowledgedAttempts, Instant.now());
+      } catch (RuntimeException databaseFailure) {
+        // ACK đã nhận nhưng finalize rollback: giữ lease để phát lại cùng message ID.
+        log.warn(
+            "Payment outbox batch completion failed count={} exceptionType={}",
+            acknowledgedAttempts.size(),
+            databaseFailure.getClass().getSimpleName());
+      }
+    }
+    for (int index = 0; index < claimedMessages.size(); index++) {
+      if (!resolved[index] || !failed[index]) continue;
       var storedMessage = claimedMessages.get(index);
       try {
-        if (!failed[index])
-          messaging.markPublished(
-              storedMessage.getMessageId(), storedMessage.getAttempts(), Instant.now());
-        else
-          messaging.rescheduleOutbox(
-              storedMessage.getMessageId(),
-              storedMessage.getAttempts(),
-              Instant.now()
-                  .plusSeconds(Math.min(300, 1L << Math.min(8, storedMessage.getAttempts()))),
-              "BROKER_DELIVERY_UNCONFIRMED");
+        messaging.rescheduleOutbox(
+            storedMessage.getMessageId(),
+            storedMessage.getAttempts(),
+            Instant.now()
+                .plusSeconds(Math.min(300, 1L << Math.min(8, storedMessage.getAttempts()))),
+            "BROKER_DELIVERY_UNCONFIRMED");
       } catch (RuntimeException databaseFailure) {
-        // DB completion lỗi vẫn giữ pending/lease; không ghi lại thành broker failure.
         log.warn(
             "Payment outbox completion failed messageId={} exceptionType={}",
             storedMessage.getMessageId(),

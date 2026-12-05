@@ -9,6 +9,7 @@ import com.flashticket.payment_service.repository.OutboxMessageRepository;
 import com.flashticket.payment_service.service.MessagingService;
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
@@ -70,6 +71,24 @@ public class MessagingServiceImpl implements MessagingService {
     message.setPublishedAt(publishedAt);
     message.setLastErrorCode(null);
     outboxMessageRepository.save(message);
+  }
+
+  @Override
+  @Transactional(propagation = Propagation.REQUIRES_NEW)
+  public void markPublishedBatch(Map<UUID, Integer> claimedAttempts, Instant publishedAt) {
+    if (claimedAttempts.isEmpty()) return;
+    var lockedMessages =
+        outboxMessageRepository.findForUpdateByMessageIdInOrderByMessageIdAsc(
+            List.copyOf(claimedAttempts.keySet()));
+    for (var lockedMessage : lockedMessages) {
+      // ACK của worker cũ không được hoàn tất message đã được claim lại.
+      if (lockedMessage.getPublishedAt() != null
+          || !Integer.valueOf(lockedMessage.getAttempts())
+              .equals(claimedAttempts.get(lockedMessage.getMessageId()))) continue;
+      lockedMessage.setPublishedAt(publishedAt);
+      lockedMessage.setLastErrorCode(null);
+    }
+    // Entity đang managed; dirty checking ghi cả nhóm trong cùng transaction.
   }
 
   @Override
