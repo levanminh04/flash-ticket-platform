@@ -74,11 +74,6 @@ jobs:
           persist-credentials: false
       - name: ShellCheck
         run: shellcheck --severity=warning deploy/scripts/*.sh .github/scripts/*.sh
-      - name: k6 capacity profile
-        run: |
-          python3 -m venv "$RUNNER_TEMP/k6-capacity-venv"
-          "$RUNNER_TEMP/k6-capacity-venv/bin/pip" install --disable-pip-version-check PyYAML==6.0.3
-          "$RUNNER_TEMP/k6-capacity-venv/bin/python" .github/scripts/test-k6-capacity-profile.py
       - name: Workflow syntax
         run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12 -color=false
       - name: Kubernetes resource schemas

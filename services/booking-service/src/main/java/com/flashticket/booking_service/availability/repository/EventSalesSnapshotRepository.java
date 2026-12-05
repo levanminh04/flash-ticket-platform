@@ -19,6 +19,25 @@ public interface EventSalesSnapshotRepository extends JpaRepository<EventSalesSn
   Optional<Object> findConfigurationByEventIdAndSourceConfigVersion(
       @Param("eventId") UUID eventId, @Param("sourceConfigVersion") Long sourceConfigVersion);
 
+  // JSON text hẹp để Jackson map DTO, không hydrate hoặc truyền cả seat map.
+  @Query(
+      value =
+          """
+          select cast(jsonb_build_object(
+              'eventId', s.configuration_snapshot -> 'eventId',
+              'sourceConfigVersion', s.configuration_snapshot -> 'sourceConfigVersion',
+              'mode', s.configuration_snapshot -> 'mode',
+              'eventTitle', s.configuration_snapshot -> 'eventTitle',
+              'eventStartsAt', s.configuration_snapshot -> 'eventStartsAt',
+              'eventEndsAt', s.configuration_snapshot -> 'eventEndsAt',
+              'venueName', s.configuration_snapshot -> 'venueName') as text)
+          from booking_schema.tbl_event_sales_snapshots s
+          where s.event_id = :eventId and s.source_config_version = :sourceConfigVersion
+          """,
+      nativeQuery = true)
+  Optional<String> findPurchaseDetailsJsonByEventIdAndSourceConfigVersion(
+      @Param("eventId") UUID eventId, @Param("sourceConfigVersion") Long sourceConfigVersion);
+
   @Query(
       value =
           """

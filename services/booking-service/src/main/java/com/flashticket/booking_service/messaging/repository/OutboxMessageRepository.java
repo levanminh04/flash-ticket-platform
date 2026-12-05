@@ -42,5 +42,10 @@ public interface OutboxMessageRepository extends JpaRepository<OutboxMessage, UU
       @Param("dueAt") Instant dueAt, @Param("limit") int limit);
 
   @Lock(LockModeType.PESSIMISTIC_WRITE)
+  @Query("select m from OutboxMessage m where m.messageId in :messageIds order by m.messageId")
+  List<OutboxMessage> findLockedByMessageIdInOrderByMessageIdAsc(
+      @Param("messageIds") List<UUID> messageIds);
+
+  @Lock(LockModeType.PESSIMISTIC_WRITE)
   Optional<OutboxMessage> findLockedByMessageId(UUID messageId);
 }

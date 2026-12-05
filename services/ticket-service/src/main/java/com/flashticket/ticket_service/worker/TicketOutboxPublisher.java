@@ -34,6 +34,15 @@ public final class TicketOutboxPublisher {
   @Value("${ticket.outbox.wave-size:16}")
   private int waveSize = 16;
 
+  @Value("${ticket.outbox.idle-backoff-max:PT1S}")
+  private Duration idleBackoffMax = Duration.ofSeconds(1);
+
+  @Value("${ticket.outbox.error-cooldown:PT1S}")
+  private Duration errorCooldown = Duration.ofSeconds(1);
+
+  private long nextPollAtNanos;
+  private int emptyPollStep;
+
   private record Pending(
       UUID id,
       UUID aggregate,
@@ -74,11 +83,37 @@ public final class TicketOutboxPublisher {
   public int publishBatch(int batch) {
     if (batch < 1 || waveSize < 1 || waveSize > 32)
       throw new IllegalArgumentException("Invalid outbox batch");
+    if (idleBackoffMax.compareTo(Duration.ofMillis(100)) < 0
+        || errorCooldown.compareTo(Duration.ofSeconds(1)) < 0)
+      throw new IllegalArgumentException("Invalid outbox backoff configuration");
     if (Thread.currentThread().isInterrupted()) return 0;
+    if (emptyPollStep != 0 && System.nanoTime() - nextPollAtNanos < 0) return 0;
     long startedAt = System.nanoTime();
     long timeoutNanos = confirmTimeout.toNanos();
     long leaseNanos = lease.toNanos();
-    var messages = claimBatch(Math.min(100, Math.min(batch, waveSize)));
+    List<Pending> messages;
+    try {
+      messages = claimBatch(Math.min(100, Math.min(batch, waveSize)));
+    } catch (RuntimeException databaseFailure) {
+      emptyPollStep = -1;
+      nextPollAtNanos = System.nanoTime() + errorCooldown.toNanos();
+      throw databaseFailure;
+    }
+    if (messages.isEmpty()) {
+      emptyPollStep = Math.min(4, Math.max(0, emptyPollStep) + 1);
+      long delayMillis =
+          switch (emptyPollStep) {
+            case 1 -> 100L;
+            case 2 -> 250L;
+            case 3 -> 500L;
+            default -> 1000L;
+          };
+      nextPollAtNanos =
+          System.nanoTime()
+              + Math.min(Duration.ofMillis(delayMillis).toNanos(), idleBackoffMax.toNanos());
+      return 0;
+    }
+    emptyPollStep = 0;
     var correlations = new ArrayList<CorrelationData>(messages.size());
     long[] deadlines = new long[messages.size()];
     String[] failures = new String[messages.size()];
@@ -148,25 +183,38 @@ public final class TicketOutboxPublisher {
         resolved[index] = true;
       }
     }
-    int published = 0;
+    var acknowledgedMessages = new ArrayList<Pending>();
     for (int index = 0; index < messages.size(); index++) {
-      if (!resolved[index]) continue;
+      if (resolved[index] && failures[index] == null) acknowledgedMessages.add(messages.get(index));
+    }
+    int published = 0;
+    if (!acknowledgedMessages.isEmpty()) {
+      try {
+        published = completePublished(acknowledgedMessages);
+      } catch (RuntimeException databaseFailure) {
+        emptyPollStep = -1;
+        nextPollAtNanos = System.nanoTime() + errorCooldown.toNanos();
+        // ACK đã nhận nhưng nhóm finalize rollback; lease giữ nghĩa vụ phát lại cùng message ID.
+        org.slf4j.LoggerFactory.getLogger(TicketOutboxPublisher.class)
+            .warn(
+                "Ticket outbox batch completion failed count={} exceptionType={}",
+                acknowledgedMessages.size(),
+                databaseFailure.getClass().getSimpleName());
+      }
+    }
+    for (int index = 0; index < messages.size(); index++) {
+      if (!resolved[index] || failures[index] == null) continue;
       var message = messages.get(index);
       try {
-        if (failures[index] == null)
-          published +=
-              jdbc.update(
-                  "UPDATE ticket_schema.tbl_outbox_messages SET published_at=clock_timestamp(),last_error_code=NULL WHERE message_id=? AND attempts=? AND published_at IS NULL",
-                  message.id(),
-                  message.attempt());
-        else
-          jdbc.update(
-              "UPDATE ticket_schema.tbl_outbox_messages SET last_error_code=?,next_attempt_at=clock_timestamp()+(? * interval '1 millisecond') WHERE message_id=? AND attempts=? AND published_at IS NULL",
-              failures[index],
-              retryMillis(message.attempt()),
-              message.id(),
-              message.attempt());
+        jdbc.update(
+            "UPDATE ticket_schema.tbl_outbox_messages SET last_error_code=?,next_attempt_at=clock_timestamp()+(? * interval '1 millisecond') WHERE message_id=? AND attempts=? AND published_at IS NULL",
+            failures[index],
+            retryMillis(message.attempt()),
+            message.id(),
+            message.attempt());
       } catch (RuntimeException databaseFailure) {
+        emptyPollStep = -1;
+        nextPollAtNanos = System.nanoTime() + errorCooldown.toNanos();
         org.slf4j.LoggerFactory.getLogger(TicketOutboxPublisher.class)
             .warn(
                 "Ticket outbox completion failed messageId={} exceptionType={}",
@@ -197,14 +245,35 @@ public final class TicketOutboxPublisher {
                           r.getString("traceparent"),
                           Math.addExact(r.getInt("attempts"), 1)),
                   limit);
-          // Toàn wave nhận lease trong cùng transaction trước khi được gửi.
+          // Batch lease commit trước broker I/O; lỗi một UPDATE rollback cả nhóm claim.
+          var leaseUpdates = new ArrayList<Object[]>(rows.size());
           for (var message : rows)
-            jdbc.update(
+            leaseUpdates.add(new Object[] {message.attempt(), lease.toMillis(), message.id()});
+          if (!leaseUpdates.isEmpty())
+            jdbc.batchUpdate(
                 "UPDATE ticket_schema.tbl_outbox_messages SET attempts=?,next_attempt_at=clock_timestamp()+(? * interval '1 millisecond') WHERE message_id=?",
-                message.attempt(),
-                lease.toMillis(),
-                message.id());
+                leaseUpdates,
+                new int[] {java.sql.Types.INTEGER, java.sql.Types.BIGINT, java.sql.Types.OTHER});
           return rows;
+        });
+  }
+
+  private int completePublished(List<Pending> acknowledgedMessages) {
+    if (acknowledgedMessages.isEmpty()) return 0;
+    var orderedMessages = new ArrayList<>(acknowledgedMessages);
+    orderedMessages.sort(Comparator.comparing(Pending::id));
+    return transactions.execute(
+        status -> {
+          int published = 0;
+          for (var message : orderedMessages) {
+            // Đếm row thật sự cập nhật; stale attempt hoặc message đã published trả0.
+            published +=
+                jdbc.update(
+                    "UPDATE ticket_schema.tbl_outbox_messages SET published_at=clock_timestamp(),last_error_code=NULL WHERE message_id=? AND attempts=? AND published_at IS NULL",
+                    message.id(),
+                    message.attempt());
+          }
+          return published;
         });
   }
 

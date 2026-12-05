@@ -1,5 +1,6 @@
 package com.flashticket.ticket_service.qr;
 
+import jakarta.annotation.PostConstruct;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
@@ -9,6 +10,8 @@ import java.security.SecureRandom;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.HexFormat;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.UUID;
 import javax.crypto.Cipher;
 import javax.crypto.spec.GCMParameterSpec;
@@ -39,6 +42,7 @@ public final class QrTokens {
   private final Resource keyRingResource;
   private final String activeKeyVersion;
   private final SecureRandom random = new SecureRandom();
+  private Map<String, SecretKeySpec> keyRing = Map.of();
 
   public QrTokens(
       @Value("${ticket.qr.key-ring-location:}") Resource keyRingResource,
@@ -112,39 +116,49 @@ public final class QrTokens {
     }
   }
 
+  @PostConstruct
+  public void loadKeyRing() {
+    try {
+      require(activeKeyVersion != null && !activeKeyVersion.isBlank());
+      require(keyRingResource != null);
+      require("file".equals(keyRingResource.getURL().getProtocol()));
+      byte[] document;
+      try (var input = keyRingResource.getInputStream()) {
+        document = input.readNBytes(MAX_KEY_RING_BYTES + 1);
+      }
+      JsonNode ring;
+      try {
+        require(document.length > 0 && document.length <= MAX_KEY_RING_BYTES);
+        ring = JSON.readTree(document);
+      } finally {
+        Arrays.fill(document, (byte) 0);
+      }
+      require(ring != null && ring.isObject());
+      JsonNode keys = ring.get("keys");
+      require(keys != null && keys.isObject() && !keys.isEmpty());
+      var loadedKeys = new LinkedHashMap<String, SecretKeySpec>();
+      for (var entry : keys.properties()) {
+        require(!entry.getKey().isBlank() && entry.getValue().isString());
+        byte[] bytes = Base64.getDecoder().decode(entry.getValue().asString());
+        try {
+          require(bytes.length == TOKEN_BYTES);
+          loadedKeys.put(entry.getKey(), new SecretKeySpec(bytes, "AES"));
+        } finally {
+          Arrays.fill(bytes, (byte) 0);
+        }
+      }
+      require(loadedKeys.containsKey(activeKeyVersion));
+      // Cache sống theo pod; đổi Secret phải rollout và giữ key cũ còn được vé sử dụng.
+      keyRing = Map.copyOf(loadedKeys);
+    } catch (IOException | RuntimeException failure) {
+      // Không đưa nội dung file, key hoặc nguyên nhân chứa secret ra log khởi động.
+      throw new QrUnavailableException();
+    }
+  }
+
   private SecretKeySpec readKey(String requestedVersion) throws IOException {
     require(requestedVersion != null && !requestedVersion.isBlank());
-    if (keyRingResource == null) throw new QrUnavailableException();
-    require("file".equals(keyRingResource.getURL().getProtocol()));
-    byte[] document;
-    try (var input = keyRingResource.getInputStream()) {
-      document = input.readNBytes(MAX_KEY_RING_BYTES + 1);
-    }
-    require(document.length > 0 && document.length <= MAX_KEY_RING_BYTES);
-    JsonNode ring;
-    try {
-      ring = JSON.readTree(document);
-    } finally {
-      Arrays.fill(document, (byte) 0);
-    }
-    if (ring == null) throw new QrUnavailableException();
-    require(ring.isObject());
-    JsonNode keys = ring.get("keys");
-    if (keys == null) throw new QrUnavailableException();
-    require(keys.isObject() && !keys.isEmpty());
-    SecretKeySpec selected = null;
-    for (var entry : keys.properties()) {
-      require(!entry.getKey().isBlank() && entry.getValue().isString());
-      byte[] bytes = Base64.getDecoder().decode(entry.getValue().asString());
-      try {
-        require(bytes.length == TOKEN_BYTES);
-        if (entry.getKey().equals(requestedVersion)) {
-          selected = new SecretKeySpec(bytes, "AES");
-        }
-      } finally {
-        Arrays.fill(bytes, (byte) 0);
-      }
-    }
+    var selected = keyRing.get(requestedVersion);
     if (selected == null) throw new QrUnavailableException();
     return selected;
   }

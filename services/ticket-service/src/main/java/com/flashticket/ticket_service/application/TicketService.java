@@ -111,12 +111,13 @@ public class TicketService implements TicketOperations {
 
   public void access(Envelope<AccessConfiguration> message) {
     TicketContracts.validateAccess(message);
+    String envelopeHash = TicketContracts.hash(json, message);
     tx(
         () -> {
           var a = message.data();
           boolean created = ensureEvent(a);
           Access current = event(a.eventId(), true);
-          if (duplicate("ticket.access", message)) return null;
+          if (duplicate("ticket.access", message, envelopeHash)) return null;
           long version = TicketContracts.version(a.sourceConfigVersion());
           if (!current.state().equals("CANCELLED") && version > current.version())
             updateEvent(a, false);
@@ -136,21 +137,22 @@ public class TicketService implements TicketOperations {
                     Timestamp.from(a.eventEndsAt()));
             if (equal == null || equal != 1) throw conflict("SNAPSHOT_VERSION_CONFLICT");
           }
-          inbox("ticket.access", message, null);
+          inbox("ticket.access", message, null, envelopeHash);
           return null;
         });
   }
 
   public void cancel(Envelope<EventCancellation> message) {
     TicketContracts.validateCancellation(message);
+    String envelopeHash = TicketContracts.hash(json, message);
     tx(
         () -> {
           var a = message.data().access();
           ensureEvent(a);
           event(a.eventId(), true);
-          if (duplicate("ticket.cancellation", message)) return null;
+          if (duplicate("ticket.cancellation", message, envelopeHash)) return null;
           updateEvent(a, true);
-          inbox("ticket.cancellation", message, null);
+          inbox("ticket.cancellation", message, null, envelopeHash);
           return null;
         });
   }
@@ -200,15 +202,18 @@ public class TicketService implements TicketOperations {
 
   public void issue(Envelope<IssueTickets> message) {
     TicketContracts.validateIssue(message);
+    var command = message.data();
+    var purchase = command.purchase();
+    // Dữ liệu message bất biến; chuẩn bị hash/JSON trước khi mượn connection và lấy khóa.
+    String inputHash = TicketContracts.inputHash(json, command);
+    String envelopeHash = TicketContracts.hash(json, message);
+    String serializedPurchase = json.writeValueAsString(purchase);
     tx(
         () -> {
-          var command = message.data();
-          var purchase = command.purchase();
           Access access = event(purchase.eventId(), false);
           if (access == null) throw new TicketProblem(503, "ACCESS_CONFIGURATION_PENDING");
           serialize("issuance:" + command.orderId());
-          if (duplicate("ticket.issuance", message)) return null;
-          String inputHash = TicketContracts.inputHash(json, command);
+          if (duplicate("ticket.issuance", message, envelopeHash)) return null;
           Issuance issuance = issuance(command.orderId(), true);
           if (issuance != null && !issuance.hash().equals(inputHash))
             throw conflict("ISSUANCE_INPUT_CONFLICT");
@@ -222,10 +227,21 @@ public class TicketService implements TicketOperations {
                 purchase.buyerSubject(),
                 command.orderId().toString(),
                 purchase.customerEmail(),
-                json.writeValueAsString(purchase),
+                serializedPurchase,
                 inputHash,
                 TicketContracts.ticketCount(purchase));
-            issuance = issuance(command.orderId(), true);
+            // Các field đã INSERT tường minh; không đọc/decode lại row vừa tạo trong cùng TX.
+            issuance =
+                new Issuance(
+                    id,
+                    command.orderId(),
+                    purchase.eventId(),
+                    purchase.buyerSubject(),
+                    purchase.customerEmail(),
+                    "PENDING",
+                    inputHash,
+                    TicketContracts.ticketCount(purchase),
+                    purchase);
           }
           IssuanceResult result;
           if (issuance.state().equals("PENDING")) {
@@ -337,7 +353,7 @@ public class TicketService implements TicketOperations {
                     command.orderId(), command.chargeId(), issuance.id(), "FAILED", 0, code);
           }
           appendResult(message, result);
-          inbox("ticket.issuance", message, result);
+          inbox("ticket.issuance", message, result, envelopeHash);
           return null;
         });
   }
@@ -379,8 +395,7 @@ public class TicketService implements TicketOperations {
         input.traceparent());
   }
 
-  private boolean duplicate(String consumer, Object raw) {
-    var message = (Envelope<?>) raw;
+  private boolean duplicate(String consumer, Envelope<?> message, String incomingHash) {
     var hashes =
         jdbc.query(
             "SELECT payload_hash FROM ticket_schema.tbl_inbox_messages WHERE consumer_name=? AND message_id=?",
@@ -388,17 +403,16 @@ public class TicketService implements TicketOperations {
             consumer,
             message.messageId());
     if (hashes.isEmpty()) return false;
-    if (!hashes.getFirst().equals(TicketContracts.hash(json, message)))
-      throw conflict("MESSAGE_ID_CONFLICT");
+    if (!hashes.getFirst().equals(incomingHash)) throw conflict("MESSAGE_ID_CONFLICT");
     return true;
   }
 
-  private void inbox(String consumer, Envelope<?> message, Object response) {
+  private void inbox(String consumer, Envelope<?> message, Object response, String incomingHash) {
     jdbc.update(
         "INSERT INTO ticket_schema.tbl_inbox_messages(consumer_name,message_id,payload_hash,response_payload) VALUES(?,?,?,?::jsonb)",
         consumer,
         message.messageId(),
-        TicketContracts.hash(json, message),
+        incomingHash,
         response == null ? null : json.writeValueAsString(response));
   }
 
@@ -438,10 +452,9 @@ public class TicketService implements TicketOperations {
           var issuance = owned(order, actor, false);
           if (!issuance.state().equals("COMPLETED"))
             return new TicketList(issuance.state(), List.of());
-          verifyCounts(issuance);
           var tickets =
               jdbc.query(
-                  "SELECT * FROM ticket_schema.tbl_tickets WHERE issuance_id=? ORDER BY order_item_id,ordinal",
+                  "SELECT id,event_id,order_item_id,ordinal,display_snapshot,state FROM ticket_schema.tbl_tickets WHERE issuance_id=? ORDER BY order_item_id,ordinal",
                   (r, n) -> {
                     var display = json.readTree(r.getString("display_snapshot"));
                     return new TicketView(
@@ -456,6 +469,18 @@ public class TicketService implements TicketOperations {
                         r.getString("state"));
                   },
                   issuance.id());
+          var actualCounts = new HashMap<UUID, Long>();
+          for (var ticket : tickets) {
+            if (ticket.orderItemId() == null) throw new TicketProblem(503, "INCOMPLETE_ISSUANCE");
+            actualCounts.merge(ticket.orderItemId(), 1L, Long::sum);
+          }
+          for (var item : issuance.purchase().items()) {
+            Long count = actualCounts.remove(item.orderItemId());
+            if (count == null || count != item.quantity())
+              throw new TicketProblem(503, "INCOMPLETE_ISSUANCE");
+          }
+          if (!actualCounts.isEmpty() || tickets.size() != issuance.count())
+            throw new TicketProblem(503, "INCOMPLETE_ISSUANCE");
           return new TicketList("COMPLETED", tickets);
         });
   }

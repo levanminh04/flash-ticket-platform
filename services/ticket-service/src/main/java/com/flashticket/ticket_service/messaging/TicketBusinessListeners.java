@@ -31,7 +31,7 @@ public class TicketBusinessListeners {
       value = "EI_EXPOSE_REP2",
       justification = "Shares Spring-managed infrastructure; no dependency accessor is exposed.")
   public TicketBusinessListeners(JsonMapper json, TicketService tickets) {
-    this.json = json;
+    this.json = TicketContracts.createStrictMapper(json);
     this.tickets = tickets;
   }
 
@@ -65,7 +65,7 @@ public class TicketBusinessListeners {
       throws IOException {
     long tag = message.getMessageProperties().getDeliveryTag();
     try {
-      transaction.accept(TicketContracts.decode(json, message.getBody(), dataType));
+      transaction.accept(TicketContracts.decodeStrict(json, message.getBody(), dataType));
     } catch (InvalidContractException ex) {
       // Fixed diagnostic code: payload, broker headers and exception text stay inside the boundary.
       LOG.warn("Ticket business message rejected; code=INVALID_CONTRACT");

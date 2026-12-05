@@ -6,6 +6,7 @@ import com.flashticket.booking_service.messaging.service.MessagingService;
 import com.flashticket.booking_service.order.repository.OrderRepository;
 import java.time.Duration;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import lombok.RequiredArgsConstructor;
 import org.springframework.beans.factory.annotation.Value;
@@ -40,6 +41,27 @@ public class MessagingServiceImpl implements MessagingService {
       message.setNextAttemptAt(now.plus(lease));
     }
     return outboxMessageRepository.saveAll(messages);
+  }
+
+  @Override
+  @Transactional(propagation = Propagation.REQUIRES_NEW)
+  public void markBookingMessagesPublished(Map<UUID, Integer> claimedAttempts) {
+    if (claimedAttempts.isEmpty()) return;
+    orderRepository.configureTransactionLockTimeout(lockTimeout);
+    var lockedMessages =
+        outboxMessageRepository.findLockedByMessageIdInOrderByMessageIdAsc(
+            List.copyOf(claimedAttempts.keySet()));
+    var publishedAt = orderRepository.currentDatabaseTime();
+    // Chỉ hoàn tất attempt đã ACK; nhóm rollback vẫn giữ lease để phục hồi.
+    for (var lockedMessage : lockedMessages) {
+      if (lockedMessage.getPublishedAt() == null
+          && lockedMessage
+              .getAttempts()
+              .equals(claimedAttempts.get(lockedMessage.getMessageId()))) {
+        lockedMessage.setPublishedAt(publishedAt);
+        lockedMessage.setLastErrorCode(null);
+      }
+    }
   }
 
   @Override

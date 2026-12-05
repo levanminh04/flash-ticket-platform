@@ -3,7 +3,11 @@ package com.flashticket.payment_service.entity;
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
 import jakarta.persistence.Id;
+import jakarta.persistence.Index;
+import jakarta.persistence.PostLoad;
+import jakarta.persistence.PostPersist;
 import jakarta.persistence.Table;
+import jakarta.persistence.Transient;
 import java.time.Instant;
 import java.util.UUID;
 import lombok.AccessLevel;
@@ -12,14 +16,44 @@ import lombok.NoArgsConstructor;
 import lombok.Setter;
 import org.hibernate.annotations.JdbcTypeCode;
 import org.hibernate.type.SqlTypes;
+import org.springframework.data.domain.Persistable;
 import tools.jackson.databind.JsonNode;
 
 @Entity
-@Table(name = "tbl_outbox_messages", schema = "payment_schema")
+@Table(
+    name = "tbl_outbox_messages",
+    schema = "payment_schema",
+    indexes =
+        @Index(
+            name = "outbox_aggregate_history_idx",
+            columnList = "aggregate_id,occurred_at DESC,message_id DESC"))
 @Getter
 @Setter
 @NoArgsConstructor(access = AccessLevel.PROTECTED)
-public class OutboxMessage {
+public class OutboxMessage implements Persistable<UUID> {
+
+  // ID được gán trước save; cờ này giúp Spring Data chọn persist cho entity mới.
+  @Transient
+  @Getter(AccessLevel.NONE)
+  @Setter(AccessLevel.NONE)
+  private boolean newEntity = true;
+
+  @Override
+  public boolean isNew() {
+    return newEntity;
+  }
+
+  @PostLoad
+  @PostPersist
+  void markNotNew() {
+    newEntity = false;
+  }
+
+  @Override
+  public UUID getId() {
+    return messageId;
+  }
+
   public static OutboxMessage pending(
       com.flashticket.payment_service.dto.common.Envelope<?> envelope, JsonNode payload) {
     var message = new OutboxMessage();

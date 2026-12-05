@@ -81,19 +81,31 @@ public class PaymentService {
     if (!request.orderId().equals(incomingPurchase.orderId()))
       throw new PaymentException(PaymentErrorCode.PURCHASE_SNAPSHOT_CONFLICT);
     String clientIp = resolveClientIp(request, httpRequest);
+    // Snapshot từ Booking đã cố định; hai hash dùng lại cả khi retry transaction.
+    String incomingHash = hashes.purchaseHash(incomingPurchase);
+    String requestHash =
+        hashes.requestHash(incomingPurchase.orderId(), PaymentProvider.VNPAY, buyerSubject);
     try {
       return paymentTransactionTemplate.execute(
-          status -> savePaymentAttempt(incomingPurchase, buyerSubject, requestKey, clientIp));
+          status ->
+              savePaymentAttempt(
+                  incomingPurchase, buyerSubject, requestKey, clientIp, incomingHash, requestHash));
     } catch (DataIntegrityViolationException ex) {
       // Unique race: TX trước đã rollback; đọc bản thắng bằng TX hoàn toàn mới.
       return paymentTransactionTemplate.execute(
-          status -> savePaymentAttempt(incomingPurchase, buyerSubject, requestKey, clientIp));
+          status ->
+              savePaymentAttempt(
+                  incomingPurchase, buyerSubject, requestKey, clientIp, incomingHash, requestHash));
     }
   }
 
   private PaymentStart savePaymentAttempt(
-      PurchaseSnapshot incomingPurchase, String buyerSubject, UUID requestKey, String clientIp) {
-    String incomingHash = hashes.purchaseHash(incomingPurchase);
+      PurchaseSnapshot incomingPurchase,
+      String buyerSubject,
+      UUID requestKey,
+      String clientIp,
+      String incomingHash,
+      String requestHash) {
     if (!buyerSubject.equals(incomingPurchase.buyerSubject()))
       throw new PaymentException(PaymentErrorCode.RESOURCE_NOT_FOUND);
     if (!incomingPurchase.expiresAt().isAfter(Instant.now()))
@@ -101,6 +113,9 @@ public class PaymentService {
     if (!"VND".equals(incomingPurchase.currency()) || !"VND".equals(vnPayConfig.getCurrencyCode()))
       throw new PaymentException(PaymentErrorCode.PAYMENT_STATE_INVALID);
     var snapshot = snapshots.findForUpdateByOrderId(incomingPurchase.orderId()).orElse(null);
+    // Hạn thanh toán có thể đã hết trong lúc chờ khóa snapshot.
+    if (!incomingPurchase.expiresAt().isAfter(Instant.now()))
+      throw new PaymentException(PaymentErrorCode.PAYMENT_EXPIRED);
     if (snapshot == null) {
       snapshot =
           snapshots.save(snapshotMapper.toEntity(incomingPurchase, incomingHash, Instant.now()));
@@ -109,10 +124,12 @@ public class PaymentService {
     }
     if (confirmations.existsById(snapshot.getOrderId()))
       throw new PaymentException(PaymentErrorCode.PAYMENT_STATE_INVALID);
-    String requestHash =
-        hashes.requestHash(snapshot.getOrderId(), PaymentProvider.VNPAY, buyerSubject);
+    var startCandidates = attempts.findStartCandidates(snapshot.getOrderId(), requestKey);
     var storedAttempt =
-        attempts.findByOrderIdAndRequestKey(snapshot.getOrderId(), requestKey).orElse(null);
+        startCandidates.stream()
+            .filter(candidate -> requestKey.equals(candidate.getRequestKey()))
+            .findFirst()
+            .orElse(null);
     if (storedAttempt != null) {
       if (!requestHash.equals(storedAttempt.getRequestHash()))
         throw new PaymentException(PaymentErrorCode.IDEMPOTENCY_CONFLICT);
@@ -120,13 +137,16 @@ public class PaymentService {
         throw new PaymentException(PaymentErrorCode.PAYMENT_IN_PROGRESS);
       return starts.toDto(storedAttempt, incomingPurchase.expiresAt());
     }
-    if (attempts.existsByOrderIdAndFinishedAtIsNull(snapshot.getOrderId()))
+    if (startCandidates.stream().anyMatch(candidate -> candidate.getFinishedAt() == null))
       throw new PaymentException(PaymentErrorCode.PAYMENT_IN_PROGRESS);
     var latestAttempt =
         attempts.findFirstByOrderIdOrderByStartedAtDescIdDesc(snapshot.getOrderId());
     if (latestAttempt.isPresent()
         && latestAttempt.get().getState() == PaymentAttemptState.SUCCEEDED)
       throw new PaymentException(PaymentErrorCode.PAYMENT_STATE_INVALID);
+    // Chỉ tạo attempt mới nếu còn hạn sau các truy vấn và kiểm tra replay.
+    if (!incomingPurchase.expiresAt().isAfter(Instant.now()))
+      throw new PaymentException(PaymentErrorCode.PAYMENT_EXPIRED);
     var payment =
         PaymentAttempt.pending(
             UUID.randomUUID(),
@@ -160,14 +180,15 @@ public class PaymentService {
     } catch (IllegalArgumentException ex) {
       return "{\"RspCode\":\"01\",\"Message\":\"Order not found\"}";
     }
-    // Chỉ lấy ID trước lúc chờ khóa; không giữ version attempt cũ trong persistence context.
-    var observedOrderId = attempts.findOrderIdById(attemptId).orElse(null);
-    if (observedOrderId == null) return "{\"RspCode\":\"01\",\"Message\":\"Order not found\"}";
-    // Cùng thứ tự snapshot -> attempt -> Saga, tránh deadlock với start/decision.
-    var lockedSnapshot =
-        snapshots
-            .findForUpdateByOrderId(observedOrderId)
-            .orElseThrow(() -> new PaymentException(PaymentErrorCode.PAYMENT_NOT_READY));
+    // Khóa snapshot qua attempt ID, chưa nạp attempt trước lúc chờ khóa.
+    // Giữ thứ tự snapshot -> attempt -> Saga như start/decision.
+    var lockedSnapshot = snapshots.findForUpdateByAttemptId(attemptId).orElse(null);
+    if (lockedSnapshot == null) {
+      // Chỉ truy vấn thêm ở nhánh thiếu dữ liệu để giữ nguyên mã lỗi cũ.
+      if (attempts.findOrderIdById(attemptId).isEmpty())
+        return "{\"RspCode\":\"01\",\"Message\":\"Order not found\"}";
+      throw new PaymentException(PaymentErrorCode.PAYMENT_NOT_READY);
+    }
     var payment = attempts.findForUpdateById(attemptId).orElse(null);
     if (payment == null || !"VNPAY".equals(payment.getProvider()))
       return "{\"RspCode\":\"01\",\"Message\":\"Order not found\"}";
@@ -327,21 +348,18 @@ public class PaymentService {
   public PaymentView getPayment(UUID orderId, UUID requestId, String buyerSubject) {
     if (buyerSubject == null || buyerSubject.isBlank())
       throw new PaymentException(PaymentErrorCode.AUTHENTICATION_REQUIRED);
-    var access =
-        snapshots
-            .findAccessByOrderId(orderId)
-            .orElseThrow(() -> new PaymentException(PaymentErrorCode.PAYMENT_NOT_READY));
+    var accessRows =
+        snapshots.findLatestPaymentAccessByOrderId(
+            orderId, org.springframework.data.domain.PageRequest.of(0, 1));
+    if (accessRows.isEmpty()) throw new PaymentException(PaymentErrorCode.PAYMENT_NOT_READY);
+    var access = accessRows.getFirst();
     if (!buyerSubject.equals(access.getBuyerSubject()))
       throw new PaymentException(PaymentErrorCode.RESOURCE_NOT_FOUND);
     var request = requestId == null ? null : requestResult(orderId, requestId);
-    var latest =
-        attempts
-            .findFirstByOrderIdOrderByStartedAtDescIdDesc(orderId)
-            .map(a -> starts.toDto(a, access.getExpiresAt()))
-            .orElse(null);
+    var latest = access.getAttemptId() == null ? null : starts.toDto(access);
     return views.toDto(
         orderId,
-        confirmations.findChargeIdByOrderId(orderId).orElse(null),
+        access.getAcceptedChargeId(),
         latest,
         request,
         refunds.findAllByOrderIdOrderByCreatedAtAscIdAsc(orderId).stream()

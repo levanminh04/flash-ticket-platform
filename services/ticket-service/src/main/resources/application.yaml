@@ -41,6 +41,8 @@ cache:
     poll-interval: ${TICKET_CACHE_INVALIDATION_POLL_INTERVAL:PT0.2S}
     batch-size: ${TICKET_CACHE_INVALIDATION_BATCH_SIZE:20}
     claim-lease: ${TICKET_CACHE_INVALIDATION_CLAIM_LEASE:PT30S}
+    idle-backoff-max: ${TICKET_CACHE_INVALIDATION_IDLE_BACKOFF_MAX:PT1S}
+    error-cooldown: ${TICKET_CACHE_INVALIDATION_ERROR_COOLDOWN:PT1S}
 
 spring:
   application:
@@ -55,7 +57,7 @@ spring:
   jpa:
     open-in-view: false
     hibernate:
-      ddl-auto: none
+      ddl-auto: update
     properties:
       hibernate:
         default_schema: ticket_schema
@@ -127,12 +129,19 @@ ticket:
     completed-result-routing-key: ${TICKET_COMPLETED_RESULT_ROUTING_KEY:ticket.issuance-result.v1}
     failed-result-routing-key: ${TICKET_FAILED_RESULT_ROUTING_KEY:ticket.issuance-result.v1}
   outbox:
+    idle-backoff-max: ${TICKET_OUTBOX_IDLE_BACKOFF_MAX:PT1S}
+    error-cooldown: ${TICKET_OUTBOX_ERROR_COOLDOWN:PT1S}
     batch-size: ${TICKET_OUTBOX_BATCH_SIZE:20}
     wave-size: ${TICKET_OUTBOX_WAVE_SIZE:16}
     poll-delay: ${TICKET_OUTBOX_POLL_DELAY:1s}
     confirm-timeout: ${TICKET_OUTBOX_CONFIRM_TIMEOUT:5s}
     claim-lease: ${TICKET_OUTBOX_CLAIM_LEASE:30s}
   delivery:
+    mock-batch-size: ${TICKET_DELIVERY_MOCK_BATCH_SIZE:100}
+    poll-delay: ${TICKET_DELIVERY_POLL_DELAY:1s}
+    idle-backoff-max: ${TICKET_DELIVERY_IDLE_BACKOFF_MAX:PT1S}
+    error-cooldown: ${TICKET_DELIVERY_ERROR_COOLDOWN:PT1S}
+    mock-enabled: ${TICKET_DELIVERY_MOCK_ENABLED:false}
     display-zone: ${TICKET_DELIVERY_DISPLAY_ZONE:Asia/Ho_Chi_Minh}
     # Optional: QR email still sends when this is blank; only the frontend link is omitted.
     buyer-base-url: ${TICKET_BUYER_BASE_URL:}

@@ -50,15 +50,18 @@ public class PromotionServiceImpl implements PromotionService {
         || request.getCode().isBlank()) throw new BusinessException(ErrorCode.INVALID_REQUEST);
     String requestedPromotionCode = request.getCode().trim().toUpperCase(Locale.ROOT);
     orderRepository.configureTransactionLockTimeout(reservationLockTimeout);
-    // Chỉ đọc ID để chưa đưa Order cũ vào persistence context trước khi chờ khóa.
-    UUID eventId =
-        orderRepository
-            .findEventIdByIdAndBuyerSubject(orderId, buyerSubject)
-            .orElseThrow(() -> new BusinessException(ErrorCode.ORDER_NOT_FOUND));
     var storedSnapshot =
         eventSalesMetadataRepository
-            .findForBookingByEventId(eventId)
-            .orElseThrow(() -> new BusinessException(ErrorCode.CONFIG_NOT_READY));
+            .findForPurchaseByOrderIdAndBuyerSubject(orderId, buyerSubject)
+            .orElse(null);
+    if (storedSnapshot == null) {
+      // Chỉ nhánh lỗi cần lookup riêng để phân biệt sai buyer/order với thiếu metadata.
+      orderRepository
+          .findEventIdByIdAndBuyerSubject(orderId, buyerSubject)
+          .orElseThrow(() -> new BusinessException(ErrorCode.ORDER_NOT_FOUND));
+      throw new BusinessException(ErrorCode.CONFIG_NOT_READY);
+    }
+    var eventId = storedSnapshot.getEventId();
     var lockedOrder =
         orderRepository
             .findLockedByIdAndBuyerSubject(orderId, buyerSubject)

@@ -335,9 +335,7 @@ No deployment119 or Payment/Ticket service E2E acceptance is claimed here.
 
 User requested real curl testing after implementation. Command from repository root:
 
-```powershell
-rtk proxy python -X utf8 services/booking-service/scripts/test-event-availability-curl.py
-```
+Harness curl thủ công của task này đã được xóa ngày05/12/2026; kết quả bên dưới là lịch sử.
 
 **20/20 cases passed, exit0**, from22:18:58 to22:21:19 +07. The final run made
 **36 business HTTP requests using curl, including22 availability GETs**.

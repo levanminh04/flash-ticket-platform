@@ -28,6 +28,11 @@ public interface OutboxMessageRepository extends JpaRepository<OutboxMessage, UU
   @Query("select m from OutboxMessage m where m.messageId = :messageId")
   java.util.Optional<OutboxMessage> findForUpdateByMessageId(@Param("messageId") UUID messageId);
 
+  @Lock(LockModeType.PESSIMISTIC_WRITE)
+  @Query("select m from OutboxMessage m where m.messageId in :messageIds order by m.messageId")
+  java.util.List<OutboxMessage> findForUpdateByMessageIdInOrderByMessageIdAsc(
+      @Param("messageIds") java.util.List<UUID> messageIds);
+
   java.util.Optional<OutboxMessage>
       findFirstByAggregateIdAndMessageTypeOrderByOccurredAtDescMessageIdDesc(
           UUID aggregateId, String messageType);
