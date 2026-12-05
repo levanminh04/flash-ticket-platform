@@ -19,8 +19,8 @@ import com.flashticket.booking_service.dto.response.SalesStatisticsChartView;
 import com.flashticket.booking_service.dto.response.SalesStatisticsSummaryView;
 import com.flashticket.booking_service.dto.response.SalesSummaryView;
 import com.flashticket.booking_service.dto.snapshot.CachedSalesConfiguration;
+import com.flashticket.booking_service.dto.snapshot.PurchaseEventDetails;
 import com.flashticket.booking_service.dto.snapshot.PurchaseSnapshot;
-import com.flashticket.booking_service.dto.snapshot.SalesConfiguration;
 import com.flashticket.booking_service.dto.snapshot.SeatSelectionSnapshot;
 import com.flashticket.booking_service.dto.snapshot.SelectionSnapshot;
 import com.flashticket.booking_service.entity.*;
@@ -1749,14 +1749,18 @@ public class OrderServiceImpl implements OrderService {
       throw new BusinessException(ErrorCode.UNAUTHENTICATED);
     if (orderId == null) throw new BusinessException(ErrorCode.INVALID_REQUEST);
     orderRepository.configureTransactionLockTimeout(reservationLockTimeout);
-    UUID eventId =
-        orderRepository
-            .findEventIdByIdAndBuyerSubject(orderId, buyerSubject)
-            .orElseThrow(() -> new BusinessException(ErrorCode.ORDER_NOT_FOUND));
     var storedSnapshot =
         eventSalesMetadataRepository
-            .findForBookingByEventId(eventId)
-            .orElseThrow(() -> new BusinessException(ErrorCode.CONFIG_NOT_READY));
+            .findForPurchaseByOrderIdAndBuyerSubject(orderId, buyerSubject)
+            .orElse(null);
+    if (storedSnapshot == null) {
+      // Chỉ nhánh lỗi mới cần query riêng để giữ nguyên phân loại lỗi cũ.
+      orderRepository
+          .findEventIdByIdAndBuyerSubject(orderId, buyerSubject)
+          .orElseThrow(() -> new BusinessException(ErrorCode.ORDER_NOT_FOUND));
+      throw new BusinessException(ErrorCode.CONFIG_NOT_READY);
+    }
+    UUID eventId = storedSnapshot.getEventId();
     var lockedOrder =
         orderRepository
             .findLockedByIdAndBuyerSubject(orderId, buyerSubject)
@@ -1814,9 +1818,8 @@ public class OrderServiceImpl implements OrderService {
     var frozen =
         buildPurchaseSnapshot(
             lockedOrder,
-            salesConfigurationCacheService
-                .getConfiguration(eventId, storedSnapshot.getSourceConfigVersion())
-                .getConfiguration(),
+            salesConfigurationCacheService.getPurchaseDetails(
+                eventId, storedSnapshot.getSourceConfigVersion()),
             storedUsage,
             decisionAt);
     if (!validator.validate(frozen).isEmpty())
@@ -1834,12 +1837,12 @@ public class OrderServiceImpl implements OrderService {
 
   private PurchaseSnapshot buildPurchaseSnapshot(
       Order lockedOrder,
-      SalesConfiguration storedConfiguration,
+      PurchaseEventDetails storedConfiguration,
       PromotionUsage storedPromotionUsage,
       Instant decisionAt) {
     if (storedConfiguration == null
-        || !lockedOrder.getEventId().equals(storedConfiguration.eventId())
-        || lockedOrder.getSalesMode() != storedConfiguration.mode())
+        || !lockedOrder.getEventId().equals(storedConfiguration.getEventId())
+        || lockedOrder.getSalesMode() != storedConfiguration.getMode())
       throw new BusinessException(ErrorCode.CONFIG_NOT_READY);
     if (lockedOrder.getItems().isEmpty()
         || lockedOrder.getItems().stream()
@@ -1889,15 +1892,15 @@ public class OrderServiceImpl implements OrderService {
         lockedOrder.getEventId(),
         lockedOrder.getBuyerSubject(),
         lockedOrder.getCustomerEmail(),
-        storedConfiguration.sourceConfigVersion(),
+        storedConfiguration.getSourceConfigVersion(),
         "1",
         decisionAt,
         lockedOrder.getExpiresAt(),
         lockedOrder.getCurrency(),
-        storedConfiguration.eventTitle(),
-        storedConfiguration.eventStartsAt(),
-        storedConfiguration.eventEndsAt(),
-        storedConfiguration.venueName(),
+        storedConfiguration.getEventTitle(),
+        storedConfiguration.getEventStartsAt(),
+        storedConfiguration.getEventEndsAt(),
+        storedConfiguration.getVenueName(),
         lockedOrder.getSalesMode(),
         lockedOrder.getSectorId(),
         lockedOrder.getSubtotal().toPlainString(),
