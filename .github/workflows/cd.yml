@@ -153,10 +153,11 @@ jobs:
           test -f "$app/state/k8s/enabled"
           REMOTE
           # Manifest is committed source; only HPA is applied, never a Pod template.
-          printf "kubectl apply -f - <<'HPA_MANIFEST'\n" >> "$dir/ready.sh"
-          cat deploy/k8s/profiles/load-ready/hpa.yaml >> "$dir/ready.sh"
-          printf 'HPA_MANIFEST\n' >> "$dir/ready.sh"
-          cat >> "$dir/ready.sh" <<'REMOTE'
+          {
+          printf "kubectl apply -f - <<'HPA_MANIFEST'\n"
+          cat deploy/k8s/profiles/load-ready/hpa.yaml
+          printf 'HPA_MANIFEST\n'
+          cat <<'REMOTE'
           for service in api-gateway booking-service payment-service ticket-service; do
             case "$service" in
               api-gateway) minimum=6 ;;
@@ -181,5 +182,6 @@ jobs:
             done
           done
           REMOTE
+          } >> "$dir/ready.sh"
           # shellcheck disable=SC2029
           ssh "${opts[@]}" "$SSH_USER@$SSH_HOST" 'bash -s' < "$dir/ready.sh"
