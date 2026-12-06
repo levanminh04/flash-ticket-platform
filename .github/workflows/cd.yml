@@ -217,6 +217,8 @@ jobs:
           flock -w 600 9
           test "$(kubectl get node ft176 -o jsonpath='{.metadata.uid}')" = e7e00952-186b-488a-bf0d-6a43d7ef1a12
           kubectl wait --for=condition=Ready node/ft176 --timeout=30s
+          # ServiceLB cần toleration riêng; toleration của Traefik không truyền sang pod svclb.
+          kubectl -n kube-system annotate service traefik 'svccontroller.k3s.cattle.io/tolerations=[{"key":"flash-ticket.io/dedicated","operator":"Equal","value":"datastore","effect":"NoSchedule"}]' --overwrite
           kubectl label node ft176 svccontroller.k3s.cattle.io/lbpool=ft-ingress svccontroller.k3s.cattle.io/enablelb=true --overwrite
           for attempt in $(seq 1 60); do
             if curl --fail --silent --show-error --connect-timeout 2 --max-time 5 --resolve flashticket.sondimid.cloud:443:10.80.1.147 https://flashticket.sondimid.cloud/ -o /dev/null; then
