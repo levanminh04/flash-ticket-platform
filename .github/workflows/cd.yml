@@ -6,9 +6,9 @@ on:
   workflow_dispatch:
     inputs:
       action:
-        description: "deploy = build + deploy; restart = running digest with current YAML/env; rollback = selected image with current YAML/env (not DB/Secret rollback)"
+        description: "deploy/restart/rollback; ingress; postgres-promote = promote ft176 rồi restart Keycloak"
         type: choice
-        options: [deploy, restart, rollback, ingress]
+        options: [deploy, restart, rollback, ingress, postgres-promote]
         default: deploy
       service:
         description: 'Service name, "all", or "k8s" (groups not allowed for rollback)'
@@ -22,13 +22,17 @@ on:
         description: Verify/build/publish images for bootstrap without deploying to 84
         type: boolean
         default: false
+      primary_fenced:
+        description: "postgres-promote: primary cũ đã dừng/cô lập, chấp nhận dữ liệu tới điểm replay cuối; nhập PRIMARY_FENCED"
+        type: string
+        required: false
 
 permissions: {}
 
 jobs:
   plan:
     name: Plan
-    if: ${{ inputs.action != 'ingress' }}
+    if: ${{ inputs.action != 'ingress' && inputs.action != 'postgres-promote' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -102,6 +106,88 @@ jobs:
       mode: ${{ matrix.service.mode }}
       image_digest: ${{ matrix.service.image_digest }}
       publish_only: ${{ inputs.publish_only || false }}
+    secrets: inherit
+
+  postgres-promote:
+    name: Promote PostgreSQL on ft176
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.action == 'postgres-promote' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 15
+    concurrency:
+      group: postgres-recovery
+      cancel-in-progress: false
+    steps:
+      - name: Confirm primary isolation
+        env:
+          PRIMARY_FENCED: ${{ inputs.primary_fenced }}
+          SERVICE: ${{ inputs.service }}
+        run: |
+          test "$PRIMARY_FENCED" = PRIMARY_FENCED
+          test "$SERVICE" = keycloak
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Promote existing standby
+        env:
+          SSH_KEY: ${{ secrets.FT176_SSH_PRIVATE_KEY }}
+          SSH_KNOWN_HOSTS: ${{ vars.FT176_SSH_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          test -n "$SSH_KEY" && test -n "$SSH_KNOWN_HOSTS"
+          umask 077
+          dir=$(mktemp -d)
+          trap 'rm -rf -- "$dir"' EXIT
+          printf '%s\n' "$SSH_KEY" > "$dir/key"
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > "$dir/known_hosts"
+          opts=(-i "$dir/key" -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=15 -o "UserKnownHostsFile=$dir/known_hosts")
+          # Chuyển đúng manifest trong Git; không sửa entrypoint trực tiếp trên server.
+          cat deploy/migration/k6-capacity/postgres-standby.compose.yaml | ssh "${opts[@]}" ubuntu@54.79.173.176 'sudo install -m 600 /dev/stdin /opt/flash-ticket-infra/capacity-20261130/postgres-standby.compose.yaml'
+          ssh "${opts[@]}" ubuntu@54.79.173.176 'sudo bash -s' <<'REMOTE'
+          set -euo pipefail
+          exec 9>/opt/flash-ticket-infra/capacity-20261130/promote.lock
+          flock -w 30 9
+          container=flash-ticket-standby-restore-postgres-standby-1
+          psql() { docker exec -u postgres "$container" psql -X -v ON_ERROR_STOP=1 "$@"; }
+          # Bản sao phải có realm trước khi thay đổi vai trò của cả instance.
+          test "$(psql -d keycloak_db -Atc 'SELECT count(*) > 0 FROM realm')" = t
+          psql -d postgres -c 'SELECT pg_is_in_recovery(), pg_last_xact_replay_timestamp();'
+          docker exec -u postgres "$container" sh -ec 'touch "$PGDATA/promoted-by-cd"'
+          if [ "$(psql -d postgres -Atc 'SELECT pg_is_in_recovery()')" = t ]; then
+            test "$(psql -d postgres -Atc 'SELECT pg_promote(true, 60)')" = t
+          fi
+          # Primary mới chưa có standby; bỏ chờ xác nhận ghi từ các node cũ.
+          psql -d postgres -c "ALTER SYSTEM SET synchronous_standby_names = '';"
+          psql -d postgres -c 'SELECT pg_reload_conf();'
+          cd /opt/flash-ticket-infra/capacity-20261130
+          docker compose --env-file inventory.env -f postgres-standby.compose.yaml up -d --no-deps postgres-standby
+          for attempt in $(seq 1 30); do
+            if [ "$(psql -d keycloak_db -Atc 'SELECT NOT pg_is_in_recovery()' 2>/dev/null)" = t ]; then
+              psql -d keycloak_db -c 'BEGIN; CREATE TEMP TABLE failover_write_check(id integer); INSERT INTO failover_write_check VALUES (1); ROLLBACK;'
+              exit 0
+            fi
+            sleep 2
+          done
+          exit 1
+          REMOTE
+
+  keycloak-after-promote:
+    name: Restore Keycloak after promotion
+    needs: postgres-promote
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/_deploy-service.yml
+    with:
+      service: keycloak
+      path: services/keycloak-spi
+      kind: maven
+      mvn: mvn
+      runtime: k8s
+      postgres: false
+      rabbitmq: false
+      mode: recreate
     secrets: inherit
 
   ingress:
