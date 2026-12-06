@@ -8,7 +8,7 @@ on:
       action:
         description: "deploy/restart/rollback; ingress; postgres-promote = promote ft176 rồi restart Keycloak"
         type: choice
-        options: [deploy, restart, rollback, ingress, postgres-promote]
+        options: [deploy, restart, rollback, ingress, postgres-promote, infra-hotfix]
         default: deploy
       service:
         description: 'Service name, "all", or "k8s" (groups not allowed for rollback)'
@@ -32,7 +32,7 @@ permissions: {}
 jobs:
   plan:
     name: Plan
-    if: ${{ inputs.action != 'ingress' && inputs.action != 'postgres-promote' }}
+    if: ${{ inputs.action != 'ingress' && inputs.action != 'postgres-promote' && inputs.action != 'infra-hotfix' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -107,6 +107,59 @@ jobs:
       image_digest: ${{ matrix.service.image_digest }}
       publish_only: ${{ inputs.publish_only || false }}
     secrets: inherit
+
+  infra-hotfix:
+    name: Run Redis and RabbitMQ on ft176
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.action == 'infra-hotfix' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    environment: production
+    permissions:
+      contents: read
+    timeout-minutes: 15
+    concurrency:
+      group: infra-hotfix
+      cancel-in-progress: false
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Start infrastructure with existing application credentials
+        env:
+          SSH_KEY: ${{ secrets.FT176_SSH_PRIVATE_KEY }}
+          SSH_KNOWN_HOSTS: ${{ vars.FT176_SSH_KNOWN_HOSTS }}
+          BOOKING_ENV: ${{ secrets.ENV_BOOKING_SERVICE }}
+          KEYCLOAK_ENV: ${{ secrets.ENV_KEYCLOAK }}
+        run: |
+          set -euo pipefail
+          umask 077
+          dir=$(mktemp -d)
+          trap 'rm -rf -- "$dir"' EXIT
+          mkdir "$dir/bundle"
+          cp deploy/docker-compose.redis.yml deploy/docker-compose.rabbitmq.yml deploy/hotfix-infra.compose.yaml "$dir/bundle/"
+          cp -R deploy/rabbitmq "$dir/bundle/"
+          value() { printf '%s\n' "$1" | tr -d '\r' | sed -n "s/^$2=//p"; }
+          put() {
+            test -n "$2" && [[ $2 != *"'"* && $2 != *$'\n'* ]]
+            printf "%s='%s'\n" "$1" "$2" >> "$dir/bundle/.env"
+          }
+          put REDIS_PASSWORD "$(value "$BOOKING_ENV" REDIS_PASSWORD)"
+          put RABBITMQ_PASSWORD "$(value "$BOOKING_ENV" RABBITMQ_PASSWORD)"
+          put RABBITMQ_IDENTITY_USERNAME "$(value "$KEYCLOAK_ENV" FT_IDENTITY_RABBITMQ_USERNAME)"
+          put RABBITMQ_IDENTITY_PASSWORD "$(value "$KEYCLOAK_ENV" FT_IDENTITY_RABBITMQ_PASSWORD)"
+          put RABBITMQ_ADMIN_PASSWORD "$(openssl rand -hex 24)"
+          printf '%s\n' "$SSH_KEY" > "$dir/key"
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > "$dir/known_hosts"
+          opts=(-i "$dir/key" -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=15 -o "UserKnownHostsFile=$dir/known_hosts")
+          tar -C "$dir/bundle" -cf - . | ssh "${opts[@]}" ubuntu@54.79.173.176 'sudo mkdir -p /opt/flash-ticket-infra/hotfix && sudo chmod 700 /opt/flash-ticket-infra/hotfix && sudo tar -C /opt/flash-ticket-infra/hotfix -xf -'
+          ssh "${opts[@]}" ubuntu@54.79.173.176 'sudo bash -s' <<'REMOTE'
+          set -euo pipefail
+          cd /opt/flash-ticket-infra/hotfix
+          exec 9>deploy.lock
+          flock -w 60 9
+          docker compose -f docker-compose.redis.yml -f docker-compose.rabbitmq.yml -f hotfix-infra.compose.yaml up -d --wait --wait-timeout 240
+          docker compose -f docker-compose.redis.yml -f docker-compose.rabbitmq.yml -f hotfix-infra.compose.yaml ps
+          REMOTE
 
   postgres-promote:
     name: Promote PostgreSQL on ft176
