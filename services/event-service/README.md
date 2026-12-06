@@ -465,3 +465,24 @@ mới. Gateway đã được rebuild/recreate ngày 30/10/2026; trạng thái ru
 hạn kiểm chứng được ghi trong verification. Không sửa code các business service
 khác. Hoàn tất riêng Event không đồng nghĩa đã nghiệm thu mua vé,
 đóng bán/vô hiệu vé/hoàn tiền xuyên service.
+
+
+## PostgreSQL chỉ đọc khi primary mất kết nối
+
+Booking, Event, Payment và Ticket có profile `postgres-read-only`. Bật bằng
+`spring.profiles.include: postgres-read-only` trong `SPRING_APPLICATION_JSON` của
+ConfigMap từng service; cấu hình Kubernetes hiện bật profile này cho sự cố hiện tại.
+Mọi thay đổi và rollout phải qua CI/CD.
+
+Profile bỏ cập nhật schema và truy cập JDBC metadata lúc khởi động; health DB dùng
+pool reader. API đọc vẫn ưu tiên secondary và fallback primary như routing hiện có.
+Writer chỉ nhận primary, nên thao tác ghi không fallback xuống secondary và vẫn lỗi
+khi primary vắng mặt. Đây là chế độ phục vụ đọc trong sự cố, không tự promote DB hay
+tự bật/tắt theo tình trạng mạng. Các API cần khóa/ghi DB hoặc dependency khác vẫn có
+thể không dùng được; schema trên secondary phải tương thích với phiên bản ứng dụng.
+
+Profile tạm dừng Rabbit listeners và bỏ Rabbit khỏi health vì broker không cần cho
+luồng đọc. Event cũng tắt startup warmup Redis để cache mất kết nối không chặn startup.
+Khi primary phục hồi, bỏ `spring.profiles.include` trên bốn ConfigMap, khôi phục
+`EVENT_DEPENDENCY_WARMUP_ENABLED: 'true'` nếu Redis đã phục hồi rồi deploy qua CI/CD;
+DDL trở lại `update` và health DB lại kiểm writer.

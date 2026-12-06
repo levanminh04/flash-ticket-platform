@@ -5,6 +5,7 @@ import java.sql.Connection;
 import java.util.Map;
 import javax.sql.DataSource;
 import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.boot.health.autoconfigure.contributor.ConditionalOnEnabledHealthIndicator;
 import org.springframework.boot.jdbc.health.DataSourceHealthIndicator;
@@ -56,7 +57,9 @@ public class TicketDataSourceConfig {
 
   @Bean
   @ConditionalOnEnabledHealthIndicator("db")
-  DataSourceHealthIndicator dbHealthContributor(@Qualifier("writeDs") HikariDataSource writeDs) {
+  DataSourceHealthIndicator dbHealthContributor(
+      @Value("#{environment.matchesProfiles('postgres-read-only') ? @readDs : @writeDs}")
+          HikariDataSource writeDs) {
     return new DataSourceHealthIndicator(writeDs);
   }
 }
