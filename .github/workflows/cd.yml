@@ -182,7 +182,9 @@ jobs:
           printf '%s\n' "$SSH_KEY" > "$dir/key"
           printf '%s\n' "$SSH_KNOWN_HOSTS" > "$dir/known_hosts"
           opts=(-i "$dir/key" -p "$SSH_PORT" -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=15 -o "UserKnownHostsFile=$dir/known_hosts")
+          # shellcheck disable=SC2029 # remote_dir must be expanded by the GitHub runner before SSH
           tar -C "$dir/bundle" -cf - . | ssh "${opts[@]}" "$SSH_USER@$SSH_HOST" "sudo install -d -m 700 '$remote_dir' && sudo tar -C '$remote_dir' -xf -"
+          # shellcheck disable=SC2029 # pass the validated temporary path as the remote script argument
           ssh "${opts[@]}" "$SSH_USER@$SSH_HOST" "sudo bash -s -- '$remote_dir'" <<'REMOTE'
           set -euo pipefail
           dir=$1
