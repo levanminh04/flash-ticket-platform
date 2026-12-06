@@ -295,6 +295,21 @@ jobs:
               mv "$work/service.env" "$app/env/$service.env"
             fi
           fi
+          # Extract credential keys; retain the unused legacy key for rollback manifests.
+          if [[ $service == payment-service && $mode != rollback ]]; then
+            kubectl -n "$namespace" get secret payment-vnpay-load-smoke -o json \
+              | jq -e '
+                  if .data.SPRING_APPLICATION_JSON then
+                    (.data.SPRING_APPLICATION_JSON | @base64d | fromjson | .vnpay) as $v
+                    | .data.VNPAY_TMN_CODE = ($v["tmn-code"] | @base64)
+                    | .data.VNPAY_HASH_SECRET = ($v["hash-secret"] | @base64)
+                  else . end
+                  | select(.data.VNPAY_TMN_CODE != null and .data.VNPAY_HASH_SECRET != null)
+                  | del(.metadata.managedFields,
+                        .metadata.annotations["kubectl.kubernetes.io/last-applied-configuration"])
+                ' > "$work/vnpay-secret.json" || fail VNPAY_SECRET_MIGRATION_FAILED
+            kubectl replace -f "$work/vnpay-secret.json" > /dev/null 2> "$work/secret.error" || fail VNPAY_SECRET_MIGRATION_FAILED
+          fi
           for resource in configmap peer-service service ingress hpa pdb; do
             if [[ -f $source_dir/$resource.yaml ]]; then kubectl apply -f "$source_dir/$resource.yaml"; fi
           done
