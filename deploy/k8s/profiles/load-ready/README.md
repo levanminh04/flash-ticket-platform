@@ -1,12 +1,7 @@
-# Deploy nhanh trước khi test tải
+# Deploy ít pod, làm ấm trước khi test tải
 
-CD dùng HPA cơ sở 2/2 cho Gateway, Booking, Payment và Ticket. Sau khi tất cả job deploy thành công, job **Raise HPA and wait for Ready** tự động apply HPA trong thư mục này và chờ đủ pod mới Available.
+Tất cả service có HPA dùng minReplicas=1 và maxReplicas=15. CD không tự áp profile nâng sẵn số pod sau deploy. Frontend, Keycloak và Discovery giữ cấu hình 1 replica hiện có.
 
-| Service | Min | Max |
-| --- | ---: | ---: |
-| Gateway | 6 | 15 |
-| Booking | 12 | 15 |
-| Payment | 11 | 15 |
-| Ticket | 4 | 4 |
+File hpa.yaml trong thư mục này đồng bộ mức 1–15 với HPA cơ sở, không còn được CD tự apply.
 
-Job chỉ chạy trên main khi có deploy một trong bốn service; bỏ qua khi publish_only, deploy lỗi hoặc bị hủy. Dùng chung deploy lock; giữ CPU/memory request và cấu hình ứng dụng, không restart pod. Chỉ test tải sau khi CD xanh. Không có workflow riêng để chạy thủ công.
+Trước mỗi lần test tải, tăng tải làm ấm dần, theo dõi HPA và chờ số pod cần thiết Ready rồi mới bắt đầu pha đo. Min=1 là mức tối thiểu, HPA vẫn có thể giữ nhiều pod khi tải hoặc thời gian ổn định scale-down còn hiệu lực.

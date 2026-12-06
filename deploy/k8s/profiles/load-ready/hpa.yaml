@@ -11,7 +11,7 @@ spec:
     apiVersion: apps/v1
     kind: Deployment
     name: api-gateway
-  minReplicas: 6
+  minReplicas: 1
   maxReplicas: 15
   metrics:
   - type: Resource
@@ -47,7 +47,7 @@ spec:
     apiVersion: apps/v1
     kind: Deployment
     name: booking-service
-  minReplicas: 12
+  minReplicas: 1
   maxReplicas: 15
   metrics:
   - type: Resource
@@ -83,7 +83,7 @@ spec:
     apiVersion: apps/v1
     kind: Deployment
     name: payment-service
-  minReplicas: 11
+  minReplicas: 1
   maxReplicas: 15
   metrics:
   - type: Resource
@@ -119,8 +119,8 @@ spec:
     apiVersion: apps/v1
     kind: Deployment
     name: ticket-service
-  minReplicas: 4
-  maxReplicas: 4
+  minReplicas: 1
+  maxReplicas: 15
   metrics:
   - type: Resource
     resource:
