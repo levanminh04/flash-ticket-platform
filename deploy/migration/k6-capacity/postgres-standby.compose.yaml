@@ -1,4 +1,4 @@
-# Restore-only; never promotes, initializes or automatically seeds a standby.
+# Không tự promote/seed; chỉ chạy primary sau khi workflow CD đánh dấu promote.
 name: flash-ticket-standby-restore
 services:
   postgres-standby:
@@ -18,7 +18,7 @@ services:
       - |
         test -f "$$PGDATA/PG_VERSION"
         test "$$(cat "$$PGDATA/PG_VERSION")" = 16
-        test -f "$$PGDATA/standby.signal"
+        test -f "$$PGDATA/standby.signal" || test -f "$$PGDATA/promoted-by-cd"
         test ! -e "$$PGDATA/postmaster.pid"
         exec postgres "$$@"
       - standby-restore
