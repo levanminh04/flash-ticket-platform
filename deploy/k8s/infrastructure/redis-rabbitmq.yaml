@@ -1,0 +1,271 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis
+  namespace: flash-ticket
+  labels:
+    app.kubernetes.io/name: redis
+    app.kubernetes.io/part-of: flash-ticket
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: redis
+  ports:
+    - name: redis
+      port: 6379
+      targetPort: redis
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: redis
+  namespace: flash-ticket
+  labels:
+    app.kubernetes.io/name: redis
+    app.kubernetes.io/part-of: flash-ticket
+spec:
+  serviceName: redis
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: redis
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: redis
+        app.kubernetes.io/part-of: flash-ticket
+    spec:
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: kubernetes.io/hostname
+                    operator: NotIn
+                    values: [ft176]
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: redis
+          image: redis:7.4.11-alpine
+          command: [sh, -ec]
+          args:
+            - exec /usr/local/bin/docker-entrypoint.sh redis-server --requirepass "$REDIS_PASSWORD" --appendonly yes --maxmemory 1gb --maxmemory-policy noeviction
+          env:
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: flash-ticket-infra-secret
+                  key: REDIS_PASSWORD
+          ports:
+            - name: redis
+              containerPort: 6379
+          volumeMounts:
+            - name: redis-data
+              mountPath: /data
+          resources:
+            requests:
+              cpu: 200m
+              memory: 256Mi
+            limits:
+              memory: 1536Mi
+          startupProbe:
+            exec:
+              command: [sh, -ec, 'REDISCLI_AUTH="$REDIS_PASSWORD" redis-cli --raw PING | grep -qx PONG']
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 30
+          readinessProbe:
+            exec:
+              command: [sh, -ec, 'REDISCLI_AUTH="$REDIS_PASSWORD" redis-cli --raw PING | grep -qx PONG']
+            periodSeconds: 5
+            timeoutSeconds: 3
+          livenessProbe:
+            exec:
+              command: [sh, -ec, 'REDISCLI_AUTH="$REDIS_PASSWORD" redis-cli --raw PING | grep -qx PONG']
+            periodSeconds: 10
+            timeoutSeconds: 3
+  volumeClaimTemplates:
+    - metadata:
+        name: redis-data
+      spec:
+        accessModes: [ReadWriteOnce]
+        storageClassName: local-path
+        resources:
+          requests:
+            storage: 2Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: rabbitmq
+  namespace: flash-ticket
+  labels:
+    app.kubernetes.io/name: rabbitmq
+    app.kubernetes.io/part-of: flash-ticket
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: rabbitmq
+  ports:
+    - name: amqp
+      port: 5672
+      targetPort: amqp
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: rabbitmq
+  namespace: flash-ticket
+  labels:
+    app.kubernetes.io/name: rabbitmq
+    app.kubernetes.io/part-of: flash-ticket
+spec:
+  serviceName: rabbitmq
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: rabbitmq
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: rabbitmq
+        app.kubernetes.io/part-of: flash-ticket
+    spec:
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: kubernetes.io/hostname
+                    operator: NotIn
+                    values: [ft176]
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: rabbitmq
+          image: rabbitmq:4.3.6-management
+          env:
+            - name: RABBITMQ_NODENAME
+              value: rabbit@rabbitmq-0
+            - name: RABBITMQ_DEFAULT_USER
+              value: flash_ticket_admin
+            - name: RABBITMQ_DEFAULT_PASS
+              valueFrom:
+                secretKeyRef:
+                  name: flash-ticket-infra-secret
+                  key: RABBITMQ_ADMIN_PASSWORD
+            - name: RABBITMQ_ADMIN_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: flash-ticket-infra-secret
+                  key: RABBITMQ_ADMIN_PASSWORD
+            - name: RABBITMQ_APP_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: flash-ticket-infra-secret
+                  key: RABBITMQ_APP_PASSWORD
+            - name: RABBITMQ_IDENTITY_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: flash-ticket-infra-secret
+                  key: RABBITMQ_IDENTITY_USERNAME
+            - name: RABBITMQ_IDENTITY_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: flash-ticket-infra-secret
+                  key: RABBITMQ_IDENTITY_PASSWORD
+          ports:
+            - name: amqp
+              containerPort: 5672
+          resources:
+            requests:
+              cpu: 300m
+              memory: 512Mi
+            limits:
+              memory: 1536Mi
+          lifecycle:
+            postStart:
+              exec:
+                command:
+                  - sh
+                  - -ec
+                  - |
+                    rm -f /tmp/rabbitmq-users-ready
+                    validate() {
+                      [ "$1" != guest ] && printf '%s\n' "$1" | grep -Eq '^[A-Za-z][A-Za-z0-9_-]{0,63}$'
+                      [ -n "$2" ] && ! printf '%s' "$2" | grep -q '[[:cntrl:]]'
+                    }
+                    validate flash_ticket_admin "$RABBITMQ_ADMIN_PASSWORD"
+                    validate flash_ticket_app "$RABBITMQ_APP_PASSWORD"
+                    validate "$RABBITMQ_IDENTITY_USERNAME" "$RABBITMQ_IDENTITY_PASSWORD"
+                    if [ "$RABBITMQ_IDENTITY_USERNAME" = flash_ticket_admin ] || [ "$RABBITMQ_IDENTITY_USERNAME" = flash_ticket_app ]; then exit 1; fi
+                    rabbitmqctl wait --pid 1 --timeout 120
+                    upsert_user() {
+                      if rabbitmqctl -q list_users --no-table-headers | cut -f1 | grep -Fxq "$1"; then
+                        rabbitmqctl -q change_password "$1" "$2"
+                      else
+                        rabbitmqctl -q add_user "$1" "$2"
+                      fi
+                    }
+                    upsert_user flash_ticket_admin "$RABBITMQ_ADMIN_PASSWORD"
+                    rabbitmqctl -q set_user_tags flash_ticket_admin administrator
+                    rabbitmqctl -q set_permissions -p / flash_ticket_admin '.*' '.*' '.*'
+                    upsert_user flash_ticket_app "$RABBITMQ_APP_PASSWORD"
+                    rabbitmqctl -q set_user_tags flash_ticket_app
+                    rabbitmqctl -q set_permissions -p / flash_ticket_app '^$' '^(business|dlx)\.ex$' '^(booking\.(sales-configured|event-cancelled|accept-payment|tickets-issued|issuance-failed)|payment\.(finance-configured|event-cancelled|start|decision|ticket-issuance-failed|order-completed)|ticket\.(access-configured|event-cancelled|issuance)|user\.identity)\.q$'
+                    upsert_user "$RABBITMQ_IDENTITY_USERNAME" "$RABBITMQ_IDENTITY_PASSWORD"
+                    rabbitmqctl -q set_user_tags "$RABBITMQ_IDENTITY_USERNAME"
+                    rabbitmqctl -q set_permissions -p / "$RABBITMQ_IDENTITY_USERNAME" '^$' '^identity\.ex$' '^$'
+                    if rabbitmqctl -q list_users --no-table-headers | cut -f1 | grep -Fxq guest; then rabbitmqctl -q delete_user guest; fi
+                    rabbitmqctl -q list_queues name | grep -Fxq booking.sales-configured.q
+                    touch /tmp/rabbitmq-users-ready
+          startupProbe:
+            exec:
+              command: [sh, -ec, 'rabbitmq-diagnostics -q ping']
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 30
+          readinessProbe:
+            exec:
+              command: [sh, -ec, 'test -f /tmp/rabbitmq-users-ready && rabbitmq-diagnostics -q check_running && rabbitmq-diagnostics -q check_port_connectivity']
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          livenessProbe:
+            exec:
+              command: [sh, -ec, 'rabbitmq-diagnostics -q ping']
+            periodSeconds: 15
+            timeoutSeconds: 5
+            failureThreshold: 3
+          volumeMounts:
+            - name: rabbitmq-data
+              mountPath: /var/lib/rabbitmq
+            - name: rabbitmq-config
+              mountPath: /etc/rabbitmq/rabbitmq.conf
+              subPath: rabbitmq.conf
+              readOnly: true
+            - name: rabbitmq-definitions
+              mountPath: /etc/rabbitmq/definitions.json
+              subPath: definitions.json
+              readOnly: true
+      volumes:
+        - name: rabbitmq-config
+          configMap:
+            name: rabbitmq-config
+            items:
+              - key: rabbitmq.conf
+                path: rabbitmq.conf
+        - name: rabbitmq-definitions
+          configMap:
+            name: rabbitmq-config
+            items:
+              - key: definitions.json
+                path: definitions.json
+  volumeClaimTemplates:
+    - metadata:
+        name: rabbitmq-data
+      spec:
+        accessModes: [ReadWriteOnce]
+        storageClassName: local-path
+        resources:
+          requests:
+            storage: 4Gi

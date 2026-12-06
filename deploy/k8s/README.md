@@ -2,7 +2,15 @@
 
 ## Đường triển khai hiện hành — source03/12/2026
 
-**Source đã chuyển sang YAML thuần; chưa deploy/quota/placement live trong task này.** Mở YAML từng service để xem cấu hình cuối, không Kustomize hoặc profile override. Các ghi nhận từ những đợt cũ nằm ở phần **Lịch sử** bên dưới; không dùng lệnh/helper cũ cho ordinary CD.
+**Source dùng YAML thuần; thay đổi trong repo chỉ có hiệu lực sau CD.** Mở YAML từng service để xem cấu hình cuối, không Kustomize hoặc profile override. Các ghi nhận từ những đợt cũ nằm ở phần **Lịch sử** bên dưới; không dùng lệnh/helper cũ cho ordinary CD.
+
+## Redis và RabbitMQ trong cụm
+
+Manifest [redis-rabbitmq.yaml](infrastructure/redis-rabbitmq.yaml) tạo mỗi loại một StatefulSet, PVC `local-path` và Service `ClusterIP` trong `flash-ticket`. Ứng dụng dùng DNS nội bộ `redis:6379` và `rabbitmq:5672`; Keycloak cũng dùng `rabbitmq`. Không mở NodePort hay cổng EC2. Mỗi StatefulSet tránh node `ft176`.
+
+CD lấy mật khẩu hiện có từ GitHub Secrets, tạo Secret `flash-ticket-infra-secret`, tạo ConfigMap từ cấu hình RabbitMQ đã version-control, rồi chờ cả hai StatefulSet Ready trước khi deploy/restart consumer. Thay đổi manifest hoặc RabbitMQ definitions/config trên `main` chạy bước hạ tầng trước các job ứng dụng; thao tác `workflow_dispatch` với `action=infra-hotfix` cũng có thể chạy lại hạ tầng và restart consumer.
+
+Đây là một instance đơn giản cho môi trường hiện tại, không HA. PVC `local-path` bám node đã cấp phát; hỏng node có thể làm mất khả năng truy cập dữ liệu cho tới khi node/PVC được phục hồi. Redis dùng AOF, `maxmemory=1gb`, `noeviction`; Redis cache khởi động rỗng. RabbitMQ dựng lại topology từ `deploy/rabbitmq/definitions.json`; không sao chép message/queue state từ broker EC2 cũ.
 
 ### Nguồn cấu hình
 

@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       action:
-        description: "deploy/restart/rollback; ingress; postgres-promote = promote ft176 rồi restart Keycloak"
+        description: "deploy/restart/rollback; ingress; postgres-promote = promote ft176; infra-hotfix = setup Redis/RabbitMQ in-cluster"
         type: choice
         options: [deploy, restart, rollback, ingress, postgres-promote, infra-hotfix]
         default: deploy
@@ -41,6 +41,7 @@ jobs:
       rest: ${{ steps.plan.outputs.rest }}
       has_first: ${{ steps.plan.outputs.has_first }}
       has_rest: ${{ steps.plan.outputs.has_rest }}
+      infrastructure_changed: ${{ steps.infrastructure.outputs.changed }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -57,11 +58,24 @@ jobs:
           SERVICE: ${{ inputs.service }}
           IMAGE_DIGEST: ${{ inputs.image_digest }}
         run: bash .github/scripts/plan-deploy.sh >> "$GITHUB_OUTPUT"
+      - name: Detect in-cluster broker changes
+        id: infrastructure
+        if: ${{ github.event_name == 'push' }}
+        env:
+          BEFORE: ${{ github.event.before }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if git diff --name-only "$BEFORE" "$SHA" | grep -Eq '^(deploy/k8s/infrastructure/redis-rabbitmq\.yaml|deploy/rabbitmq/(rabbitmq\.conf|definitions\.json))$'; then
+            echo 'changed=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'changed=false' >> "$GITHUB_OUTPUT"
+          fi
 
   discovery:
     name: Deploy / ${{ matrix.service.name }}
-    needs: plan
-    if: ${{ needs.plan.outputs.has_first == 'true' }}
+    needs: [plan, infra-hotfix]
+    if: ${{ !cancelled() && needs.plan.outputs.has_first == 'true' && (needs.infra-hotfix.result == 'success' || needs.infra-hotfix.result == 'skipped') }}
     strategy:
       matrix:
         service: ${{ fromJSON(needs.plan.outputs.first) }}
@@ -84,8 +98,8 @@ jobs:
 
   rest:
     name: Deploy / ${{ matrix.service.name }}
-    needs: [plan, discovery]
-    if: ${{ !cancelled() && needs.discovery.result != 'failure' && needs.plan.outputs.has_rest == 'true' }}
+    needs: [plan, discovery, infra-hotfix]
+    if: ${{ !cancelled() && needs.discovery.result != 'failure' && (needs.infra-hotfix.result == 'success' || needs.infra-hotfix.result == 'skipped') && needs.plan.outputs.has_rest == 'true' }}
     strategy:
       max-parallel: 1
       fail-fast: false
@@ -109,13 +123,14 @@ jobs:
     secrets: inherit
 
   infra-hotfix:
-    name: Run Redis and RabbitMQ on ft176
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.action == 'infra-hotfix' && github.ref == 'refs/heads/main' }}
+    name: Deploy in-cluster Redis and RabbitMQ
+    needs: [plan]
+    if: ${{ always() && !cancelled() && ((github.event_name == 'workflow_dispatch' && inputs.action == 'infra-hotfix' && github.ref == 'refs/heads/main') || (github.event_name == 'push' && needs.plan.outputs.infrastructure_changed == 'true')) }}
     runs-on: ubuntu-latest
     environment: production
     permissions:
       contents: read
-    timeout-minutes: 15
+    timeout-minutes: 25
     concurrency:
       group: infra-hotfix
       cancel-in-progress: false
@@ -124,44 +139,108 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - name: Start infrastructure with existing application credentials
+      - name: Apply internal brokers and client configuration
         env:
-          SSH_KEY: ${{ secrets.FT176_SSH_PRIVATE_KEY }}
-          SSH_KNOWN_HOSTS: ${{ vars.FT176_SSH_KNOWN_HOSTS }}
+          SSH_KEY: ${{ secrets.FT84_SSH_PRIVATE_KEY }}
+          SSH_KNOWN_HOSTS: ${{ vars.FT84_SSH_KNOWN_HOSTS }}
+          SSH_HOST: ${{ vars.FT84_SSH_HOST }}
+          SSH_USER: ${{ vars.FT84_SSH_USER }}
+          SSH_PORT: ${{ vars.FT84_SSH_PORT }}
           BOOKING_ENV: ${{ secrets.ENV_BOOKING_SERVICE }}
           KEYCLOAK_ENV: ${{ secrets.ENV_KEYCLOAK }}
         run: |
           set -euo pipefail
+          test -n "$SSH_KEY" && test -n "$SSH_KNOWN_HOSTS" && test -n "$SSH_HOST" && test -n "$SSH_USER" && test -n "$SSH_PORT"
           umask 077
           dir=$(mktemp -d)
           trap 'rm -rf -- "$dir"' EXIT
           mkdir "$dir/bundle"
-          cp deploy/docker-compose.redis.yml deploy/docker-compose.rabbitmq.yml deploy/hotfix-infra.compose.yaml "$dir/bundle/"
-          cp -R deploy/rabbitmq "$dir/bundle/"
-          # RabbitMQ chạy user riêng, cần đọc được hai file bind mount không chứa secret.
-          chmod 755 "$dir/bundle/rabbitmq"
-          chmod 644 "$dir/bundle/rabbitmq/rabbitmq.conf" "$dir/bundle/rabbitmq/definitions.json"
-          value() { printf '%s\n' "$1" | tr -d '\r' | sed -n "s/^$2=//p"; }
-          put() {
-            test -n "$2" && [[ $2 != *"'"* && $2 != *$'\n'* ]]
-            printf "%s='%s'\n" "$1" "$2" >> "$dir/bundle/.env"
+          mkdir "$dir/bundle/configmaps"
+          cp deploy/k8s/infrastructure/redis-rabbitmq.yaml "$dir/bundle/"
+          cp deploy/rabbitmq/rabbitmq.conf deploy/rabbitmq/definitions.json "$dir/bundle/"
+          cp deploy/k8s/{api-gateway,assistant-service,booking-service,event-service,payment-service,ticket-service,user-service}/configmap.yaml "$dir/bundle/configmaps/"
+          extract() {
+            local source=$1 key=$2 result
+            result=$(printf '%s\n' "$source" | tr -d '\r' | awk -v key="$key" 'index($0, key "=") == 1 { print substr($0, length(key) + 2); exit }')
+            if [ -z "$result" ] || printf '%s' "$result" | LC_ALL=C grep -q '[[:cntrl:]]'; then return 1; fi
+            printf '%s' "$result"
           }
-          put REDIS_PASSWORD "$(value "$BOOKING_ENV" REDIS_PASSWORD)"
-          put RABBITMQ_PASSWORD "$(value "$BOOKING_ENV" RABBITMQ_PASSWORD)"
-          put RABBITMQ_IDENTITY_USERNAME "$(value "$KEYCLOAK_ENV" FT_IDENTITY_RABBITMQ_USERNAME)"
-          put RABBITMQ_IDENTITY_PASSWORD "$(value "$KEYCLOAK_ENV" FT_IDENTITY_RABBITMQ_PASSWORD)"
+          redis_password=$(extract "$BOOKING_ENV" REDIS_PASSWORD)
+          rabbitmq_app_password=$(extract "$BOOKING_ENV" RABBITMQ_PASSWORD)
+          rabbitmq_identity_username=$(extract "$KEYCLOAK_ENV" FT_IDENTITY_RABBITMQ_USERNAME)
+          rabbitmq_identity_password=$(extract "$KEYCLOAK_ENV" FT_IDENTITY_RABBITMQ_PASSWORD)
+          put() { printf '%s=%s\n' "$1" "$2" >> "$dir/bundle/infra-secret.env"; }
+          put REDIS_PASSWORD "$redis_password"
+          put RABBITMQ_APP_PASSWORD "$rabbitmq_app_password"
+          put RABBITMQ_IDENTITY_USERNAME "$rabbitmq_identity_username"
+          put RABBITMQ_IDENTITY_PASSWORD "$rabbitmq_identity_password"
           put RABBITMQ_ADMIN_PASSWORD "$(openssl rand -hex 24)"
+          chmod 600 "$dir/bundle/infra-secret.env"
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then touch "$dir/bundle/manual-deploy"; fi
+          [[ "$GITHUB_RUN_ID" =~ ^[0-9]+$ && "$GITHUB_RUN_ATTEMPT" =~ ^[0-9]+$ ]]
+          remote_dir="/run/flash-ticket-infra-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           printf '%s\n' "$SSH_KEY" > "$dir/key"
           printf '%s\n' "$SSH_KNOWN_HOSTS" > "$dir/known_hosts"
-          opts=(-i "$dir/key" -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=15 -o "UserKnownHostsFile=$dir/known_hosts")
-          tar -C "$dir/bundle" -cf - . | ssh "${opts[@]}" ubuntu@54.79.173.176 'sudo mkdir -p /opt/flash-ticket-infra/hotfix && sudo chmod 700 /opt/flash-ticket-infra/hotfix && sudo tar -C /opt/flash-ticket-infra/hotfix -xf -'
-          ssh "${opts[@]}" ubuntu@54.79.173.176 'sudo bash -s' <<'REMOTE'
+          opts=(-i "$dir/key" -p "$SSH_PORT" -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=15 -o "UserKnownHostsFile=$dir/known_hosts")
+          # shellcheck disable=SC2029 # remote_dir must be expanded by the GitHub runner before SSH
+          tar -C "$dir/bundle" -cf - . | ssh "${opts[@]}" "$SSH_USER@$SSH_HOST" "sudo install -d -m 700 '$remote_dir' && sudo tar -C '$remote_dir' -xf -"
+          # shellcheck disable=SC2029 # pass the validated temporary path as the remote script argument
+          ssh "${opts[@]}" "$SSH_USER@$SSH_HOST" "sudo bash -s -- '$remote_dir'" <<'REMOTE'
           set -euo pipefail
-          cd /opt/flash-ticket-infra/hotfix
-          exec 9>deploy.lock
+          dir=$1
+          case "$dir" in /run/flash-ticket-infra-[0-9]*-[0-9]*) ;; *) exit 1 ;; esac
+          trap 'rm -rf -- "$dir"' EXIT
+          exec 9>/opt/flash-ticket-app/state/k8s/deploy.lock
           flock -w 60 9
-          docker compose -f docker-compose.redis.yml -f docker-compose.rabbitmq.yml -f hotfix-infra.compose.yaml up -d --wait --wait-timeout 240
-          docker compose -f docker-compose.redis.yml -f docker-compose.rabbitmq.yml -f hotfix-infra.compose.yaml ps
+          had_redis=false
+          had_rabbitmq=false
+          kubectl -n flash-ticket get statefulset redis >/dev/null 2>&1 && had_redis=true || true
+          kubectl -n flash-ticket get statefulset rabbitmq >/dev/null 2>&1 && had_rabbitmq=true || true
+          kubectl -n flash-ticket create secret generic flash-ticket-infra-secret --from-env-file="$dir/infra-secret.env" --dry-run=client -o yaml | kubectl apply -f -
+          kubectl -n flash-ticket create configmap rabbitmq-config --from-file=rabbitmq.conf="$dir/rabbitmq.conf" --from-file=definitions.json="$dir/definitions.json" --dry-run=client -o yaml | kubectl apply -f -
+          kubectl apply -f "$dir/redis-rabbitmq.yaml"
+          if [ "$had_redis" = true ]; then kubectl -n flash-ticket rollout restart statefulset/redis; fi
+          if [ "$had_rabbitmq" = true ]; then kubectl -n flash-ticket rollout restart statefulset/rabbitmq; fi
+          wait_broker() {
+            name=$1
+            if ! kubectl -n flash-ticket rollout status "statefulset/$name" --timeout=600s; then
+              kubectl -n flash-ticket get pods -l "app.kubernetes.io/name=$name" -o wide || true
+              kubectl -n flash-ticket describe pods -l "app.kubernetes.io/name=$name" || true
+              kubectl -n flash-ticket logs -l "app.kubernetes.io/name=$name" --all-containers --tail=100 --prefix=true || true
+              kubectl -n flash-ticket get events --sort-by=.lastTimestamp | tail -n 30 || true
+              return 1
+            fi
+          }
+          wait_broker redis
+          wait_broker rabbitmq
+          kubectl -n flash-ticket wait --for=condition=Ready pod -l app.kubernetes.io/name=redis --timeout=30s
+          kubectl -n flash-ticket wait --for=condition=Ready pod -l app.kubernetes.io/name=rabbitmq --timeout=30s
+          kubectl -n flash-ticket get endpoints redis rabbitmq
+          kubectl apply -f "$dir/configmaps"
+          if [ -f "$dir/manual-deploy" ]; then
+            kubectl -n flash-ticket set env deployment/keycloak FT_IDENTITY_RABBITMQ_HOST=rabbitmq
+            kubectl -n flash-ticket rollout status deployment/keycloak --timeout=600s
+            services=(api-gateway assistant-service booking-service event-service payment-service ticket-service user-service)
+            for service in "${services[@]}"; do kubectl -n flash-ticket rollout restart "deployment/$service"; done
+            mkdir -p "$dir/rollouts"
+            pids=()
+            for service in "${services[@]}"; do
+              (kubectl -n flash-ticket rollout status "deployment/$service" --timeout=600s >"$dir/rollouts/$service.log" 2>&1; echo $? >"$dir/rollouts/$service.status") &
+              pids+=("$!")
+            done
+            failed=0
+            for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
+            for service in "${services[@]}"; do
+              cat "$dir/rollouts/$service.log"
+              if [ "$(cat "$dir/rollouts/$service.status" 2>/dev/null || echo 1)" != 0 ]; then
+                kubectl -n flash-ticket get pods -l "app.kubernetes.io/name=$service" -o wide || true
+                kubectl -n flash-ticket logs "deployment/$service" --all-containers --tail=100 || true
+                kubectl -n flash-ticket get events --sort-by=.lastTimestamp | tail -n 30 || true
+                failed=1
+              fi
+            done
+            test "$failed" -eq 0
+          fi
           REMOTE
 
   postgres-promote:
