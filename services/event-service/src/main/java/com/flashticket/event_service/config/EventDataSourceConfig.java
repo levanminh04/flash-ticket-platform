@@ -2,9 +2,11 @@ package com.flashticket.event_service.config;
 
 import com.flashticket.event_service.redis.service.RedisService;
 import com.zaxxer.hikari.HikariDataSource;
+import java.sql.Connection;
 import java.util.Map;
 import javax.sql.DataSource;
 import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.ApplicationRunner;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.ConfigurationProperties;
@@ -52,13 +54,16 @@ public class EventDataSourceConfig {
     routing.afterPropertiesSet();
     // Chờ transaction đặt readOnly trước khi lấy connection cho SQL của request.
     var lazy = new LazyConnectionDataSourceProxy(routing);
-    lazy.checkDefaultConnectionProperties();
+    lazy.setDefaultAutoCommit(true);
+    lazy.setDefaultTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
     return lazy;
   }
 
   @Bean
   @ConditionalOnEnabledHealthIndicator("db")
-  DataSourceHealthIndicator dbHealthContributor(@Qualifier("writeDs") HikariDataSource writeDs) {
+  DataSourceHealthIndicator dbHealthContributor(
+      @Value("#{environment.matchesProfiles('postgres-read-only') ? @readDs : @writeDs}")
+          HikariDataSource writeDs) {
     return new DataSourceHealthIndicator(writeDs);
   }
 
