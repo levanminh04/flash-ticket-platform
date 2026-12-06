@@ -1,0 +1,15 @@
+name: flash-ticket-hotfix
+services:
+  redis:
+    mem_limit: 1536m
+    command:
+      - sh
+      - -ec
+      - exec /usr/local/bin/docker-entrypoint.sh redis-server --requirepass "$$REDIS_PASSWORD" --appendonly yes --maxmemory 1gb --maxmemory-policy noeviction
+    ports: !override
+      - "10.80.1.147:6379:6379"
+  rabbitmq:
+    mem_limit: 1536m
+    ports: !override
+      - "10.80.1.147:5672:5672"
+      - "127.0.0.1:15672:15672"
