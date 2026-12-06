@@ -193,3 +193,6 @@ management:
   health:
     rabbit:
       enabled: false
+    # Redis mất kết nối không chặn Eureka khi đang phục vụ đọc từ secondary.
+    redis:
+      enabled: false
