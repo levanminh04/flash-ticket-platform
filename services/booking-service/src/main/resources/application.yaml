@@ -4,7 +4,7 @@ server:
 app:
   db:
     write:
-      jdbc-url: jdbc:postgresql://${PG_RW_HOST}:5432/${PG_DB}?sslmode=require&targetServerType=primary
+      jdbc-url: jdbc:postgresql://${PG_RW_HOST}:5432,${PG_RO_HOST}:5432/${PG_DB}?sslmode=require&targetServerType=primary&connectTimeout=3&hostRecheckSeconds=5
       username: ${PG_USER}
       password: ${PG_PASSWORD}
       connection-init-sql: SET ROLE booking_owner
@@ -12,7 +12,7 @@ app:
       minimum-idle: 1
       connection-timeout: 30000
     read:
-      jdbc-url: jdbc:postgresql://${PG_RO_HOST}:5432/${PG_DB}?sslmode=require&targetServerType=secondary
+      jdbc-url: jdbc:postgresql://${PG_RO_HOST}:5432,${PG_RW_HOST}:5432/${PG_DB}?sslmode=require&targetServerType=preferSecondary&connectTimeout=3&hostRecheckSeconds=5
       username: ${PG_USER}
       password: ${PG_PASSWORD}
       connection-init-sql: SET ROLE booking_owner
