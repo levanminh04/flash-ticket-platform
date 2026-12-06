@@ -4,7 +4,7 @@ server:
 app:
   db:
     write:
-      jdbc-url: jdbc:postgresql://${PG_RW_HOST}:5432/${PG_DB}
+      jdbc-url: jdbc:postgresql://${PG_RW_HOST}:5432,${PG_RO_HOST}:5432/${PG_DB}
       username: ${PG_USER}
       password: ${PG_PASSWORD}
       maximum-pool-size: ${PG_WRITE_POOL_SIZE:5}
@@ -17,8 +17,10 @@ app:
       data-source-properties:
         sslmode: require
         targetServerType: primary
+        connectTimeout: 3
+        hostRecheckSeconds: 5
     read:
-      jdbc-url: jdbc:postgresql://${PG_RO_HOST}:5432/${PG_DB}
+      jdbc-url: jdbc:postgresql://${PG_RO_HOST}:5432,${PG_RW_HOST}:5432/${PG_DB}
       username: ${PG_USER}
       password: ${PG_PASSWORD}
       maximum-pool-size: ${PG_READ_POOL_SIZE:2}
@@ -31,7 +33,8 @@ app:
       connection-init-sql: SET ROLE ticket_owner
       data-source-properties:
         sslmode: require
-        targetServerType: secondary
+        targetServerType: preferSecondary
+        hostRecheckSeconds: 5
         connectTimeout: 5
         socketTimeout: 5
 
