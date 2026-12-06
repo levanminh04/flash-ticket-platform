@@ -138,6 +138,9 @@ jobs:
           mkdir "$dir/bundle"
           cp deploy/docker-compose.redis.yml deploy/docker-compose.rabbitmq.yml deploy/hotfix-infra.compose.yaml "$dir/bundle/"
           cp -R deploy/rabbitmq "$dir/bundle/"
+          # RabbitMQ chạy user riêng, cần đọc được hai file bind mount không chứa secret.
+          chmod 755 "$dir/bundle/rabbitmq"
+          chmod 644 "$dir/bundle/rabbitmq/rabbitmq.conf" "$dir/bundle/rabbitmq/definitions.json"
           value() { printf '%s\n' "$1" | tr -d '\r' | sed -n "s/^$2=//p"; }
           put() {
             test -n "$2" && [[ $2 != *"'"* && $2 != *$'\n'* ]]
