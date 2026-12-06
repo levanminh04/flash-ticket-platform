@@ -16,6 +16,7 @@ Secondary ft176 không tự promote; URL nhiều host không biến secondary th
 3. Trên nhánh `main`, chạy workflow **CD**: `action=postgres-promote`, `service=keycloak`, `primary_fenced=PRIMARY_FENCED`, `publish_only=false`.
 
 Workflow promote **toàn bộ PostgreSQL instance**, bỏ chờ standby cũ để ghi được, cập nhật Compose cho phép khởi động sau promote, rồi dùng job deploy hiện có để restart Keycloak và chờ Ready. Không chạy action này từ push thông thường.
+Trước promote, workflow thêm rule `hostssl` cho `keycloak_admin` vào `keycloak_db` từ Docker bridge gateway `172.17.0.1/32`, kiểm tra cú pháp HBA và reload. Keycloak bắt buộc kết nối TLS bằng `sslmode=require`. Rule nằm trước các dòng reject và không thêm trùng khi chạy lại.
 Không áp dụng cho riêng `keycloak_db`. Các service đang bật `postgres-read-only` vẫn giữ profile đó cho tới khi cấu hình được đổi qua CI/CD.
 
 ## Khi primary cũ trở lại

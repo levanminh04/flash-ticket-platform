@@ -152,6 +152,15 @@ jobs:
           psql() { docker exec -u postgres "$container" psql -X -v ON_ERROR_STOP=1 "$@"; }
           # Bản sao phải có realm trước khi thay đổi vai trò của cả instance.
           test "$(psql -d keycloak_db -Atc 'SELECT count(*) > 0 FROM realm')" = t
+          # Docker NAT hiện địa chỉ client là bridge gateway; chỉ mở đúng DB/user qua TLS.
+          hba=/opt/flash-ticket-infra/capacity-20261130/standby-tls/pg_hba.conf
+          rule='hostssl keycloak_db keycloak_admin 172.17.0.1/32 scram-sha-256'
+          test -f "$hba" && test ! -L "$hba"
+          if ! grep -Fxq "$rule" "$hba"; then
+            sed -i "1i $rule" "$hba"
+          fi
+          test "$(psql -d postgres -Atc 'SELECT count(*) FROM pg_hba_file_rules WHERE error IS NOT NULL')" = 0
+          psql -d postgres -c 'SELECT pg_reload_conf();'
           psql -d postgres -c 'SELECT pg_is_in_recovery(), pg_last_xact_replay_timestamp();'
           docker exec -u postgres "$container" sh -ec 'touch "$PGDATA/promoted-by-cd"'
           if [ "$(psql -d postgres -Atc 'SELECT pg_is_in_recovery()')" = t ]; then
