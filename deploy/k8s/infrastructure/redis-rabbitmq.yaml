@@ -145,6 +145,13 @@ spec:
                     operator: NotIn
                     values: [ft176]
       terminationGracePeriodSeconds: 30
+      initContainers:
+        - name: cookie-permissions
+          image: rabbitmq:4.3.6-management
+          command: [sh, -ec, 'if [ -f /var/lib/rabbitmq/.erlang.cookie ]; then chmod 600 /var/lib/rabbitmq/.erlang.cookie; fi']
+          volumeMounts:
+            - name: rabbitmq-data
+              mountPath: /var/lib/rabbitmq
       containers:
         - name: rabbitmq
           image: rabbitmq:4.3.6-management
