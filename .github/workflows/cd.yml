@@ -66,7 +66,7 @@ jobs:
           SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          if git diff --name-only "$BEFORE" "$SHA" | grep -Eq '^(deploy/k8s/infrastructure/redis-rabbitmq\.yaml|deploy/rabbitmq/(rabbitmq\.conf|definitions\.json))$'; then
+          if git diff --name-only "$BEFORE" "$SHA" | grep -Eq '^(\.github/workflows/cd\.yml|deploy/k8s/infrastructure/redis-rabbitmq\.yaml|deploy/rabbitmq/(rabbitmq\.conf|definitions\.json))$'; then
             echo 'changed=true' >> "$GITHUB_OUTPUT"
           else
             echo 'changed=false' >> "$GITHUB_OUTPUT"
@@ -205,6 +205,13 @@ jobs:
           if [ "$had_rabbitmq" = true ]; then kubectl -n flash-ticket rollout restart statefulset/rabbitmq; fi
           wait_broker() {
             name=$1
+            desired_revision=$(kubectl -n flash-ticket get statefulset "$name" -o jsonpath='{.status.updateRevision}')
+            pod_revision=$(kubectl -n flash-ticket get pod "$name-0" --ignore-not-found -o jsonpath='{.metadata.labels.controller-revision-hash}')
+            pod_ready=$(kubectl -n flash-ticket get pod "$name-0" --ignore-not-found -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')
+            # StatefulSet có thể chờ mãi pod lỗi ở revision cũ; tạo lại pod để nhận template mới.
+            if [ -n "$desired_revision" ] && [ -n "$pod_revision" ] && [ "$pod_revision" != "$desired_revision" ] && [ "$pod_ready" = False ]; then
+              kubectl -n flash-ticket delete pod "$name-0" --wait=true --timeout=60s
+            fi
             if ! kubectl -n flash-ticket rollout status "statefulset/$name" --timeout=600s; then
               kubectl -n flash-ticket get pods -l "app.kubernetes.io/name=$name" -o wide || true
               kubectl -n flash-ticket describe pods -l "app.kubernetes.io/name=$name" || true
