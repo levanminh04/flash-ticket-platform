@@ -159,6 +159,8 @@ jobs:
           REGISTRY_USER: ${{ github.actor }}
           REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ENV_SECRET: ${{ secrets[format('ENV_{0}', fromJSON('{"discovery-server":"DISCOVERY_SERVER","api-gateway":"API_GATEWAY","user-service":"USER_SERVICE","event-service":"EVENT_SERVICE","ticket-service":"TICKET_SERVICE","booking-service":"BOOKING_SERVICE","payment-service":"PAYMENT_SERVICE","assistant-service":"ASSISTANT_SERVICE","keycloak":"KEYCLOAK"}')[inputs.service])] }}
+          VNPAY_TMN_CODE: ${{ secrets.VNPAY_TMN_CODE }}
+          VNPAY_HASH_SECRET: ${{ secrets.VNPAY_HASH_SECRET }}
         run: |
           set -euo pipefail
           case "$SERVICE" in discovery-server|api-gateway|booking-service|payment-service|ticket-service|event-service|user-service|frontend|assistant-service|keycloak) ;; *) exit 1;; esac
@@ -197,6 +199,11 @@ jobs:
               if [[ $MODE != rollback ]]; then
                 [[ -n $ENV_SECRET ]] || { echo "DEPLOY_REJECTED MISSING_ENV_SECRET $SERVICE"; exit 1; }
                 printf '%s\n' "$ENV_SECRET" > "$dir/bundle/candidate.env"
+                if [[ $SERVICE == payment-service ]]; then
+                  [[ -n $VNPAY_TMN_CODE && -n $VNPAY_HASH_SECRET ]] || { echo "DEPLOY_REJECTED MISSING_VNPAY_SECRETS"; exit 1; }
+                  sed -i '/^VNPAY_TMN_CODE=/d; /^VNPAY_HASH_SECRET=/d' "$dir/bundle/candidate.env"
+                  printf '%s\n' "VNPAY_TMN_CODE=$VNPAY_TMN_CODE" "VNPAY_HASH_SECRET=$VNPAY_HASH_SECRET" >> "$dir/bundle/candidate.env"
+                fi
               fi
             fi
             cat > "$dir/bundle/native.sh" <<'NATIVE'
@@ -294,21 +301,6 @@ jobs:
               mkdir -p "$app/env"
               mv "$work/service.env" "$app/env/$service.env"
             fi
-          fi
-          # Extract credential keys; retain the unused legacy key for rollback manifests.
-          if [[ $service == payment-service && $mode != rollback ]]; then
-            kubectl -n "$namespace" get secret payment-vnpay-load-smoke -o json \
-              | jq -e '
-                  if .data.SPRING_APPLICATION_JSON then
-                    (.data.SPRING_APPLICATION_JSON | @base64d | fromjson | .vnpay) as $v
-                    | .data.VNPAY_TMN_CODE = ($v["tmn-code"] | @base64)
-                    | .data.VNPAY_HASH_SECRET = ($v["hash-secret"] | @base64)
-                  else . end
-                  | select(.data.VNPAY_TMN_CODE != null and .data.VNPAY_HASH_SECRET != null)
-                  | del(.metadata.managedFields,
-                        .metadata.annotations["kubectl.kubernetes.io/last-applied-configuration"])
-                ' > "$work/vnpay-secret.json" || fail VNPAY_SECRET_MIGRATION_FAILED
-            kubectl replace -f "$work/vnpay-secret.json" > /dev/null 2> "$work/secret.error" || fail VNPAY_SECRET_MIGRATION_FAILED
           fi
           for resource in configmap peer-service service ingress hpa pdb; do
             if [[ -f $source_dir/$resource.yaml ]]; then kubectl apply -f "$source_dir/$resource.yaml"; fi
