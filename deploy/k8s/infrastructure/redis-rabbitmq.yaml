@@ -131,6 +131,11 @@ spec:
         app.kubernetes.io/name: rabbitmq
         app.kubernetes.io/part-of: flash-ticket
     spec:
+      # Chạy thẳng user RabbitMQ để tránh gosu bị kẹt lúc chuyển quyền.
+      securityContext:
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
       affinity:
         nodeAffinity:
           requiredDuringSchedulingIgnoredDuringExecution:
