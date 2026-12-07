@@ -93,7 +93,7 @@ public class PaymentAttempt {
   @Column(name = "request_hash", nullable = false, columnDefinition = "nonempty_text")
   private String requestHash;
 
-  @Column(name = "payment_url", nullable = true)
+  @Column(name = "payment_url", nullable = true, length = 500)
   private String paymentUrl;
 
   @Version
