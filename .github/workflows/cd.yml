@@ -158,7 +158,9 @@ jobs:
           mkdir "$dir/bundle/configmaps"
           cp deploy/k8s/infrastructure/redis-rabbitmq.yaml "$dir/bundle/"
           cp deploy/rabbitmq/rabbitmq.conf deploy/rabbitmq/definitions.json "$dir/bundle/"
-          cp deploy/k8s/{api-gateway,assistant-service,booking-service,event-service,payment-service,ticket-service,user-service}/configmap.yaml "$dir/bundle/configmaps/"
+          for service in api-gateway assistant-service booking-service event-service payment-service ticket-service user-service; do
+            cp "deploy/k8s/$service/configmap.yaml" "$dir/bundle/configmaps/$service.yaml"
+          done
           extract() {
             local source=$1 key=$2 result
             result=$(printf '%s\n' "$source" | tr -d '\r' | awk -v key="$key" 'index($0, key "=") == 1 { print substr($0, length(key) + 2); exit }')
