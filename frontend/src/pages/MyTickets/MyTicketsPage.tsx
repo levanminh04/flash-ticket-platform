@@ -16,7 +16,8 @@ import AccountSidebar from "../../components/account/AccountSidebar";
 import OrderLookupForm, { orderIdPattern } from "../../components/common/OrderLookupForm";
 import Footer from "../../components/common/Footer";
 import { ticketService, OrderTicketsView, TicketView } from "../../services/ticketService";
-import { paymentProblem } from "../../services/paymentService";
+import { paymentProblem, paymentService } from "../../services/paymentService";
+import { bookingService } from "../../services/bookingService";
 import "./my-tickets.css";
 
 export default function MyTicketsPage() {
@@ -64,19 +65,41 @@ export default function MyTicketsPage() {
       return;
     }
     const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let pollCount = 0;
     setLoading(true);
-    void ticketService
-      .getOrderTickets(orderId, controller.signal)
-      .then(result => {
-        if (!controller.signal.aborted) setStored({ scope, data: result });
-      })
-      .catch(err => {
+    const poll = async () => {
+      try {
+        let result: OrderTicketsView;
+        try {
+          result = await ticketService.getOrderTickets(orderId, controller.signal);
+        } catch (err) {
+          if (controller.signal.aborted || (err as { response?: { status?: number } })?.response?.status !== 404) throw err;
+          // Chưa có issuance: chỉ chờ khi đơn của buyer đã thanh toán và còn hiệu lực.
+          const order = await bookingService.getOrder(orderId, controller.signal);
+          if (!order || ["CANCELLED", "EXPIRED", "ISSUANCE_FAILED"].includes(order.state)) throw err;
+          const payment = await paymentService.getPaymentStatus(orderId, controller.signal);
+          if (!payment.acceptedChargeId && payment.latestAttempt?.attemptState !== "SUCCEEDED") throw err;
+          result = { issuanceState: "PENDING", tickets: [] };
+        }
+        if (controller.signal.aborted) return;
+        setStored({ scope, data: result });
+        if (result.issuanceState === "PENDING") {
+          // Chờ lượt đọc xong rồi mới hẹn lượt tiếp theo để không chồng request.
+          const delay = Math.min(2000 * (1.5 ** pollCount++), 5000);
+          timer = setTimeout(() => void poll(), delay * (0.8 + Math.random() * 0.4));
+        }
+      } catch (err) {
         if (!controller.signal.aborted) setError(paymentProblem(err).message || t("ticketV1.loadFailed"));
-      })
-      .finally(() => {
+      } finally {
         if (!controller.signal.aborted) setLoading(false);
-      });
-    return () => controller.abort();
+      }
+    };
+    void poll();
+    return () => {
+      controller.abort();
+      clearTimeout(timer);
+    };
   }, [authenticated, scope, orderId, validId, refresh, t]);
 
   useEffect(() => {

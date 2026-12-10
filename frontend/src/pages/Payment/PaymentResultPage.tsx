@@ -103,6 +103,7 @@ export default function PaymentResultPage({ history = false }: { history?: boole
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     let count = 0;
+    const pollingStartedAt = Date.now();
 
     const poll = async () => {
       if (controller.signal.aborted) return;
@@ -142,7 +143,12 @@ export default function PaymentResultPage({ history = false }: { history?: boole
           && currentOrder?.state !== "COMPLETED" && currentOrder?.state !== "ISSUANCE_FAILED";
         const unresolved = !closedOrder && (waitingForBooking
           || (!current.acceptedChargeId && current.latestAttempt?.attemptState !== "FAILED"));
-        if (unresolved && count < 10) timer = setTimeout(() => void poll(), 3000);
+        if (unresolved && (waitingForBooking || (count < 10 && Date.now() - pollingStartedAt < 27000))) {
+          const baseDelay = Math.min(2000 * (1.5 ** Math.max(0, count - 1)), 5000);
+          const jitteredDelay = baseDelay * (0.8 + Math.random() * 0.4);
+          const remaining = Math.max(0, 27000 - (Date.now() - pollingStartedAt));
+          timer = setTimeout(() => void poll(), waitingForBooking ? jitteredDelay : Math.min(jitteredDelay, remaining));
+        }
         else setExhausted(unresolved);
       } catch (err) {
         if (controller.signal.aborted) return;
@@ -198,7 +204,7 @@ export default function PaymentResultPage({ history = false }: { history?: boole
   const unresolved = Boolean(view && !closedOrder && (waitingForBooking || (!paid && state !== "FAILED")));
   const continueUrl = attempt && !paid && !closedOrder ? vnPayCheckoutUrl(attempt) : null;
   const retryAllowed = !closedOrder && !paid && state === "FAILED" && attempt && Date.parse(attempt.expiresAt) > now;
-  const title = paid ? "accepted" : state === "FAILED" ? "failed" : state === "SUCCEEDED" ? "awaitingBooking" : state === "UNKNOWN" ? "unknown" : "pending";
+  const title = paid ? (order?.state === "ISSUANCE_FAILED" ? "issuanceFailed" : waitingForBooking ? "issuingTickets" : "accepted") : state === "FAILED" ? "failed" : state === "SUCCEEDED" ? "awaitingBooking" : state === "UNKNOWN" ? "unknown" : "pending";
   const orderTone: "success" | "warning" | "danger" | "neutral" =
     order?.state === "COMPLETED"
       ? "success"
@@ -208,7 +214,7 @@ export default function PaymentResultPage({ history = false }: { history?: boole
           ? "warning"
           : "neutral";
   const badgeTone: "success" | "warning" | "danger" | "neutral" = view && !closedOrder
-    ? (paid ? "success" : state === "FAILED" ? "danger" : "warning")
+    ? (order?.state === "ISSUANCE_FAILED" ? "danger" : waitingForBooking ? "warning" : paid ? "success" : state === "FAILED" ? "danger" : "warning")
     : orderTone;
   const noAttempt = (history || !view) && !paid && !attempt;
   const hasDiscount = Boolean(order && BigInt(order.discount || "0") > 0n);
