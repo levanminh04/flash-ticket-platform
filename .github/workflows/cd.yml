@@ -66,7 +66,7 @@ jobs:
           SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          if git diff --name-only "$BEFORE" "$SHA" | grep -Eq '^(\.github/workflows/cd\.yml|deploy/k8s/infrastructure/redis-rabbitmq\.yaml|deploy/rabbitmq/(rabbitmq\.conf|definitions\.json))$'; then
+          if git diff --name-only "$BEFORE" "$SHA" | grep -Eq '^(deploy/k8s/infrastructure/redis-rabbitmq\.yaml|deploy/rabbitmq/(rabbitmq\.conf|definitions\.json))$'; then
             echo 'changed=true' >> "$GITHUB_OUTPUT"
           else
             echo 'changed=false' >> "$GITHUB_OUTPUT"
@@ -443,8 +443,10 @@ jobs:
     secrets: inherit
 
   ingress:
-    name: Restore ingress on ft176
+    name: Configure ingress on control plane
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.action == 'ingress' && github.ref == 'refs/heads/main' }}
+    permissions:
+      contents: read
     runs-on: ubuntu-latest
     environment: production
     timeout-minutes: 15
@@ -452,7 +454,10 @@ jobs:
       group: ingress-recovery
       cancel-in-progress: false
     steps:
-      - name: Enable ServiceLB on ft176
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Apply ingress configuration
         env:
           SSH_KEY: ${{ secrets.FT84_SSH_PRIVATE_KEY }}
           SSH_KNOWN_HOSTS: ${{ vars.FT84_SSH_KNOWN_HOSTS }}
@@ -466,18 +471,24 @@ jobs:
           trap 'rm -rf -- "$dir"' EXIT
           printf '%s\n' "$SSH_KEY" > "$dir/key"
           printf '%s\n' "$SSH_KNOWN_HOSTS" > "$dir/known_hosts"
-          ssh -i "$dir/key" -p "$SSH_PORT" -o BatchMode=yes -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$dir/known_hosts" "$SSH_USER@$SSH_HOST" 'bash -s' <<'REMOTE'
+          opts=(-i "$dir/key" -p "$SSH_PORT" -o BatchMode=yes -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$dir/known_hosts")
+          ssh "${opts[@]}" "$SSH_USER@$SSH_HOST" 'cat > /tmp/flash-ticket-traefik-config.yaml' < deploy/https/traefik-config.yaml
+          ssh "${opts[@]}" "$SSH_USER@$SSH_HOST" 'bash -s' <<'REMOTE'
           set -euo pipefail
           exec 9>/opt/flash-ticket-app/state/k8s/deploy.lock
           flock -w 600 9
-          test "$(kubectl get node ft176 -o jsonpath='{.metadata.uid}')" = e7e00952-186b-488a-bf0d-6a43d7ef1a12
-          kubectl wait --for=condition=Ready node/ft176 --timeout=30s
-          # ServiceLB cần toleration riêng; toleration của Traefik không truyền sang pod svclb.
-          kubectl -n kube-system annotate service traefik 'svccontroller.k3s.cattle.io/tolerations=[{"key":"flash-ticket.io/dedicated","operator":"Equal","value":"datastore","effect":"NoSchedule"}]' --overwrite
-          kubectl label node ft176 svccontroller.k3s.cattle.io/lbpool=ft-ingress svccontroller.k3s.cattle.io/enablelb=true --overwrite
+          trap 'rm -f /tmp/flash-ticket-traefik-config.yaml' EXIT
+          kubectl wait --for=condition=Ready node -l node-role.kubernetes.io/control-plane=true --timeout=30s
+          kubectl label node -l node-role.kubernetes.io/control-plane=true svccontroller.k3s.cattle.io/lbpool=ft-ingress svccontroller.k3s.cattle.io/enablelb=true --overwrite
+          # K3s giữ nguồn HelmChartConfig qua restart; không sửa manifest Traefik do K3s quản lý.
+          sudo install -m 600 /tmp/flash-ticket-traefik-config.yaml /var/lib/rancher/k3s/server/manifests/flash-ticket-traefik-config.yaml
+          sudo kubectl apply -f /var/lib/rancher/k3s/server/manifests/flash-ticket-traefik-config.yaml
+          # Toleration ServiceLB phải có hiệu lực cả trước khi Helm cập nhật Service.
+          kubectl -n kube-system annotate service traefik 'svccontroller.k3s.cattle.io/tolerations=[{"key":"node.kubernetes.io/unschedulable","operator":"Exists","effect":"NoSchedule"}]' --overwrite
+          ingress_ip=$(kubectl get nodes -l node-role.kubernetes.io/control-plane=true -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}')
           for attempt in $(seq 1 60); do
-            if curl --fail --silent --show-error --connect-timeout 2 --max-time 5 --resolve flashticket.sondimid.cloud:443:10.80.1.147 https://flashticket.sondimid.cloud/ -o /dev/null; then
-              kubectl label node ft183 svccontroller.k3s.cattle.io/enablelb- svccontroller.k3s.cattle.io/lbpool-
+            if curl --silent --show-error --connect-timeout 2 --max-time 5 --resolve "flashticket.sondimid.cloud:443:$ingress_ip" https://flashticket.sondimid.cloud/ -o /dev/null; then
+              kubectl -n kube-system rollout status daemonset/traefik --timeout=180s
               exit 0
             fi
             sleep 3
