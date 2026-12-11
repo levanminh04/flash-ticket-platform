@@ -292,6 +292,7 @@ jobs:
           printf '%s\n' "$TARGET_KEY_FT84" > "$dir/target-ft84-key"
           printf '%s\n' "$BASTION_KNOWN_HOSTS" > "$dir/known_hosts"
           printf '%s\n' '10.110.1.11 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKISBHMQC0RgwFNz4qC2zuOxxsHe5o5eVVZHNRCPo33B' >> "$dir/known_hosts"
+          printf '%s\n' '10.110.1.12 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHbEld3j6P+C2oMYvgkDl/1l8pIQLZsd3IEGyt7709Wf' >> "$dir/known_hosts"
           chmod 600 "$dir"/*
           cat > "$dir/ssh_config" <<EOF
           Host ft84-bastion
@@ -302,8 +303,7 @@ jobs:
             IdentitiesOnly yes
             StrictHostKeyChecking yes
             UserKnownHostsFile $dir/known_hosts
-          Host lvm1112-primary
-            HostName 10.110.1.11
+          Host lvm1112-primary lvm1112-standby
             User ubuntu
             Port 22
             IdentityFile $dir/target-ft119-key
@@ -314,29 +314,42 @@ jobs:
             StrictHostKeyChecking yes
             UserKnownHostsFile $dir/known_hosts
             ConnectTimeout 15
+          Host lvm1112-primary
+            HostName 10.110.1.11
+          Host lvm1112-standby
+            HostName 10.110.1.12
           EOF
           remote_file="/tmp/postgres-worker-access-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.hba"
           [[ $GITHUB_RUN_ID =~ ^[0-9]+$ && $GITHUB_RUN_ATTEMPT =~ ^[0-9]+$ ]]
-          scp -F "$dir/ssh_config" deploy/migration/k6-capacity/postgres-worker-access.hba "lvm1112-primary:$remote_file"
-          ssh -F "$dir/ssh_config" lvm1112-primary "sudo bash -s -- '$remote_file'" <<'REMOTE'
+          for role in primary standby; do
+          scp -F "$dir/ssh_config" deploy/migration/k6-capacity/postgres-worker-access.hba "lvm1112-$role:$remote_file"
+          ssh -F "$dir/ssh_config" "lvm1112-$role" "sudo bash -s -- '$remote_file' '$role'" <<'REMOTE'
           set -euo pipefail
           snippet=$1
           case "$snippet" in /tmp/postgres-worker-access-[0-9]*-[0-9]*.hba) ;; *) exit 1 ;; esac
           trap 'rm -f -- "$snippet"' EXIT
-          hba=/opt/flash-ticket-infra/postgres/tls/pg_hba.conf
+          case "$2" in
+            primary) hba=/opt/flash-ticket-infra/postgres/tls/pg_hba.conf ;;
+            standby) hba=/opt/flash-ticket-infra/postgres/standby-tls/pg_hba.conf ;;
+            *) exit 1 ;;
+          esac
           test -f "$hba" && test ! -L "$hba"
           while IFS= read -r rule; do
-            case "$rule" in
-              'hostssl keycloak_db keycloak_admin 172.31.0.0/16 scram-sha-256'|\
-              'hostssl keycloak_db keycloak_admin 10.80.0.0/16 scram-sha-256'|\
-              'hostssl keycloak_db keycloak_admin 10.90.0.0/16 scram-sha-256'|\
-              'hostssl keycloak_db keycloak_admin 10.110.1.0/24 scram-sha-256') ;;
+            read -r connection database username network method extra <<< "$rule"
+            [[ $connection == hostssl && $method == scram-sha-256 && -z $extra ]] || exit 1
+            case "$database:$username" in
+              keycloak_db:keycloak_admin|event_db:event_admin|booking_db:booking_admin|payment_db:payment_admin|ticket_db:ticket_admin) ;;
+              *) exit 1 ;;
+            esac
+            case "$network" in
+              172.31.0.0/16|10.80.0.0/16|10.90.0.0/16|10.110.1.0/24) ;;
               *) exit 1 ;;
             esac
             grep -Fxq -- "$rule" "$hba" || sed -i "1i $rule" "$hba"
           done < "$snippet"
-          docker exec -u postgres flash-ticket-postgresql-primary psql -X -v ON_ERROR_STOP=1 -d postgres -c 'SELECT pg_reload_conf();'
+          docker exec -u postgres "flash-ticket-postgresql-$2" psql -X -v ON_ERROR_STOP=1 -d postgres -c 'SELECT pg_reload_conf();'
           REMOTE
+          done
 
   postgres-promote:
     name: Promote PostgreSQL on ft176
