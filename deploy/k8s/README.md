@@ -1,5 +1,21 @@
 # Flash Ticket trên K3s — YAML thuần
 
+## Worker đã tắt để tiết kiệm chi phí
+
+Trước khi dừng worker, drain workload khi node còn hoạt động. Nếu EC2 đã tắt
+nhưng Pod còn kẹt `Terminating`, xác nhận chính xác instance ở trạng thái
+`stopped` qua AWS, không phải đang restart hoặc chỉ mất kết nối.
+Sau đó chạy CD với `action=offline-workers`, `service=k8s`,
+`offline_nodes` là JSON array tên worker và `workers_fenced=EC2_STOPPED`.
+Workflow từ chối control plane và node Ready, rồi đánh dấu worker bằng
+`node.kubernetes.io/out-of-service=ec2-stopped:NoExecute`. Kubernetes dọn Pod
+cũ để controller tạo Pod thay thế; workflow không xóa EC2, EBS hay PVC.
+
+Đây là cơ chế [non-graceful node shutdown của Kubernetes](https://kubernetes.io/docs/concepts/cluster-administration/node-shutdown/).
+Không dùng với node chưa xác nhận đã tắt vì có thể tạo hai bản sao workload
+cùng hoạt động. Khi đưa worker trở lại, phải gỡ taint `out-of-service`
+qua quy trình bảo trì được phê duyệt trước khi cho chạy workload.
+
 ## Đường triển khai hiện hành — source03/12/2026
 
 **Source dùng YAML thuần; thay đổi trong repo chỉ có hiệu lực sau CD.** Mở YAML từng service để xem cấu hình cuối, không Kustomize hoặc profile override. Các ghi nhận từ những đợt cũ nằm ở phần **Lịch sử** bên dưới; không dùng lệnh/helper cũ cho ordinary CD.

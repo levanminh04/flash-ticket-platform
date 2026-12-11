@@ -8,7 +8,7 @@ on:
       action:
         description: "deploy/restart/rollback; ingress; postgres-promote = promote ft176; postgres-worker-access = allow K3s nodes to PostgreSQL; infra-hotfix = setup Redis/RabbitMQ in-cluster"
         type: choice
-        options: [deploy, restart, rollback, ingress, postgres-promote, postgres-worker-access, infra-hotfix]
+        options: [deploy, restart, rollback, ingress, offline-workers, postgres-promote, postgres-worker-access, infra-hotfix]
         default: deploy
       service:
         description: 'Service name, "all", or "k8s" (groups not allowed for rollback)'
@@ -26,13 +26,21 @@ on:
         description: "postgres-promote: primary cũ đã dừng/cô lập, chấp nhận dữ liệu tới điểm replay cuối; nhập PRIMARY_FENCED"
         type: string
         required: false
+      offline_nodes:
+        description: 'offline-workers: JSON array of worker node names whose EC2 instances are confirmed stopped'
+        type: string
+        required: false
+      workers_fenced:
+        description: 'offline-workers: enter EC2_STOPPED after verifying the selected instances are stopped, not restarting'
+        type: string
+        required: false
 
 permissions: {}
 
 jobs:
   plan:
     name: Plan
-    if: ${{ inputs.action != 'ingress' && inputs.action != 'postgres-promote' && inputs.action != 'postgres-worker-access' && inputs.action != 'infra-hotfix' }}
+    if: ${{ inputs.action != 'ingress' && inputs.action != 'offline-workers' && inputs.action != 'postgres-promote' && inputs.action != 'postgres-worker-access' && inputs.action != 'infra-hotfix' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -441,6 +449,57 @@ jobs:
       rabbitmq: false
       mode: recreate
     secrets: inherit
+
+  offline-workers:
+    name: Recover pods from powered-off workers
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.action == 'offline-workers' && inputs.workers_fenced == 'EC2_STOPPED' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 5
+    concurrency:
+      group: worker-maintenance
+      cancel-in-progress: false
+    steps:
+      - name: Mark confirmed stopped workers out of service
+        env:
+          OFFLINE_NODES: ${{ inputs.offline_nodes }}
+          SSH_KEY: ${{ secrets.FT84_SSH_PRIVATE_KEY }}
+          SSH_KNOWN_HOSTS: ${{ vars.FT84_SSH_KNOWN_HOSTS }}
+          SSH_HOST: ${{ vars.FT84_SSH_HOST }}
+          SSH_USER: ${{ vars.FT84_SSH_USER }}
+          SSH_PORT: ${{ vars.FT84_SSH_PORT }}
+        run: |
+          set -euo pipefail
+          umask 077
+          dir=$(mktemp -d)
+          trap 'rm -rf -- "$dir"' EXIT
+          printf '%s\n' "$SSH_KEY" > "$dir/key"
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > "$dir/known_hosts"
+          encoded=$(printf '%s' "$OFFLINE_NODES" | base64 -w0)
+          # shellcheck disable=SC2029
+          ssh -i "$dir/key" -p "$SSH_PORT" -o BatchMode=yes -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$dir/known_hosts" "$SSH_USER@$SSH_HOST" "bash -s -- '$encoded'" <<'REMOTE'
+          set -euo pipefail
+          # Khóa riêng: thao tác node phải giải phóng Pod đang chặn khóa rollout ứng dụng.
+          exec 9>/opt/flash-ticket-app/state/k8s/worker-maintenance.lock
+          flock -w 60 9
+          nodes=$(printf '%s' "$1" | base64 --decode)
+          python3 - "$nodes" <<'PY'
+          import json, re, subprocess, sys
+          names = json.loads(sys.argv[1])
+          assert isinstance(names, list) and 0 < len(names) <= 20
+          assert all(isinstance(n, str) and re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', n) for n in names)
+          assert len(names) == len(set(names))
+          nodes = json.loads(subprocess.check_output(['kubectl', 'get', 'nodes', *names, '-o', 'json']))['items']
+          assert len(nodes) == len(names)
+          for node in nodes:
+              labels = node['metadata'].get('labels', {})
+              assert 'node-role.kubernetes.io/control-plane' not in labels
+              assert any(key in labels for key in ('node-role.kubernetes.io/worker', 'node-role.kubernetes.io/worker-ingress'))
+              ready = next(c['status'] for c in node['status']['conditions'] if c['type'] == 'Ready')
+              assert ready in ('False', 'Unknown'), 'Refusing to mark a Ready node out of service'
+          subprocess.run(['kubectl', 'taint', 'nodes', *names, 'node.kubernetes.io/out-of-service=ec2-stopped:NoExecute', '--overwrite'], check=True)
+          PY
+          REMOTE
 
   ingress:
     name: Configure ingress on control plane
