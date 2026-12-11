@@ -1,0 +1,47 @@
+name: Deploy Headlamp
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 10
+    concurrency:
+      group: headlamp-deploy
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Deploy on control plane
+        env:
+          SSH_KEY: ${{ secrets.FT84_SSH_PRIVATE_KEY }}
+          SSH_HOST: ${{ vars.FT84_SSH_HOST }}
+          SSH_KNOWN_HOSTS: ${{ vars.FT84_SSH_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          umask 077
+          dir=$(mktemp -d)
+          trap 'rm -rf -- "$dir"' EXIT
+          printf '%s\n' "$SSH_KEY" > "$dir/key"
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > "$dir/known_hosts"
+          opts=(-i "$dir/key" -o BatchMode=yes -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$dir/known_hosts")
+          remote="/tmp/ft-headlamp-$GITHUB_RUN_ID"
+          # shellcheck disable=SC2029
+          tar -C deploy/addons/headlamp -cf - rbac.yaml headlamp.yaml ingress.yaml | ssh "${opts[@]}" "ubuntu@$SSH_HOST" "umask 077; mkdir '$remote'; tar -C '$remote' -xf -"
+          # shellcheck disable=SC2029
+          ssh "${opts[@]}" "ubuntu@$SSH_HOST" "bash -s -- '$remote'" <<'REMOTE'
+          set -euo pipefail
+          dir=$1
+          trap 'rm -rf -- "$dir"' EXIT
+          exec 9>/opt/flash-ticket-app/state/k8s/deploy.lock
+          flock -w 300 9
+          kubectl apply -f "$dir/rbac.yaml"
+          kubectl apply -f "$dir/headlamp.yaml" -f "$dir/ingress.yaml"
+          kubectl label node ft84 svccontroller.k3s.cattle.io/lbpool=ft-ingress svccontroller.k3s.cattle.io/enablelb=true --overwrite
+          kubectl -n headlamp rollout status deploy/headlamp --timeout=180s
+          kubectl -n headlamp get pods -o wide
+          REMOTE
