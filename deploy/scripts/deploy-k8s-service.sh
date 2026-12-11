@@ -144,16 +144,6 @@ PY
     if [[ $resource == deployment && -f $revision/deployment-effective.json ]]; then manifest="$revision/deployment-effective.json"; fi
     kubectl apply -f "$manifest" || return 1
   done
-  # HPA stays inactive at zero replicas after maintenance; wake the current release once.
-  # Keep replica ownership with HPA and never wake a rollback or a maintenance bootstrap.
-  if [[ -f $revision/hpa.json && $revision == "$target" && $mode != rollback && $phase == final && ! -e $app_root/state/maintenance ]]; then
-    local live_replicas minimum
-    live_replicas=$(kubectl -n "$namespace" get deployment "$service" -o jsonpath='{.spec.replicas}') || return 1
-    minimum=$(kubectl -n "$namespace" get hpa "$service" -o jsonpath='{.spec.minReplicas}') || return 1
-    if [[ $live_replicas == 0 && $minimum =~ ^[1-9][0-9]*$ ]]; then
-      kubectl -n "$namespace" scale deployment "$service" --current-replicas=0 --replicas=1 || return 1
-    fi
-  fi
   if [[ $service == discovery-server && -f $revision/statefulset.json ]]; then
     python3 "$source_root/deploy/scripts/migrate-k8s-discovery.py" recover "$revision" || return 1
   elif [[ -f $revision/bridge-legacy.json ]]; then
