@@ -355,7 +355,11 @@ jobs:
             fi
           fi
           kubectl -n "$namespace" rollout status "$kind/$service" --timeout=3600s
-          available=$(kubectl -n "$namespace" get "$kind" "$service" -o jsonpath='{.status.availableReplicas}')
+          if [[ $kind == statefulset ]]; then
+            available=$(kubectl -n "$namespace" get "$kind" "$service" -o jsonpath='{.status.readyReplicas}')
+          else
+            available=$(kubectl -n "$namespace" get "$kind" "$service" -o jsonpath='{.status.availableReplicas}')
+          fi
           [[ $available =~ ^[1-9][0-9]*$ ]] || fail NO_AVAILABLE_REPLICAS
           # Chỉ lưu YAML source, không lưu Secret/snapshot hoặc cập nhật pointer legacy.
           mkdir -p "$app/releases/$sha/deploy/k8s"
