@@ -6,9 +6,9 @@ on:
   workflow_dispatch:
     inputs:
       action:
-        description: "deploy/restart/rollback; ingress; postgres-promote = promote ft176; postgres-worker-access = allow K3s nodes to PostgreSQL; infra-hotfix = setup Redis/RabbitMQ in-cluster"
+        description: "deploy/restart/rollback; ingress; postgres-promote = promote ft176; postgres-worker-access = allow K3s nodes to PostgreSQL; infra-hotfix = verify fixed external datastores"
         type: choice
-        options: [deploy, restart, rollback, ingress, offline-workers, postgres-promote, postgres-worker-access, infra-hotfix]
+        options: [deploy, restart, rollback, ingress, offline-workers, worker-recovery, eco-worker, postgres-promote, postgres-worker-access, infra-hotfix]
         default: deploy
       service:
         description: 'Service name, "all", or "k8s" (groups not allowed for rollback)'
@@ -30,6 +30,10 @@ on:
         description: 'offline-workers: JSON array of worker node names whose EC2 instances are confirmed stopped'
         type: string
         required: false
+      eco_node:
+        description: "eco-worker: worker with at least 8 GB RAM that hosts all applications"
+        type: string
+        default: ft-lvm2911-1
       workers_fenced:
         description: 'offline-workers: enter EC2_STOPPED after verifying the selected instances are stopped, not restarting'
         type: string
@@ -40,7 +44,7 @@ permissions: {}
 jobs:
   plan:
     name: Plan
-    if: ${{ inputs.action != 'ingress' && inputs.action != 'offline-workers' && inputs.action != 'postgres-promote' && inputs.action != 'postgres-worker-access' && inputs.action != 'infra-hotfix' }}
+    if: ${{ inputs.action != 'ingress' && inputs.action != 'offline-workers' && inputs.action != 'worker-recovery' && inputs.action != 'eco-worker' && inputs.action != 'postgres-promote' && inputs.action != 'postgres-worker-access' && inputs.action != 'infra-hotfix' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -131,133 +135,45 @@ jobs:
     secrets: inherit
 
   infra-hotfix:
-    name: Deploy in-cluster Redis and RabbitMQ
+    name: Verify fixed external datastores
     needs: [plan]
     if: ${{ always() && !cancelled() && ((github.event_name == 'workflow_dispatch' && inputs.action == 'infra-hotfix' && github.ref == 'refs/heads/main') || (github.event_name == 'push' && needs.plan.outputs.infrastructure_changed == 'true')) }}
     runs-on: ubuntu-latest
     environment: production
-    permissions:
-      contents: read
-    timeout-minutes: 25
-    concurrency:
-      group: infra-hotfix
-      cancel-in-progress: false
+    timeout-minutes: 10
     steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - name: Apply internal brokers and client configuration
+      - name: Verify datastore connectivity and retire duplicate pods
         env:
           SSH_KEY: ${{ secrets.FT84_SSH_PRIVATE_KEY }}
           SSH_KNOWN_HOSTS: ${{ vars.FT84_SSH_KNOWN_HOSTS }}
           SSH_HOST: ${{ vars.FT84_SSH_HOST }}
-          SSH_USER: ${{ vars.FT84_SSH_USER }}
-          SSH_PORT: ${{ vars.FT84_SSH_PORT }}
-          BOOKING_ENV: ${{ secrets.ENV_BOOKING_SERVICE }}
-          KEYCLOAK_ENV: ${{ secrets.ENV_KEYCLOAK }}
         run: |
           set -euo pipefail
-          test -n "$SSH_KEY" && test -n "$SSH_KNOWN_HOSTS" && test -n "$SSH_HOST" && test -n "$SSH_USER" && test -n "$SSH_PORT"
           umask 077
           dir=$(mktemp -d)
           trap 'rm -rf -- "$dir"' EXIT
-          mkdir "$dir/bundle"
-          mkdir "$dir/bundle/configmaps"
-          cp deploy/k8s/infrastructure/redis-rabbitmq.yaml "$dir/bundle/"
-          cp deploy/rabbitmq/rabbitmq.conf deploy/rabbitmq/definitions.json "$dir/bundle/"
-          for service in api-gateway assistant-service booking-service event-service payment-service ticket-service user-service; do
-            cp "deploy/k8s/$service/configmap.yaml" "$dir/bundle/configmaps/$service.yaml"
-          done
-          extract() {
-            local source=$1 key=$2 result
-            result=$(printf '%s\n' "$source" | tr -d '\r' | awk -v key="$key" 'index($0, key "=") == 1 { print substr($0, length(key) + 2); exit }')
-            if [ -z "$result" ] || printf '%s' "$result" | LC_ALL=C grep -q '[[:cntrl:]]'; then return 1; fi
-            printf '%s' "$result"
-          }
-          redis_password=$(extract "$BOOKING_ENV" REDIS_PASSWORD)
-          rabbitmq_app_password=$(extract "$BOOKING_ENV" RABBITMQ_PASSWORD)
-          rabbitmq_identity_username=$(extract "$KEYCLOAK_ENV" FT_IDENTITY_RABBITMQ_USERNAME)
-          rabbitmq_identity_password=$(extract "$KEYCLOAK_ENV" FT_IDENTITY_RABBITMQ_PASSWORD)
-          put() { printf '%s=%s\n' "$1" "$2" >> "$dir/bundle/infra-secret.env"; }
-          put REDIS_PASSWORD "$redis_password"
-          put RABBITMQ_APP_PASSWORD "$rabbitmq_app_password"
-          put RABBITMQ_IDENTITY_USERNAME "$rabbitmq_identity_username"
-          put RABBITMQ_IDENTITY_PASSWORD "$rabbitmq_identity_password"
-          put RABBITMQ_ADMIN_PASSWORD "$(openssl rand -hex 24)"
-          chmod 600 "$dir/bundle/infra-secret.env"
-          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then touch "$dir/bundle/manual-deploy"; fi
-          [[ "$GITHUB_RUN_ID" =~ ^[0-9]+$ && "$GITHUB_RUN_ATTEMPT" =~ ^[0-9]+$ ]]
-          remote_dir="/run/flash-ticket-infra-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           printf '%s\n' "$SSH_KEY" > "$dir/key"
           printf '%s\n' "$SSH_KNOWN_HOSTS" > "$dir/known_hosts"
-          opts=(-i "$dir/key" -p "$SSH_PORT" -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=15 -o "UserKnownHostsFile=$dir/known_hosts")
-          # shellcheck disable=SC2029 # remote_dir must be expanded by the GitHub runner before SSH
-          tar -C "$dir/bundle" -cf - . | ssh "${opts[@]}" "$SSH_USER@$SSH_HOST" "sudo install -d -m 700 '$remote_dir' && sudo tar -C '$remote_dir' -xf -"
-          # shellcheck disable=SC2029 # pass the validated temporary path as the remote script argument
-          ssh "${opts[@]}" "$SSH_USER@$SSH_HOST" "sudo bash -s -- '$remote_dir'" <<'REMOTE'
+          ssh -i "$dir/key" -o BatchMode=yes -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$dir/known_hosts" "ubuntu@$SSH_HOST" 'bash -s' <<'REMOTE'
           set -euo pipefail
-          dir=$1
-          case "$dir" in /run/flash-ticket-infra-[0-9]*-[0-9]*) ;; *) exit 1 ;; esac
-          trap 'rm -rf -- "$dir"' EXIT
           exec 9>/opt/flash-ticket-app/state/k8s/deploy.lock
-          flock -w 60 9
-          had_redis=false
-          had_rabbitmq=false
-          kubectl -n flash-ticket get statefulset redis >/dev/null 2>&1 && had_redis=true || true
-          kubectl -n flash-ticket get statefulset rabbitmq >/dev/null 2>&1 && had_rabbitmq=true || true
-          kubectl -n flash-ticket create secret generic flash-ticket-infra-secret --from-env-file="$dir/infra-secret.env" --dry-run=client -o yaml | kubectl apply -f -
-          kubectl -n flash-ticket create configmap rabbitmq-config --from-file=rabbitmq.conf="$dir/rabbitmq.conf" --from-file=definitions.json="$dir/definitions.json" --dry-run=client -o yaml | kubectl apply -f -
-          kubectl apply -f "$dir/redis-rabbitmq.yaml"
-          if [ "$had_redis" = true ]; then kubectl -n flash-ticket rollout restart statefulset/redis; fi
-          if [ "$had_rabbitmq" = true ]; then kubectl -n flash-ticket rollout restart statefulset/rabbitmq; fi
-          wait_broker() {
-            name=$1
-            desired_revision=$(kubectl -n flash-ticket get statefulset "$name" -o jsonpath='{.status.updateRevision}')
-            pod_revision=$(kubectl -n flash-ticket get pod "$name-0" --ignore-not-found -o jsonpath='{.metadata.labels.controller-revision-hash}')
-            pod_ready=$(kubectl -n flash-ticket get pod "$name-0" --ignore-not-found -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')
-            # StatefulSet có thể chờ mãi pod lỗi ở revision cũ; tạo lại pod để nhận template mới.
-            if [ -n "$desired_revision" ] && [ -n "$pod_revision" ] && [ "$pod_revision" != "$desired_revision" ] && [ "$pod_ready" = False ]; then
-              kubectl -n flash-ticket delete pod "$name-0" --wait=true --timeout=60s
-            fi
-            if ! kubectl -n flash-ticket rollout status "statefulset/$name" --timeout=600s; then
-              kubectl -n flash-ticket get pods -l "app.kubernetes.io/name=$name" -o wide || true
-              kubectl -n flash-ticket describe pods -l "app.kubernetes.io/name=$name" || true
-              kubectl -n flash-ticket logs -l "app.kubernetes.io/name=$name" --all-containers --tail=100 --prefix=true || true
-              kubectl -n flash-ticket get events --sort-by=.lastTimestamp | tail -n 30 || true
-              return 1
-            fi
-          }
-          wait_broker redis
-          wait_broker rabbitmq
-          kubectl -n flash-ticket wait --for=condition=Ready pod -l app.kubernetes.io/name=redis --timeout=30s
-          kubectl -n flash-ticket wait --for=condition=Ready pod -l app.kubernetes.io/name=rabbitmq --timeout=30s
-          kubectl -n flash-ticket get endpoints redis rabbitmq
-          kubectl apply -f "$dir/configmaps"
-          if [ -f "$dir/manual-deploy" ]; then
-            kubectl -n flash-ticket set env deployment/keycloak FT_IDENTITY_RABBITMQ_HOST=rabbitmq
-            kubectl -n flash-ticket rollout status deployment/keycloak --timeout=600s
-            services=(api-gateway assistant-service booking-service event-service payment-service ticket-service user-service)
-            for service in "${services[@]}"; do kubectl -n flash-ticket rollout restart "deployment/$service"; done
-            mkdir -p "$dir/rollouts"
-            pids=()
-            for service in "${services[@]}"; do
-              (kubectl -n flash-ticket rollout status "deployment/$service" --timeout=600s >"$dir/rollouts/$service.log" 2>&1; echo $? >"$dir/rollouts/$service.status") &
-              pids+=("$!")
-            done
-            failed=0
-            for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
-            for service in "${services[@]}"; do
-              cat "$dir/rollouts/$service.log"
-              if [ "$(cat "$dir/rollouts/$service.status" 2>/dev/null || echo 1)" != 0 ]; then
-                kubectl -n flash-ticket get pods -l "app.kubernetes.io/name=$service" -o wide || true
-                kubectl -n flash-ticket logs "deployment/$service" --all-containers --tail=100 || true
-                kubectl -n flash-ticket get events --sort-by=.lastTimestamp | tail -n 30 || true
-                failed=1
-              fi
-            done
-            test "$failed" -eq 0
-          fi
+          flock -w 600 9
+          python3 - <<'PY'
+          import json, socket, subprocess
+          configs = json.loads(subprocess.check_output(['kubectl', '-n', 'flash-ticket', 'get', 'configmaps', '-o', 'json']))
+          for item in configs['items']:
+              for key in ('REDIS_HOST', 'RABBITMQ_HOST'):
+                  value = item.get('data', {}).get(key)
+                  assert value is None or value == '10.110.1.13', 'Consumer still uses a legacy broker'
+          deployment = json.loads(subprocess.check_output(['kubectl', '-n', 'flash-ticket', 'get', 'deploy', 'keycloak', '-o', 'json']))
+          env = deployment['spec']['template']['spec']['containers'][0]['env']
+          assert any(e['name'] == 'FT_IDENTITY_RABBITMQ_HOST' and e.get('value') == '10.110.1.13' for e in env)
+          for port in (6379, 5672, 27017):
+              with socket.create_connection(('10.110.1.13', port), timeout=5):
+                  print('External datastore port reachable:', port)
+          PY
+          # Preserve PVCs and old data; no duplicate broker pods on application workers.
+          kubectl -n flash-ticket scale statefulset redis rabbitmq --replicas=0
           REMOTE
 
   postgres-worker-access:
@@ -449,6 +365,106 @@ jobs:
       rabbitmq: false
       mode: recreate
     secrets: inherit
+
+  worker-recovery:
+    name: Configure automatic worker recovery
+    if: ${{ github.event_name == 'workflow_dispatch' && (inputs.action == 'worker-recovery' || inputs.action == 'eco-worker') && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 20
+    concurrency:
+      group: worker-maintenance
+      cancel-in-progress: false
+    steps:
+      - name: Configure recovery and optional economical placement
+        env:
+          SSH_KEY: ${{ secrets.FT84_SSH_PRIVATE_KEY }}
+          SSH_KNOWN_HOSTS: ${{ vars.FT84_SSH_KNOWN_HOSTS }}
+          SSH_HOST: ${{ vars.FT84_SSH_HOST }}
+          MODE: ${{ inputs.action }}
+          ECO_NODE: ${{ inputs.eco_node }}
+        run: |
+          set -euo pipefail
+          umask 077
+          dir=$(mktemp -d)
+          trap 'rm -rf -- "$dir"' EXIT
+          printf '%s\n' "$SSH_KEY" > "$dir/key"
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > "$dir/known_hosts"
+          encoded=$(printf '%s\n%s' "$MODE" "$ECO_NODE" | base64 -w0)
+          # shellcheck disable=SC2029
+          ssh -i "$dir/key" -o BatchMode=yes -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$dir/known_hosts" "ubuntu@$SSH_HOST" "sudo bash -s -- '$encoded'" <<'REMOTE'
+          set -euo pipefail
+          exec 9>/opt/flash-ticket-app/state/k8s/worker-maintenance.lock
+          flock -w 600 9
+          install -d -m 755 /usr/local/lib/flash-ticket
+          cat > /usr/local/lib/flash-ticket/worker-recovery.py <<'PY'
+          import json, subprocess
+          nodes = json.loads(subprocess.check_output(['k3s', 'kubectl', 'get', 'nodes', '-o', 'json']))
+          for node in nodes['items']:
+              meta, spec = node['metadata'], node['spec']
+              if 'node-role.kubernetes.io/control-plane' in meta.get('labels', {}):
+                  continue
+              if not any(c['type'] == 'Ready' and c['status'] == 'True' for c in node['status']['conditions']):
+                  continue
+              name = meta['name']
+              powered_off = any(t['key'] == 'node.kubernetes.io/out-of-service' and t.get('value') == 'ec2-stopped' for t in spec.get('taints', []))
+              if powered_off:
+                  subprocess.run(['k3s', 'kubectl', 'taint', 'node', name, 'node.kubernetes.io/out-of-service:NoExecute-'], check=True)
+              # A new boot ID distinguishes a real EC2 stop/start from a merely cordoned live node.
+              old_boot = meta.get('annotations', {}).get('flash-ticket/eco-boot-id')
+              if old_boot and old_boot != node['status']['nodeInfo']['bootID']:
+                  subprocess.run(['k3s', 'kubectl', 'uncordon', name], check=True)
+                  subprocess.run(['k3s', 'kubectl', 'annotate', 'node', name, 'flash-ticket/eco-boot-id-'], check=True)
+          PY
+          cat > /etc/systemd/system/flash-ticket-worker-recovery.service <<'UNIT'
+          [Unit]
+          Description=Recover ready Flash Ticket workers after EC2 start
+          After=k3s.service
+          [Service]
+          Type=oneshot
+          ExecStart=/usr/bin/python3 /usr/local/lib/flash-ticket/worker-recovery.py
+          UNIT
+          cat > /etc/systemd/system/flash-ticket-worker-recovery.timer <<'UNIT'
+          [Unit]
+          Description=Check returning Flash Ticket workers
+          [Timer]
+          OnBootSec=30
+          OnUnitActiveSec=20
+          [Install]
+          WantedBy=timers.target
+          UNIT
+          systemctl daemon-reload
+          systemctl enable --now flash-ticket-worker-recovery.timer
+          args=$(printf '%s' "$1" | base64 --decode)
+          mode=$(printf '%s\n' "$args" | head -1)
+          target=$(printf '%s\n' "$args" | tail -1)
+          if [ "$mode" = eco-worker ]; then
+            exec 8>/opt/flash-ticket-app/state/k8s/deploy.lock
+            flock -w 600 8
+            python3 - "$target" <<'PY'
+          import json, re, subprocess, sys
+          target = sys.argv[1]
+          assert re.fullmatch(r'[a-z0-9-]+', target)
+          nodes = json.loads(subprocess.check_output(['k3s', 'kubectl', 'get', 'nodes', '-o', 'json']))['items']
+          selected = next(n for n in nodes if n['metadata']['name'] == target)
+          assert selected['metadata']['labels'].get('flash-ticket/role') == 'application'
+          assert any(c['type'] == 'Ready' and c['status'] == 'True' for c in selected['status']['conditions'])
+          memory = selected['status']['allocatable']['memory']
+          assert memory.endswith('Ki') and int(memory[:-2]) >= 7 * 1024 * 1024, 'Eco worker needs at least 8 GB RAM'
+          subprocess.run(['k3s', 'kubectl', 'uncordon', target], check=True)
+          for n in nodes:
+              name = n['metadata']['name']
+              if name == target or n['metadata']['labels'].get('flash-ticket/role') != 'application':
+                  continue
+              if not any(c['type'] == 'Ready' and c['status'] == 'True' for c in n['status']['conditions']):
+                  continue
+              boot = n['status']['nodeInfo']['bootID']
+              subprocess.run(['k3s', 'kubectl', 'annotate', 'node', name, 'flash-ticket/eco-boot-id=' + boot, '--overwrite'], check=True)
+              subprocess.run(['k3s', 'kubectl', 'drain', name, '--ignore-daemonsets', '--delete-emptydir-data', '--disable-eviction', '--timeout=600s'], check=True)
+          PY
+            kubectl -n flash-ticket wait --for=condition=Available deploy --all --timeout=600s
+          fi
+          REMOTE
 
   offline-workers:
     name: Recover pods from powered-off workers
