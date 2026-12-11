@@ -6,9 +6,9 @@ on:
   workflow_dispatch:
     inputs:
       action:
-        description: "deploy/restart/rollback; ingress; postgres-promote = promote ft176; infra-hotfix = setup Redis/RabbitMQ in-cluster"
+        description: "deploy/restart/rollback; ingress; postgres-promote = promote ft176; postgres-worker-access = allow K3s nodes to PostgreSQL; infra-hotfix = setup Redis/RabbitMQ in-cluster"
         type: choice
-        options: [deploy, restart, rollback, ingress, postgres-promote, infra-hotfix]
+        options: [deploy, restart, rollback, ingress, postgres-promote, postgres-worker-access, infra-hotfix]
         default: deploy
       service:
         description: 'Service name, "all", or "k8s" (groups not allowed for rollback)'
@@ -32,7 +32,7 @@ permissions: {}
 jobs:
   plan:
     name: Plan
-    if: ${{ inputs.action != 'ingress' && inputs.action != 'postgres-promote' && inputs.action != 'infra-hotfix' }}
+    if: ${{ inputs.action != 'ingress' && inputs.action != 'postgres-promote' && inputs.action != 'postgres-worker-access' && inputs.action != 'infra-hotfix' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -250,6 +250,91 @@ jobs:
             done
             test "$failed" -eq 0
           fi
+          REMOTE
+
+  postgres-worker-access:
+    name: Allow K3s node networks on PostgreSQL
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.action == 'postgres-worker-access' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 15
+    concurrency:
+      group: postgres-config
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Update PostgreSQL host access through bastion
+        env:
+          BASTION_KEY: ${{ secrets.FT84_SSH_PRIVATE_KEY }}
+          TARGET_KEY_FT119: ${{ secrets.FT119_SSH_PRIVATE_KEY }}
+          TARGET_KEY_FT176: ${{ secrets.FT176_SSH_PRIVATE_KEY }}
+          TARGET_KEY_FT84: ${{ secrets.FT84_SSH_PRIVATE_KEY }}
+          BASTION_KNOWN_HOSTS: ${{ vars.FT84_SSH_KNOWN_HOSTS }}
+          BASTION_HOST: ${{ vars.FT84_SSH_HOST }}
+          BASTION_USER: ${{ vars.FT84_SSH_USER }}
+          BASTION_PORT: ${{ vars.FT84_SSH_PORT }}
+        run: |
+          set -euo pipefail
+          test -n "$BASTION_KEY" && test -n "$TARGET_KEY_FT119" && test -n "$TARGET_KEY_FT176" && test -n "$TARGET_KEY_FT84"
+          test -n "$BASTION_KNOWN_HOSTS" && test -n "$BASTION_HOST" && test -n "$BASTION_USER" && test -n "$BASTION_PORT"
+          [[ $BASTION_HOST =~ ^[A-Za-z0-9.-]+$ && $BASTION_USER =~ ^[A-Za-z0-9_-]+$ && $BASTION_PORT =~ ^[0-9]+$ ]]
+          umask 077
+          dir=$(mktemp -d "$RUNNER_TEMP/postgres-hba.XXXXXXXX")
+          trap 'rm -rf -- "$dir"' EXIT
+          printf '%s\n' "$BASTION_KEY" > "$dir/bastion-key"
+          printf '%s\n' "$TARGET_KEY_FT119" > "$dir/target-ft119-key"
+          printf '%s\n' "$TARGET_KEY_FT176" > "$dir/target-ft176-key"
+          printf '%s\n' "$TARGET_KEY_FT84" > "$dir/target-ft84-key"
+          printf '%s\n' "$BASTION_KNOWN_HOSTS" > "$dir/known_hosts"
+          printf '%s\n' '10.110.1.11 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKISBHMQC0RgwFNz4qC2zuOxxsHe5o5eVVZHNRCPo33B' >> "$dir/known_hosts"
+          chmod 600 "$dir"/*
+          cat > "$dir/ssh_config" <<EOF
+          Host ft84-bastion
+            HostName $BASTION_HOST
+            User $BASTION_USER
+            Port $BASTION_PORT
+            IdentityFile $dir/bastion-key
+            IdentitiesOnly yes
+            StrictHostKeyChecking yes
+            UserKnownHostsFile $dir/known_hosts
+          Host lvm1112-primary
+            HostName 10.110.1.11
+            User ubuntu
+            Port 22
+            IdentityFile $dir/target-ft119-key
+            IdentityFile $dir/target-ft176-key
+            IdentityFile $dir/target-ft84-key
+            IdentitiesOnly yes
+            ProxyJump ft84-bastion
+            StrictHostKeyChecking yes
+            UserKnownHostsFile $dir/known_hosts
+            ConnectTimeout 15
+          EOF
+          remote_file="/tmp/postgres-worker-access-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.hba"
+          [[ $GITHUB_RUN_ID =~ ^[0-9]+$ && $GITHUB_RUN_ATTEMPT =~ ^[0-9]+$ ]]
+          scp -F "$dir/ssh_config" deploy/migration/k6-capacity/postgres-worker-access.hba "lvm1112-primary:$remote_file"
+          ssh -F "$dir/ssh_config" lvm1112-primary "sudo bash -s -- '$remote_file'" <<'REMOTE'
+          set -euo pipefail
+          snippet=$1
+          case "$snippet" in /tmp/postgres-worker-access-[0-9]*-[0-9]*.hba) ;; *) exit 1 ;; esac
+          trap 'rm -f -- "$snippet"' EXIT
+          hba=/opt/flash-ticket-infra/postgres/tls/pg_hba.conf
+          test -f "$hba" && test ! -L "$hba"
+          while IFS= read -r rule; do
+            case "$rule" in
+              'hostssl keycloak_db keycloak_admin 172.31.0.0/16 scram-sha-256'|\
+              'hostssl keycloak_db keycloak_admin 10.80.0.0/16 scram-sha-256'|\
+              'hostssl keycloak_db keycloak_admin 10.90.0.0/16 scram-sha-256') ;;
+              *) exit 1 ;;
+            esac
+            grep -Fxq -- "$rule" "$hba" || sed -i "1i $rule" "$hba"
+          done < "$snippet"
+          docker exec -u postgres flash-ticket-postgresql-primary psql -X -v ON_ERROR_STOP=1 -d postgres -c 'SELECT pg_reload_conf();'
           REMOTE
 
   postgres-promote:
