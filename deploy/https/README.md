@@ -88,6 +88,19 @@ hiện có; không tự merge hoặc bypass bảo vệ nhánh.
 
 ## 1. Cài DNS tại Nhân Hòa — phần bạn cần thao tác
 
+### Cấu hình tiết kiệm chi phí ngày 12/12/2026
+
+Ingress chạy trên control plane `ft84`, có IP cố định `52.64.237.84`, để việc
+tắt các worker không làm mất điểm vào web. Traefik và ServiceLB có toleration
+cho control plane đang cordon; không uncordon control plane để chạy ứng dụng.
+Triển khai bằng workflow **CD**, `action=ingress`, `service=k8s`; workflow lưu
+`traefik-config.yaml` vào manifest tự triển khai của K3s và kiểm tra HTTPS tại
+IP nội bộ control plane. Kiểm tra này chỉ chứng minh đường ingress nhận HTTPS;
+cần kiểm tra riêng frontend, API dữ liệu và đăng nhập sau khi rollout ứng dụng.
+
+Hai bản ghi DNS bên dưới phải trỏ về control plane, thay IP worker cũ
+`54.79.173.176`. Worker chạy ứng dụng vẫn phải đủ RAM và các Pod phải Ready.
+
 Đăng nhập trang quản lý dịch vụ Nhân Hòa, chọn domain **sondimid.cloud**, mở
 **Quản lý DNS / Quản trị bản ghi** (hệ thống ZoneDNS). Nếu tài khoản domain và tài
 khoản quản trị DNS khác nhau, dùng thông tin quản trị DNS do Nhân Hòa cung cấp;

@@ -13,11 +13,10 @@ spec:
         maxUnavailable: 1
         maxSurge: 0
     nodeSelector:
-      node-role.kubernetes.io/worker-ingress: 'true'
+      node-role.kubernetes.io/control-plane: 'true'
     tolerations:
-      - key: flash-ticket.io/dedicated
-        operator: Equal
-        value: datastore
+      - key: node.kubernetes.io/unschedulable
+        operator: Exists
         effect: NoSchedule
     resources:
       requests:
@@ -26,5 +25,7 @@ spec:
       limits:
         memory: 1Gi
     service:
+      annotations:
+        svccontroller.k3s.cattle.io/tolerations: '[{"key":"node.kubernetes.io/unschedulable","operator":"Exists","effect":"NoSchedule"}]'
       labels:
         svccontroller.k3s.cattle.io/lbpool: ft-ingress
