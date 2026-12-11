@@ -199,6 +199,42 @@ jobs:
               if [[ $MODE != rollback ]]; then
                 [[ -n $ENV_SECRET ]] || { echo "DEPLOY_REJECTED MISSING_ENV_SECRET $SERVICE"; exit 1; }
                 printf '%s\n' "$ENV_SECRET" > "$dir/bundle/candidate.env"
+                set_endpoint() {
+                  local key=$1 value=$2 file="$dir/bundle/candidate.env"
+                  if grep -q "^${key}=" "$file"; then
+                    sed -i -E "s|^${key}=.*|${key}=${value}|" "$file"
+                  else
+                    printf '%s=%s\n' "$key" "$value" >> "$file"
+                  fi
+                }
+                case "$SERVICE" in
+                  booking-service|event-service|payment-service|ticket-service)
+                    set_endpoint PG_RW_HOST 10.110.1.11
+                    set_endpoint PG_RO_HOST 10.110.1.12
+                    ;;
+                esac
+                if [[ $SERVICE == event-service ]]; then set_endpoint EVENT_REDIS_HOST 10.110.1.13; fi
+                if [[ $SERVICE == user-service ]]; then
+                  python3 - "$dir/bundle/candidate.env" <<'PY'
+          from pathlib import Path
+          import re
+          import sys
+
+          path = Path(sys.argv[1])
+          lines = path.read_text().splitlines()
+          keys = {"MONGO_URI", "USER_MONGO_URI"}
+          for index, line in enumerate(lines):
+              key, separator, value = line.partition("=")
+              if separator and key in keys:
+                  value = re.sub(
+                      r"^(mongodb(?:\+srv)?://(?:[^/@]+@)?)([^/:,?]+)",
+                      r"\g<1>10.110.1.13",
+                      value,
+                  )
+                  lines[index] = f"{key}={value}"
+          path.write_text("\n".join(lines) + "\n")
+          PY
+                fi
                 if [[ $SERVICE == payment-service ]]; then
                   [[ -n $VNPAY_TMN_CODE && -n $VNPAY_HASH_SECRET ]] || { echo "DEPLOY_REJECTED MISSING_VNPAY_SECRETS"; exit 1; }
                   sed -i '/^VNPAY_TMN_CODE=/d; /^VNPAY_HASH_SECRET=/d' "$dir/bundle/candidate.env"
@@ -294,6 +330,9 @@ jobs:
           kubectl apply -f "$input/deploy/k8s/namespace.yaml"
           if [[ -f $work/secret.yaml ]]; then
             kubectl apply -f "$work/secret.yaml" > /dev/null 2> "$work/secret.error" || fail SECRET_APPLY_FAILED
+            if [[ $service == user-service ]]; then
+              kubectl -n "$namespace" patch secret user-service-redis --type=merge -p '{"stringData":{"SPRING_DATA_REDIS_HOST":"10.110.1.13"}}' > /dev/null 2> "$work/secret.error" || fail REDIS_SECRET_PATCH_FAILED
+            fi
             if [[ -f $work/qr.yaml ]]; then
               kubectl apply -f "$work/qr.yaml" > /dev/null 2> "$work/secret.error" || fail QR_SECRET_APPLY_FAILED
             fi

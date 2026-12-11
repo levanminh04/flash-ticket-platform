@@ -7,7 +7,7 @@ metadata:
     app.kubernetes.io/name: event-service
     app.kubernetes.io/part-of: flash-ticket
 data:
-  EVENT_REDIS_HOST: redis
+  EVENT_REDIS_HOST: 10.110.1.13
   PG_WRITE_POOL_SIZE: '2'
   PG_READ_POOL_SIZE: '4'
   SERVER_ADDRESS: 0.0.0.0
@@ -17,7 +17,7 @@ data:
   EVENT_DEPENDENCY_WARMUP_ENABLED: 'false'
   KEYCLOAK_ISSUER_URI: https://auth.flashticket.sondimid.cloud/realms/flash-ticket
   EVENT_SERVICE_PORT: '8086'
-  RABBITMQ_HOST: rabbitmq
+  RABBITMQ_HOST: 10.110.1.13
   RABBITMQ_PORT: '5672'
   RABBITMQ_USERNAME: flash_ticket_app
   RABBITMQ_VHOST: /
