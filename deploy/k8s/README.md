@@ -1,5 +1,18 @@
 # Flash Ticket trên K3s — YAML thuần
 
+## Datastore cố định và chế độ tiết kiệm (12/12/2026)
+
+Quyết định mới thay hướng Redis/RabbitMQ trong cụm bên dưới: datastore chạy
+Docker trên EC2 lvm1112 cố định, app trỏ 10.110.1.13; hai StatefulSet cũ giữ
+replica=0 và giữ PVC. `CD / infra-hotfix` kiểm tra đường kết nối datastore và
+ngừng bản dư; không tạo lại broker hoặc thay password.
+
+`CD / worker-recovery` cài cơ chế tự phục hồi worker Ready sau khi bật EC2.
+`CD / eco-worker`, eco_node=ft-lvm2911-1, yêu cầu worker tối thiểu 8 GB,
+drain worker phụ trước khi operator stop EC2. Drain có thể gián đoạn singleton.
+Khi test tải, bật EC2 worker phụ; không join lại, warm-up cho HPA.
+Chi tiết và giới hạn: [plan](../../docs/java-workflow/plans/2026-12-12-fixed-datastores-elastic-workers.md).
+
 ## Worker đã tắt để tiết kiệm chi phí
 
 Trước khi dừng worker, drain workload khi node còn hoạt động. Nếu EC2 đã tắt
