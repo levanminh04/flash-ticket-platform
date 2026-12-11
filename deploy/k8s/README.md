@@ -11,7 +11,7 @@ ngừng bản dư; không tạo lại broker hoặc thay password.
 `CD / eco-worker`, eco_node=ft-lvm2911-1, yêu cầu worker tối thiểu 8 GB,
 drain worker phụ trước khi operator stop EC2. Drain có thể gián đoạn singleton.
 Khi test tải, bật EC2 worker phụ; không join lại, warm-up cho HPA.
-Chi tiết và giới hạn: [plan](../../docs/java-workflow/plans/2026-12-12-fixed-datastores-elastic-workers.md).
+Chi tiết và giới hạn: [hướng dẫn vận hành](operations.md).
 
 ## Worker đã tắt để tiết kiệm chi phí
 
