@@ -26,12 +26,12 @@ data:
   EUREKA_CLIENT_ENABLED: 'true'
   KEYCLOAK_ISSUER_URI: https://auth.flashticket.sondimid.cloud/realms/flash-ticket
   BOOKING_SERVICE_PORT: '8082'
-  RABBITMQ_HOST: rabbitmq
+  RABBITMQ_HOST: 10.110.1.13
   RABBITMQ_PORT: '5672'
   RABBITMQ_USERNAME: flash_ticket_app
   RABBITMQ_VHOST: /
   RABBITMQ_BUSINESS_EXCHANGE: business.ex
-  REDIS_HOST: redis
+  REDIS_HOST: 10.110.1.13
   REDIS_PORT: '6379'
   KEYCLOAK_TOKEN_URI: http://keycloak.flash-ticket.svc.cluster.local:8080/realms/flash-ticket/protocol/openid-connect/token
   BOOKING_DDL_AUTO: update

@@ -59,10 +59,10 @@ spec:
               containerPort: 8080
           env:
           - name: FT_IDENTITY_RABBITMQ_HOST
-            value: rabbitmq
+            value: 10.110.1.13
           # Driver chỉ chọn host đang cho phép ghi, kể cả sau khi secondary được promote.
           - name: KC_DB_URL
-            value: jdbc:postgresql://10.100.1.11:5432,10.80.1.147:5432/keycloak_db?targetServerType=primary&connectTimeout=3&hostRecheckSeconds=5&sslmode=require
+            value: jdbc:postgresql://10.110.1.11:5432,10.110.1.12:5432/keycloak_db?targetServerType=primary&connectTimeout=3&hostRecheckSeconds=5&sslmode=require
           - name: KC_DB_POOL_INITIAL_SIZE
             value: '5'
           - name: KC_DB_POOL_MIN_SIZE

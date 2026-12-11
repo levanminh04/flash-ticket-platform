@@ -12,9 +12,9 @@ data:
   EUREKA_CLIENT_ENABLED: 'true'
   KEYCLOAK_ISSUER_URI: https://auth.flashticket.sondimid.cloud/realms/flash-ticket
   USER_SERVICE_PORT: '8085'
-  REDIS_HOST: redis
+  REDIS_HOST: 10.110.1.13
   REDIS_PORT: '6379'
-  RABBITMQ_HOST: rabbitmq
+  RABBITMQ_HOST: 10.110.1.13
   RABBITMQ_PORT: '5672'
   RABBITMQ_USERNAME: flash_ticket_app
   RABBITMQ_VHOST: /
