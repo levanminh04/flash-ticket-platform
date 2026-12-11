@@ -345,7 +345,18 @@ jobs:
             if [[ -f $source_dir/$resource.yaml ]]; then kubectl apply -f "$source_dir/$resource.yaml"; fi
           done
           kubectl apply -f "$work/workload.yaml"
+          # HPA owns scaling; an inactive workload must first reach its declared minimum.
+          if [[ -f $source_dir/hpa.yaml ]]; then
+            replicas=$(kubectl -n "$namespace" get "$kind" "$service" -o jsonpath='{.spec.replicas}')
+            if [[ $replicas == 0 ]]; then
+              minimum=$(kubectl -n "$namespace" get hpa "$service" -o jsonpath='{.spec.minReplicas}')
+              [[ $minimum =~ ^[1-9][0-9]*$ ]] || fail INVALID_HPA_MINIMUM
+              kubectl -n "$namespace" scale "$kind/$service" --current-replicas=0 --replicas="$minimum"
+            fi
+          fi
           kubectl -n "$namespace" rollout status "$kind/$service" --timeout=3600s
+          available=$(kubectl -n "$namespace" get "$kind" "$service" -o jsonpath='{.status.availableReplicas}')
+          [[ $available =~ ^[1-9][0-9]*$ ]] || fail NO_AVAILABLE_REPLICAS
           # Chỉ lưu YAML source, không lưu Secret/snapshot hoặc cập nhật pointer legacy.
           mkdir -p "$app/releases/$sha/deploy/k8s"
           cp -R "$source_dir" "$app/releases/$sha/deploy/k8s/"
