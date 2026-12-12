@@ -126,3 +126,20 @@ Lưu riêng thông lượng API accepted và số đơn/vé thực hoàn tất; 
 
 Các file này đang được sửa song song ở session tối ưu. Khi merge, đối chiếu lại schedule,
 ngân sách fixture, cách tạo idempotency key và contract đối soát; không chép đè nguyên thư mục.
+
+### Cấu hình checkout mock ở production cho đợt mixed load
+
+ConfigMap Payment trong branch này trả `http://127.0.0.1:18091/checkout`;
+`SPRING_APPLICATION_JSON.vnpay` tham chiếu các biến URL/merchant/hash secret để
+đồng bộ cấu hình với env mà CD cấp. Kích hoạt sau khi merge/deploy Payment.
+Khởi động `vnpay-mock.mjs` trên chính máy chạy k6, với cùng `VNPAY_TMN_CODE` và
+`VNPAY_HASH_SECRET` của Payment được điền tương ứng vào `VNPAY_MOCK_TMN_CODE` và
+`VNPAY_MOCK_HASH_SECRET` trong file private. Không đổi/chia sẻ khóa trong Git hoặc log.
+Mock env cũng cần `K6_BASE_URL`, hai cờ cho phép production/ghi và `K6_VNPAY_MOCK_URL`
+như file mixed load. URL loopback do k6 mở; Payment server không gọi loopback này.
+
+Đây là checkout cho máy phát tải; trình duyệt trên máy khác sẽ không truy cập mock đó.
+Mock gửi IPN tới URL production qua HTTPS và xác minh chữ ký; Payment vẫn xử lý IPN,
+outbox và phát vé thực trong hệ thống. Chưa hỗ trợ mô phỏng hoàn tiền.
+Sau cửa sổ test, đổi `VNPAY_PAYMENT_URL` về URL sandbox qua CD trước khi dùng web
+thanh toán tương tác trở lại. API refund vẫn trỏ sandbox và không nằm trong bài mua vé này.
