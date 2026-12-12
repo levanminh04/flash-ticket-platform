@@ -76,7 +76,7 @@ spring:
     listener:
       simple:
         acknowledge-mode: manual
-        prefetch: 20
+        prefetch: ${PAYMENT_RABBIT_PREFETCH:2}
 
 app:
   db:
