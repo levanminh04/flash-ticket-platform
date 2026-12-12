@@ -8,8 +8,8 @@ metadata:
     app.kubernetes.io/part-of: flash-ticket
 data:
   EVENT_REDIS_HOST: 10.110.1.13
-  PG_WRITE_POOL_SIZE: '2'
-  PG_READ_POOL_SIZE: '4'
+  PG_WRITE_POOL_SIZE: '1'
+  PG_READ_POOL_SIZE: '2'
   SERVER_ADDRESS: 0.0.0.0
   EUREKA_SERVER_URL: http://discovery-server:8761/eureka/
   EUREKA_CLIENT_ENABLED: 'true'
