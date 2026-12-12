@@ -24,9 +24,15 @@ import tools.jackson.databind.JsonNode;
     name = "tbl_outbox_messages",
     schema = "payment_schema",
     indexes =
-        @Index(
-            name = "outbox_aggregate_history_idx",
-            columnList = "aggregate_id,occurred_at DESC,message_id DESC"))
+        {
+          @Index(
+              name = "outbox_aggregate_history_idx",
+              columnList = "aggregate_id,occurred_at DESC,message_id DESC"),
+          @Index(
+              name = "outbox_unpublished_due_message_idx",
+              columnList = "next_attempt_at,message_id",
+              options = "WHERE published_at IS NULL")
+        })
 @Getter
 @Setter
 @NoArgsConstructor(access = AccessLevel.PROTECTED)

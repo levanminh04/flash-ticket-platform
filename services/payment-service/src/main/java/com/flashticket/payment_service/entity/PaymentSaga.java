@@ -7,6 +7,7 @@ import jakarta.persistence.EnumType;
 import jakarta.persistence.Enumerated;
 import jakarta.persistence.FetchType;
 import jakarta.persistence.Id;
+import jakarta.persistence.Index;
 import jakarta.persistence.JoinColumn;
 import jakarta.persistence.JoinColumns;
 import jakarta.persistence.ManyToOne;
@@ -21,7 +22,13 @@ import lombok.NoArgsConstructor;
 import lombok.Setter;
 
 @Entity
-@Table(name = "tbl_payment_sagas", schema = "payment_schema")
+@Table(
+    name = "tbl_payment_sagas",
+    schema = "payment_schema",
+    indexes = @Index(
+        name = "saga_recoverable_due_order_idx",
+        columnList = "next_attempt_at,order_id",
+        options = "WHERE state IN ('WAITING_BOOKING','WAITING_TICKETS')"))
 @Getter
 @Setter
 @NoArgsConstructor(access = AccessLevel.PROTECTED)
