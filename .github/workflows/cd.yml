@@ -736,7 +736,8 @@ jobs:
           assert isinstance(names, list) and 0 < len(names) <= 20
           assert all(isinstance(n, str) and re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', n) for n in names)
           assert len(names) == len(set(names))
-          nodes = json.loads(subprocess.check_output(['kubectl', 'get', 'nodes', *names, '-o', 'json']))['items']
+          payload = json.loads(subprocess.check_output(['kubectl', 'get', 'nodes', *names, '-o', 'json']))
+          nodes = payload['items'] if payload.get('kind') == 'NodeList' else [payload]
           assert len(nodes) == len(names)
           for node in nodes:
               labels = node['metadata'].get('labels', {})
