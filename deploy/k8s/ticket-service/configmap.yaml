@@ -23,7 +23,8 @@ data:
   TICKET_OUTBOX_WAVE_SIZE: '32'
   TICKET_OUTBOX_POLL_DELAY: '20ms'
   TICKET_WORKER_BATCH_SIZE: '20'
-  TICKET_WORKER_POLL_DELAY: '1s'
+  # Quét bù hủy vé; tránh mỗi pod quét toàn kho mỗi giây khi test tải.
+  TICKET_WORKER_POLL_DELAY: '30s'
   PG_WRITE_POOL_SIZE: '4'
   PG_READ_POOL_SIZE: '2'
   SERVER_ADDRESS: 0.0.0.0

@@ -783,10 +783,30 @@ public class TicketService implements TicketOperations {
           if (!Boolean.TRUE.equals(jdbc.queryForObject(
               "SELECT EXISTS (SELECT 1 FROM ticket_schema.tbl_event_access_snapshots WHERE event_status='CANCELLED')",
               Boolean.class))) return 0;
+          // Lấy sự kiện hủy trước, giới hạn từng event => không quét cả kho khi không còn vé cần hủy.
           var changedHolders =
               jdbc.query(
-                  "UPDATE ticket_schema.tbl_tickets SET state='VOID',row_version=row_version+1 WHERE id IN (SELECT t.id FROM ticket_schema.tbl_tickets t JOIN ticket_schema.tbl_event_access_snapshots e ON e.event_id=t.event_id WHERE e.event_status='CANCELLED' AND t.state='VALID' ORDER BY t.id FOR UPDATE OF t SKIP LOCKED LIMIT ?) RETURNING holder_subject",
+                  """
+                  WITH cancelled_events AS MATERIALIZED (
+                    SELECT event_id FROM ticket_schema.tbl_event_access_snapshots
+                    WHERE event_status='CANCELLED'
+                  ), candidates AS MATERIALIZED (
+                    SELECT candidate.id FROM cancelled_events e
+                    CROSS JOIN LATERAL (
+                      SELECT t.id FROM ticket_schema.tbl_tickets t
+                      WHERE t.event_id=e.event_id AND t.state='VALID'
+                      ORDER BY t.id LIMIT ?
+                    ) candidate ORDER BY candidate.id LIMIT ?
+                  )
+                  UPDATE ticket_schema.tbl_tickets SET state='VOID',row_version=row_version+1
+                  WHERE state='VALID' AND id IN (
+                    SELECT t.id FROM ticket_schema.tbl_tickets t
+                    JOIN candidates c ON c.id=t.id WHERE t.state='VALID'
+                    ORDER BY t.id FOR UPDATE OF t SKIP LOCKED
+                  ) RETURNING holder_subject
+                  """,
                   (rs, rowNum) -> rs.getString("holder_subject"),
+                  batch,
                   batch);
           // Giữ số vé đã đổi; chỉ gom buyer để tránh invalidate lặp trong cùng batch.
           for (String buyerSubject : new HashSet<>(changedHolders)) {

@@ -112,7 +112,8 @@ class TicketPostgresIT {
             new JdbcTransactionManager(jdbc.getDataSource()),
             tokens,
             saga(),
-            applicationEventPublisher);
+            applicationEventPublisher,
+            new io.micrometer.core.instrument.simple.SimpleMeterRegistry());
     event = UUID.randomUUID();
     order = UUID.randomUUID();
     charge = UUID.randomUUID();
@@ -472,7 +473,8 @@ class TicketPostgresIT {
             new JdbcTransactionManager(jdbc.getDataSource()),
             tokens,
             saga(),
-            applicationEventPublisher);
+            applicationEventPublisher,
+            new io.micrometer.core.instrument.simple.SimpleMeterRegistry());
     assertThatThrownBy(() -> failing.issue(issue()))
         .isInstanceOf(com.flashticket.ticket_service.qr.QrUnavailableException.class);
     for (String table :
@@ -1176,7 +1178,8 @@ class TicketPostgresIT {
             new JdbcTransactionManager(jdbc.getDataSource()),
             tokens,
             saga(),
-            applicationEventPublisher);
+            applicationEventPublisher,
+            new io.micrometer.core.instrument.simple.SimpleMeterRegistry());
     jdbc.execute(
         "ALTER TABLE ticket_schema.tbl_tickets ADD CONSTRAINT ticket_test_fail_chunk CHECK (ordinal < 65)");
     try {
@@ -1271,7 +1274,8 @@ class TicketPostgresIT {
             new JdbcTransactionManager(jdbc.getDataSource()),
             tokens,
             saga(),
-            applicationEventPublisher);
+            applicationEventPublisher,
+            new io.micrometer.core.instrument.simple.SimpleMeterRegistry());
     watchedService.issue(command);
     assertThat(batchSizes).containsExactly(64, 1);
     assertThat(
@@ -1325,7 +1329,8 @@ class TicketPostgresIT {
             new JdbcTransactionManager(jdbc.getDataSource()),
             tokens,
             saga(),
-            applicationEventPublisher);
+            applicationEventPublisher,
+            new io.micrometer.core.instrument.simple.SimpleMeterRegistry());
     watchedService.listTickets(order, buyer);
     var groupedReads =
         org.mockito.Mockito.mockingDetails(watchedJdbc).getInvocations().stream()
