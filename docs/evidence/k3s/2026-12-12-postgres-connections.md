@@ -86,3 +86,18 @@ memory limit while changing the command argument from 70 to 150. PostgreSQL SQL
 responses were simulated for this mechanism test; it does not verify production
 replication. Test containers/volume/temp files were removed. Workflow YAML, embedded
 Python AST, Bash syntax, actionlint 1.7.12 and diff whitespace checks passed locally.
+
+## Engine API preflight
+
+Run [48990813240](https://github.com/levanminh04/flash-ticket-platform/actions/runs/48990813240)
+passed both role/streaming inspections at 70. Standby replacement creation was
+rejected by Docker; the original standby was renamed back and started, and primary
+was not restarted. The previous action hid the Docker response, so the exact
+rejection is not proven from that run.
+
+The action now reads the server API version instead of pinning 1.41, reports a
+bounded error message with environment values redacted, and first creates/removes
+a stopped probe using the desired payload before any database stop. No probe is
+started or removed with volumes. API/probe failure therefore leaves the original
+database running. Local Docker API 1.48 accepted this preflight; YAML, Python AST,
+Bash syntax, actionlint and diff checks passed. Runtime 150 is still unverified.
