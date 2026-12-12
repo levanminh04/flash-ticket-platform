@@ -6,9 +6,9 @@ on:
   workflow_dispatch:
     inputs:
       action:
-        description: "deploy/restart/rollback; postgres-connections = raise lvm1112 PostgreSQL connections to 150; postgres-worker-access; postgres-promote; ingress; infra-hotfix"
+        description: "deploy/restart/rollback; postgres-wal = reload primary WAL/checkpoint settings; postgres-connections = raise lvm1112 PostgreSQL connections to 150; postgres-worker-access; postgres-promote; ingress; infra-hotfix"
         type: choice
-        options: [deploy, restart, rollback, ingress, offline-workers, worker-recovery, eco-worker, postgres-promote, postgres-worker-access, postgres-connections, infra-hotfix]
+        options: [deploy, restart, rollback, ingress, offline-workers, worker-recovery, eco-worker, postgres-promote, postgres-worker-access, postgres-connections, postgres-wal, infra-hotfix]
         default: deploy
       service:
         description: 'Service name, "all", or "k8s" (groups not allowed for rollback)'
@@ -44,7 +44,7 @@ permissions: {}
 jobs:
   plan:
     name: Plan
-    if: ${{ inputs.action != 'ingress' && inputs.action != 'offline-workers' && inputs.action != 'worker-recovery' && inputs.action != 'eco-worker' && inputs.action != 'postgres-promote' && inputs.action != 'postgres-worker-access' && inputs.action != 'postgres-connections' && inputs.action != 'infra-hotfix' }}
+    if: ${{ inputs.action != 'ingress' && inputs.action != 'offline-workers' && inputs.action != 'worker-recovery' && inputs.action != 'eco-worker' && inputs.action != 'postgres-promote' && inputs.action != 'postgres-worker-access' && inputs.action != 'postgres-wal' && inputs.action != 'postgres-connections' && inputs.action != 'infra-hotfix' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -178,7 +178,7 @@ jobs:
 
   postgres-worker-access:
     name: Configure external PostgreSQL
-    if: ${{ github.event_name == 'workflow_dispatch' && (inputs.action == 'postgres-worker-access' || inputs.action == 'postgres-connections') && github.ref == 'refs/heads/main' }}
+    if: ${{ github.event_name == 'workflow_dispatch' && (inputs.action == 'postgres-worker-access' || inputs.action == 'postgres-connections' || inputs.action == 'postgres-wal') && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     environment: production
     timeout-minutes: 20
@@ -244,6 +244,49 @@ jobs:
           Host lvm1112-standby
             HostName 10.110.1.12
           EOF
+          if [ "$POSTGRES_ACTION" = postgres-wal ]; then
+          ssh -F "$dir/ssh_config" lvm1112-primary 'sudo python3 -' <<'PY'
+          import json, shutil, subprocess, time
+          container = 'flash-ticket-postgresql-primary'
+          def sql(query):
+              return subprocess.check_output(['docker', 'exec', '-u', 'postgres', container,
+                  'psql', '-X', '-v', 'ON_ERROR_STOP=1', '-At', '-d', 'postgres', '-c', query], text=True).strip()
+          def literal(value):
+              return "'" + str(value).replace("'", "''") + "'"
+          assert sql('SELECT pg_is_in_recovery()') == 'f', 'Target must be primary'
+          data_dir = sql('SHOW data_directory')
+          mounts = json.loads(subprocess.check_output(['docker', 'inspect', '--format', '{{json .Mounts}}', container], text=True))
+          mount = next(m for m in mounts if data_dir == m['Destination'] or data_dir.startswith(m['Destination'] + '/'))
+          assert shutil.disk_usage(mount['Source']).free >= 10 * 1024**3, 'Need 10 GiB free for WAL headroom'
+          targets = {'max_wal_size': '4GB', 'checkpoint_timeout': '10min', 'wal_compression': 'on'}
+          expected = {'max_wal_size': '4GB', 'checkpoint_timeout': '10min', 'wal_compression': 'pglz'}
+          names = ','.join(literal(name) for name in targets)
+          settings = json.loads(sql("SELECT json_object_agg(name, json_build_object('value', current_setting(name), 'source', source)) FROM pg_settings WHERE name IN (" + names + ")"))
+          assert all(row['source'] != 'command line' for row in settings.values()), 'Command-line options would override reload'
+          originals = json.loads(sql("SELECT coalesce(json_object_agg(name, setting), '{}'::json) FROM pg_file_settings WHERE sourcefile LIKE '%/postgresql.auto.conf' AND name IN (" + names + ") AND applied"))
+          durability = sql("SELECT json_build_object('fsync',current_setting('fsync'),'full_page_writes',current_setting('full_page_writes'),'synchronous_commit',current_setting('synchronous_commit'))")
+          print(json.dumps({'before': settings, 'targets': targets}), flush=True)
+          try:
+              for name, value in targets.items():
+                  sql('ALTER SYSTEM SET ' + name + ' = ' + literal(value))
+              assert sql('SELECT pg_reload_conf()') == 't'
+              for _ in range(20):
+                  actual = json.loads(sql('SELECT json_object_agg(name,current_setting(name)) FROM pg_settings WHERE name IN (' + names + ')'))
+                  if actual == expected:
+                      break
+                  time.sleep(1)
+              else:
+                  raise RuntimeError('WAL settings did not take effect')
+              assert sql("SELECT json_build_object('fsync',current_setting('fsync'),'full_page_writes',current_setting('full_page_writes'),'synchronous_commit',current_setting('synchronous_commit'))") == durability
+              print(json.dumps({'effective': actual, 'durability': json.loads(durability), 'restart': False}), flush=True)
+          except BaseException:
+              for name in targets:
+                  sql('ALTER SYSTEM SET ' + name + ' = ' + literal(originals[name]) if name in originals else 'ALTER SYSTEM RESET ' + name)
+              sql('SELECT pg_reload_conf()')
+              raise
+          PY
+          exit 0
+          fi
           if [ "$POSTGRES_ACTION" = postgres-connections ]; then
           configure_connections() {
           ssh -F "$dir/ssh_config" "lvm1112-$1" "sudo python3 - '$1' '$2'" <<'PY'
