@@ -272,6 +272,80 @@ jobs:
           assert sql('SHOW server_version_num').startswith('16'), 'Expected PostgreSQL 16'
           old_limit = sql('SHOW max_connections')
           assert old_limit in ('70', '150'), 'Unexpected connection limit; inspect before changing'
+          if not current['Config'].get('Labels', {}).get('com.docker.compose.project.working_dir'):
+              # Container tạo bằng docker run: lưu cấu hình gốc, dùng Engine API giữ nguyên HostConfig.
+              command = current['Config']['Cmd']
+              assert isinstance(command, list) and command.count('max_connections=' + old_limit) == 1
+              assert all(mount['Type'] in ('bind', 'volume') for mount in current['Mounts'])
+              settings_query = "SELECT json_build_object('shared_buffers', current_setting('shared_buffers'), 'work_mem', current_setting('work_mem'), 'synchronous_standby_names', current_setting('synchronous_standby_names'))"
+              settings = sql(settings_query)
+              replication_query = "SELECT count(*) FROM pg_stat_wal_receiver WHERE status = 'streaming'" if role == 'standby' else "SELECT count(*) FROM pg_stat_replication WHERE state = 'streaming'"
+              assert sql(replication_query) == '1', 'Expected streaming replication before changing container'
+              print(json.dumps({'role': role, 'operation': operation, 'layout': 'docker-run', 'max_connections': old_limit, 'settings': json.loads(settings)}), flush=True)
+              if operation == 'inspect':
+                  raise SystemExit(0)
+              if old_limit != '150':
+                  original = root / (container + '.before-connections-150.json')
+                  assert not original.is_symlink()
+                  if not original.exists():
+                      with os.fdopen(os.open(original, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'w') as snapshot:
+                          json.dump(current, snapshot)
+                  payload = copy.deepcopy(current['Config'])
+                  payload['Image'] = current['Image']
+                  payload['Cmd'] = ['max_connections=150' if value == 'max_connections=' + old_limit else value for value in command]
+                  payload['HostConfig'] = copy.deepcopy(current['HostConfig'])
+                  # Pin cả anonymous volume; không cho Engine tạo một PGDATA trống khi recreate.
+                  host = payload['HostConfig']
+                  covered = {bind.split(':')[1] for bind in host.get('Binds') or []}
+                  covered.update(mount['Target'] for mount in host.get('Mounts') or [])
+                  for mount in current['Mounts']:
+                      if mount['Destination'] not in covered:
+                          source = mount.get('Name') if mount['Type'] == 'volume' else mount['Source']
+                          assert source
+                          host.setdefault('Binds', [])
+                          host['Binds'] = (host['Binds'] or []) + [source + ':' + mount['Destination'] + (':rw' if mount['RW'] else ':ro')]
+                  endpoints = {}
+                  for name, network in current['NetworkSettings']['Networks'].items():
+                      if name in ('bridge', 'host', 'none'):
+                          continue
+                      endpoint = {key: network[key] for key in ('IPAMConfig', 'Links', 'DriverOpts') if network.get(key)}
+                      endpoint['Aliases'] = [alias for alias in network.get('Aliases') or [] if alias not in (current['Id'], current['Id'][:12])]
+                      endpoints[name] = endpoint
+                  if endpoints:
+                      payload['NetworkingConfig'] = {'EndpointsConfig': endpoints}
+                  desired = root / (container + '.connections-150.json')
+                  assert not desired.is_symlink()
+                  with os.fdopen(os.open(desired, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600), 'w') as config_file:
+                      os.chmod(desired, 0o600)
+                      json.dump(payload, config_file)
+                  backup_container = container + '-before-connections-150'
+                  assert subprocess.run(['docker', 'container', 'inspect', backup_container], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0, 'Backup container already exists; inspect before retry'
+                  run(['docker', 'stop', '--time', '120', container])
+                  run(['docker', 'rename', container, backup_container])
+                  try:
+                      result = subprocess.run(['curl', '--silent', '--show-error', '--fail', '--unix-socket', '/var/run/docker.sock', '-H', 'Content-Type: application/json', '--data-binary', '@' + str(desired), 'http://localhost/v1.41/containers/create?name=' + container], capture_output=True, text=True, timeout=30)
+                      assert result.returncode == 0, 'Docker Engine create failed; restore original container'
+                      assert json.loads(result.stdout).get('Id')
+                      created = inspect()
+                      mount_identity = lambda mounts: sorted((m['Type'], m.get('Name', ''), m['Source'], m['Destination'], m['RW']) for m in mounts)
+                      assert created['Image'] == current['Image'] and mount_identity(created['Mounts']) == mount_identity(current['Mounts']), 'Image or data mount changed'
+                      run(['docker', 'start', container])
+                  except Exception:
+                      subprocess.run(['docker', 'rm', '-f', container], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                      run(['docker', 'rename', backup_container, container])
+                      run(['docker', 'start', container])
+                      raise
+              deadline = time.monotonic() + 150
+              while time.monotonic() < deadline:
+                  try:
+                      assert sql('SHOW max_connections') == '150'
+                      assert sql('SELECT pg_is_in_recovery()') == recovery
+                      assert sql(settings_query) == settings and sql(replication_query) == '1'
+                      print(role + ': max_connections=150, original role and streaming replication verified', flush=True)
+                      raise SystemExit(0)
+                  except (AssertionError, subprocess.SubprocessError):
+                      time.sleep(3)
+              raise RuntimeError('PostgreSQL verification failed; stop before changing next server')
           labels = current['Config'].get('Labels', {})
           cwd = safe_path(labels['com.docker.compose.project.working_dir'])
           files = [safe_path(value) for value in labels['com.docker.compose.project.config_files'].split(',')]

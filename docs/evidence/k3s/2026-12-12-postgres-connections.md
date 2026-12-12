@@ -54,4 +54,35 @@ attempted when runtime verification fails; preserve evidence for inspection.
 Sources: [PostgreSQL 16 hot standby](https://www.postgresql.org/docs/16/hot-standby.html),
 [Docker Compose config](https://docs.docker.com/reference/cli/docker/compose/config/).
 
-Status at preparation: not deployed; runtime remains unverified at 150.
+## Docker-run layout found during CD
+
+Run [48988954020](https://github.com/levanminh04/flash-ticket-platform/actions/runs/48988954020)
+stopped at preflight: the live containers have no Compose labels. No database was
+restarted. The maintenance action now also supports this Docker-run layout:
+
+- Save original inspect metadata and desired create payload as root-only files
+  under `/opt/flash-ticket-infra/postgres`; these include secrets and are never logged.
+- Reuse the immutable running image ID, Config and HostConfig; change only the
+  `max_connections` argument. Pin any anonymous volume to its original name.
+- Preserve user-defined networks/aliases. Stop the original cleanly and rename it
+  to `<name>-before-connections-150`; keep it stopped as a recovery copy.
+- Create the replacement using the local Docker Engine API. Check image and mount
+  identities before starting it. If create/start fails, remove only the replacement
+  (without volumes), restore the original name and start the original.
+- The original role, unchanged memory/synchronous settings and streaming are still
+  required before touching the next database. A post-start verification failure
+  stops the action for inspection; it does not lower a standby under the primary.
+
+Subsequent runs at 150 only verify. An existing stopped backup blocks a repeat
+replacement at 70 until the previous attempt has been inspected. No container or
+volume pruning is performed. The active container remains configured at 150 on
+Docker restart; the saved desired payload records the deployment configuration.
+
+Status: runtime 150 is not yet verified; the first CD attempt did not restart DB.
+
+Local verification of the Docker-run block used a disposable Docker Engine 28
+container: recreate retained the immutable image, existing named volume, env and
+memory limit while changing the command argument from 70 to 150. PostgreSQL SQL
+responses were simulated for this mechanism test; it does not verify production
+replication. Test containers/volume/temp files were removed. Workflow YAML, embedded
+Python AST, Bash syntax, actionlint 1.7.12 and diff whitespace checks passed locally.
