@@ -17,6 +17,12 @@ spec:
         app.kubernetes.io/name: headlamp
         app.kubernetes.io/part-of: flash-ticket
     spec:
+      nodeSelector:
+        kubernetes.io/hostname: ft84
+      tolerations:
+        - key: node.kubernetes.io/unschedulable
+          operator: Exists
+          effect: NoSchedule
       serviceAccountName: headlamp
       automountServiceAccountToken: true
       securityContext:

@@ -1,5 +1,34 @@
 # Flash Ticket trên K3s — YAML thuần
 
+## Datastore cố định và chế độ tiết kiệm (12/12/2026)
+
+Quyết định mới thay hướng Redis/RabbitMQ trong cụm bên dưới: datastore chạy
+Docker trên EC2 lvm1112 cố định, app trỏ 10.110.1.13; hai StatefulSet cũ giữ
+replica=0 và giữ PVC. `CD / infra-hotfix` kiểm tra đường kết nối datastore và
+ngừng bản dư; không tạo lại broker hoặc thay password.
+
+`CD / worker-recovery` cài cơ chế tự phục hồi worker Ready sau khi bật EC2.
+`CD / eco-worker`, eco_node=ft-lvm2911-1, yêu cầu worker tối thiểu 8 GB,
+drain worker phụ trước khi operator stop EC2. Drain có thể gián đoạn singleton.
+Khi test tải, bật EC2 worker phụ; không join lại, warm-up cho HPA.
+Chi tiết và giới hạn: [hướng dẫn vận hành](operations.md).
+
+## Worker đã tắt để tiết kiệm chi phí
+
+Trước khi dừng worker, drain workload khi node còn hoạt động. Nếu EC2 đã tắt
+nhưng Pod còn kẹt `Terminating`, xác nhận chính xác instance ở trạng thái
+`stopped` qua AWS, không phải đang restart hoặc chỉ mất kết nối.
+Sau đó chạy CD với `action=offline-workers`, `service=k8s`,
+`offline_nodes` là JSON array tên worker và `workers_fenced=EC2_STOPPED`.
+Workflow từ chối control plane và node Ready, rồi đánh dấu worker bằng
+`node.kubernetes.io/out-of-service=ec2-stopped:NoExecute`. Kubernetes dọn Pod
+cũ để controller tạo Pod thay thế; workflow không xóa EC2, EBS hay PVC.
+
+Đây là cơ chế [non-graceful node shutdown của Kubernetes](https://kubernetes.io/docs/concepts/cluster-administration/node-shutdown/).
+Không dùng với node chưa xác nhận đã tắt vì có thể tạo hai bản sao workload
+cùng hoạt động. Khi đưa worker trở lại, phải gỡ taint `out-of-service`
+qua quy trình bảo trì được phê duyệt trước khi cho chạy workload.
+
 ## Đường triển khai hiện hành — source03/12/2026
 
 **Source dùng YAML thuần; thay đổi trong repo chỉ có hiệu lực sau CD.** Mở YAML từng service để xem cấu hình cuối, không Kustomize hoặc profile override. Các ghi nhận từ những đợt cũ nằm ở phần **Lịch sử** bên dưới; không dùng lệnh/helper cũ cho ordinary CD.

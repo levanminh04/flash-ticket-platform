@@ -7,12 +7,7 @@ export function classifyBooking(status, body, intent) {
   const items=body?.items;
   if (!UUID.test(body?.orderId??'') || body.eventId!==intent.eventId || body.state!=='PENDING_PAYMENT' || !Number.isFinite(Date.parse(body.expiresAt)) || !Array.isArray(items) || items.length!==1) return {kind:'contract',code:'INVALID_ORDER'};
   const item=items[0];
-  if(item.ticketTypeId!==intent.ticketTypeId||item.quantity!==intent.quantity||!Array.isArray(item.seats)) return {kind:'contract',code:'WRONG_ITEM'};
-  if(intent.mode==='QUANTITY') {
-    if(item.sectorId!=null||item.seats.length!==0) return {kind:'contract',code:'QUANTITY_HAS_SEAT'};
-  } else if(item.sectorId!==intent.sectorId||item.seats.length!==1||item.seats[0].seatId!==intent.seatId) {
-    return {kind:'contract',code:'WRONG_SEAT'};
-  }
+  if(item.ticketTypeId!==intent.ticketTypeId||item.sectorId!==intent.sectorId||item.quantity!==1||!Array.isArray(item.seats)||item.seats.length!==1||item.seats[0].seatId!==intent.seatId) return {kind:'contract',code:'WRONG_SEAT'};
   return {kind:'success',orderId:body.orderId};
 }
 export function validateFullFlowEvidence({intent,order,payment,tickets,expectedTicketCount}) {
@@ -25,23 +20,17 @@ export function validateFullFlowEvidence({intent,order,payment,tickets,expectedT
     return {kind:'ambiguous',code:'FULL_FLOW_NOT_COMPLETED'};
   if(!Array.isArray(payment.refunds)||payment.refunds.length>0)
     return {kind:'contract',code:'FULL_FLOW_REFUND_OBSERVED'};
-  if(order.currency!=='VND'||payment.latestAttempt.currency!=='VND'
-    ||(intent.amount!=null&&(order.total!==intent.amount||payment.latestAttempt.amount!==intent.amount))
-    ||payment.latestAttempt.attemptId!==intent.attemptId)
+  if(order.currency!=='VND'||payment.latestAttempt.currency!=='VND'||order.total!==intent.amount||payment.latestAttempt.amount!==intent.amount||payment.latestAttempt.attemptId!==intent.attemptId)
     return {kind:'contract',code:'FULL_FLOW_PAYMENT_MISMATCH'};
   if(!Number.isInteger(expectedTicketCount)||expectedTicketCount<1||!Array.isArray(order.items)||order.items.length!==1||!Array.isArray(tickets.tickets)||tickets.tickets.length!==expectedTicketCount)
     return {kind:'contract',code:'FULL_FLOW_TICKET_COUNT_MISMATCH'};
   const [item]=order.items;
-  const quantityPurchase=intent.mode==='QUANTITY';
-  const matchingSeat=quantityPurchase
-    ? item.sectorId==null&&Array.isArray(item.seats)&&item.seats.length===0
-    : item.sectorId===intent.sectorId&&item.seats?.length===1&&item.seats[0].seatId===intent.seatId&&item.seats[0].seatLabel===intent.seatLabel;
-  if(item.orderItemId==null||item.ticketTypeId!==intent.ticketTypeId||item.quantity!==expectedTicketCount||!matchingSeat)
-    return {kind:'contract',code:quantityPurchase?'FULL_FLOW_QUANTITY_MISMATCH':'FULL_FLOW_SEAT_MISMATCH'};
+  const matchingSeat=item.seats?.length===1&&item.seats[0].seatId===intent.seatId&&item.seats[0].seatLabel===intent.seatLabel;
+  if(item.orderItemId==null||item.ticketTypeId!==intent.ticketTypeId||item.sectorId!==intent.sectorId||item.quantity!==expectedTicketCount||!matchingSeat)
+    return {kind:'contract',code:'FULL_FLOW_SEAT_MISMATCH'};
   const ticketIds=new Set();
   for(const ticket of tickets.tickets){
-    if(!UUID.test(ticket.ticketId??'')||ticketIds.has(ticket.ticketId)||ticket.eventId!==intent.eventId||ticket.orderItemId!==item.orderItemId
-      ||(quantityPurchase ? ticket.seatLabel!=null : ticket.seatLabel!==intent.seatLabel)||ticket.state!=='VALID')
+    if(!UUID.test(ticket.ticketId??'')||ticketIds.has(ticket.ticketId)||ticket.eventId!==intent.eventId||ticket.orderItemId!==item.orderItemId||ticket.seatLabel!==intent.seatLabel||ticket.state!=='VALID')
       return {kind:'contract',code:'FULL_FLOW_TICKET_MISMATCH'};
     ticketIds.add(ticket.ticketId);
   }
