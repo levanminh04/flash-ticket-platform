@@ -318,14 +318,31 @@ jobs:
                   with os.fdopen(os.open(desired, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600), 'w') as config_file:
                       os.chmod(desired, 0o600)
                       json.dump(payload, config_file)
+                  api_version = run(['docker', 'version', '--format', '{{.Server.APIVersion}}'])
+                  assert re.fullmatch(r'1\.[0-9]+', api_version), 'Unexpected Docker API version'
+                  def create_container(name):
+                      result = subprocess.run(['curl', '--silent', '--show-error', '--unix-socket', '/var/run/docker.sock', '-H', 'Content-Type: application/json', '--data-binary', '@' + str(desired), 'http://localhost/v' + api_version + '/containers/create?name=' + name], capture_output=True, text=True, timeout=30)
+                      assert result.returncode == 0, 'Docker Engine transport failed'
+                      body = json.loads(result.stdout)
+                      if not body.get('Id'):
+                          message = str(body.get('message', 'No container ID returned'))
+                          for value in payload.get('Env') or []:
+                              secret_value = value.partition('=')[2]
+                              if secret_value:
+                                  message = message.replace(secret_value, '[redacted]')
+                          raise RuntimeError('Docker Engine create failed: ' + message[:500])
+                  # Validate create trước downtime; probe không được start hoặc xóa volume.
+                  probe = container + '-capacity-preflight'
+                  assert subprocess.run(['docker', 'container', 'inspect', probe], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0, 'Probe already exists; inspect previous attempt'
+                  create_container(probe)
+                  run(['docker', 'rm', probe])
+                  print(role + ': Docker API ' + api_version + ' create preflight passed', flush=True)
                   backup_container = container + '-before-connections-150'
                   assert subprocess.run(['docker', 'container', 'inspect', backup_container], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0, 'Backup container already exists; inspect before retry'
                   run(['docker', 'stop', '--time', '120', container])
                   run(['docker', 'rename', container, backup_container])
                   try:
-                      result = subprocess.run(['curl', '--silent', '--show-error', '--fail', '--unix-socket', '/var/run/docker.sock', '-H', 'Content-Type: application/json', '--data-binary', '@' + str(desired), 'http://localhost/v1.41/containers/create?name=' + container], capture_output=True, text=True, timeout=30)
-                      assert result.returncode == 0, 'Docker Engine create failed; restore original container'
-                      assert json.loads(result.stdout).get('Id')
+                      create_container(container)
                       created = inspect()
                       mount_identity = lambda mounts: sorted((m['Type'], m.get('Name', ''), m['Source'], m['Destination'], m['RW']) for m in mounts)
                       assert created['Image'] == current['Image'] and mount_identity(created['Mounts']) == mount_identity(current['Mounts']), 'Image or data mount changed'
