@@ -13,7 +13,7 @@ spec:
         maxUnavailable: 1
         maxSurge: 0
     nodeSelector:
-      node-role.kubernetes.io/control-plane: 'true'
+      flash-ticket.io/ingress: 'true'
     tolerations:
       - key: node.kubernetes.io/unschedulable
         operator: Exists
@@ -21,10 +21,12 @@ spec:
     resources:
       requests:
         cpu: 100m
-        memory: 256Mi
+        memory: 128Mi
       limits:
-        memory: 1Gi
+        memory: 512Mi
     service:
+      spec:
+        externalTrafficPolicy: Cluster
       annotations:
         svccontroller.k3s.cattle.io/tolerations: '[{"key":"node.kubernetes.io/unschedulable","operator":"Exists","effect":"NoSchedule"}]'
       labels:

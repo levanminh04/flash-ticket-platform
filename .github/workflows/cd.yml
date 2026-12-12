@@ -518,7 +518,7 @@ jobs:
           REMOTE
 
   ingress:
-    name: Configure ingress on control plane
+    name: Configure ingress workers
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.action == 'ingress' && github.ref == 'refs/heads/main' }}
     permissions:
       contents: read
@@ -556,6 +556,10 @@ jobs:
           kubectl wait --for=condition=Ready node -l node-role.kubernetes.io/control-plane=true --timeout=30s
           kubectl label node -l node-role.kubernetes.io/control-plane=true svccontroller.k3s.cattle.io/lbpool=ft-ingress svccontroller.k3s.cattle.io/enablelb=true --overwrite
           # K3s giữ nguồn HelmChartConfig qua restart; không sửa manifest Traefik do K3s quản lý.
+          ingress_nodes=(ft-lvm2911-1 ft-lvm2911-2 ft-sondimid-1 ft-sondimid-2 ft-phios-1 ft-lvm1112-1)
+          kubectl wait --for=condition=Ready "${ingress_nodes[@]/#/node/}" --timeout=120s
+          kubectl label nodes "${ingress_nodes[@]}" flash-ticket.io/ingress=true --overwrite
+          kubectl label nodes "${ingress_nodes[@]}" svccontroller.k3s.cattle.io/lbpool=ft-ingress svccontroller.k3s.cattle.io/enablelb=true --overwrite
           sudo install -m 600 /tmp/flash-ticket-traefik-config.yaml /var/lib/rancher/k3s/server/manifests/flash-ticket-traefik-config.yaml
           sudo kubectl apply -f /var/lib/rancher/k3s/server/manifests/flash-ticket-traefik-config.yaml
           # Toleration ServiceLB phải có hiệu lực cả trước khi Helm cập nhật Service.
