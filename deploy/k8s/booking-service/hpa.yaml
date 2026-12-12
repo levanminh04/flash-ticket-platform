@@ -25,7 +25,7 @@ spec:
       stabilizationWindowSeconds: 0
       policies:
       - type: Pods
-        value: 2
+        value: 3
         periodSeconds: 30
     scaleDown:
       stabilizationWindowSeconds: 300
