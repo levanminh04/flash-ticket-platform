@@ -10,7 +10,8 @@ import org.hibernate.annotations.JdbcTypeCode;
 import org.hibernate.type.SqlTypes;
 
 @Entity
-@Table(name = "tbl_tickets", schema = "ticket_schema")
+@Table(name = "tbl_tickets", schema = "ticket_schema", indexes = @Index(
+    name = "tickets_valid_event_id_idx", columnList = "event_id,id", options = "WHERE state='VALID'"))
 @Getter
 @Setter
 @NoArgsConstructor
