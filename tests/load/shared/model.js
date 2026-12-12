@@ -33,7 +33,7 @@ export function readSelection(index) {
 export const GET_ONLY_RAMP_SECONDS = 120;
 export const GET_ONLY_RAMP_DOWN_SECONDS = 15;
 
-export function arrivalScenario(exec, target, initialRate, steadySeconds, vus, drainSeconds, slowRamp = exec === 'readRequest') {
+export function arrivalScenario(exec, target, initialRate, steadySeconds, vus, drainSeconds, slowRamp = exec === 'readRequest', maxVUs = vus) {
   const lowRate = Math.min(target, initialRate);
   const rampDownSeconds = slowRamp ? GET_ONLY_RAMP_DOWN_SECONDS : 30;
   const steps = slowRamp ? Math.ceil(target / 500) : 1;
@@ -46,7 +46,7 @@ export function arrivalScenario(exec, target, initialRate, steadySeconds, vus, d
   });
   return {
     executor: 'ramping-arrival-rate', exec, startRate: 0, timeUnit: '1s',
-    preAllocatedVUs: vus, maxVUs: vus, gracefulStop: drainSeconds + 's',
+    preAllocatedVUs: vus, maxVUs, gracefulStop: drainSeconds + 's',
     stages: [
       { duration: '10s', target: lowRate },
       { duration: '10s', target: lowRate },
