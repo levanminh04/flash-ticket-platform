@@ -12,7 +12,7 @@ spec:
     kind: Deployment
     name: ticket-service
   minReplicas: 1
-  maxReplicas: 7
+  maxReplicas: 15
   metrics:
   - type: Resource
     resource:
