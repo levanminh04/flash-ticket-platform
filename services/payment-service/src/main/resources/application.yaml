@@ -1,3 +1,6 @@
+purchase:
+  stage-metrics-enabled: ${PURCHASE_STAGE_METRICS_ENABLED:false}
+
 server:
   port: ${PAYMENT_SERVICE_PORT:8083}
 
@@ -113,11 +116,14 @@ payment:
     error-cooldown: ${PAYMENT_OUTBOX_ERROR_COOLDOWN:PT1S}
     publish-batch-size: ${PAYMENT_OUTBOX_PUBLISH_BATCH_SIZE:20}
     wave-size: ${PAYMENT_OUTBOX_WAVE_SIZE:16}
+    max-waves: ${PAYMENT_OUTBOX_MAX_WAVES:4}
+    drain-budget: ${PAYMENT_OUTBOX_DRAIN_BUDGET:PT0.1S}
     batch-size: ${PAYMENT_WORKER_BATCH_SIZE:20}
     poll-delay: ${PAYMENT_OUTBOX_POLL_DELAY:1000}
   listeners:
     decision-concurrency: ${PAYMENT_DECISION_CONCURRENCY:1}
     issuance-concurrency: ${PAYMENT_ISSUANCE_CONCURRENCY:1}
+    completed-concurrency: ${PAYMENT_COMPLETED_CONCURRENCY:1}
   read-cache:
     key-prefix: ${PAYMENT_READ_CACHE_KEY_PREFIX:flash-ticket:dev:payment:client-read:v1:}
     payment-status-ttl: ${PAYMENT_STATUS_CACHE_TTL:PT10S}
@@ -130,6 +136,8 @@ payment:
     snapshot-path: /internal/v1/orders/{orderId}/purchase-snapshot
     connect-timeout: PT3S
     read-timeout: PT5S
+    max-connections: ${PAYMENT_BOOKING_MAX_CONNECTIONS:100}
+    connection-request-timeout: ${PAYMENT_BOOKING_CONNECTION_REQUEST_TIMEOUT:PT1S}
   exchange: ${RABBITMQ_BUSINESS_EXCHANGE:business.ex}
   queues:
     finance-configured: payment.finance-configured.q
@@ -188,6 +196,10 @@ eureka:
       enabled: true
 
 management:
+  metrics:
+    distribution:
+      percentiles-histogram:
+        "purchase.stage.duration": ${PURCHASE_STAGE_METRICS_ENABLED:false}
   health:
     redis:
       enabled: false

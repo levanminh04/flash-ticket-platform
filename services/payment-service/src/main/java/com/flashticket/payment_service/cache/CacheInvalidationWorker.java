@@ -105,7 +105,7 @@ public class CacheInvalidationWorker {
     List<CacheInvalidationJob> claimedJobs;
     try {
       // Proxy commit lease của cả nhóm trước Redis; không giữ connection khi SET.
-      claimedJobs = outbox.claimJobs(Math.min(batchSize, 20));
+      claimedJobs = outbox.claimJobs(Math.min(batchSize, 100));
     } catch (RuntimeException exception) {
       emptyPollStep = -1;
       nextPollAtNanos = System.nanoTime() + errorCooldown.toNanos();

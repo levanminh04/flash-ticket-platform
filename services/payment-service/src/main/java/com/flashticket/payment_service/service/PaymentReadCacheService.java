@@ -15,8 +15,8 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.dao.DataAccessException;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.event.TransactionPhase;
-import org.springframework.transaction.event.TransactionalEventListener;
+
+
 import tools.jackson.core.JacksonException;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -256,8 +256,10 @@ public class PaymentReadCacheService {
     return response;
   }
 
-  @TransactionalEventListener(phase = TransactionPhase.BEFORE_COMMIT, fallbackExecution = false)
+  @org.springframework.context.event.EventListener
   public void enqueuePaymentInvalidation(PaymentChangedEvent event) {
+    if (!org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive()
+        || !org.springframework.transaction.support.TransactionSynchronizationManager.isSynchronizationActive()) return;
     var generationKeys = new ArrayList<String>();
     if (paymentStatusTtl.isPositive())
       generationKeys.add(keyPrefix + "order:" + event.getOrderId() + ":generation");
@@ -266,8 +268,10 @@ public class PaymentReadCacheService {
     cacheInvalidationOutbox.enqueue(generationKeys);
   }
 
-  @TransactionalEventListener(phase = TransactionPhase.BEFORE_COMMIT, fallbackExecution = false)
+  @org.springframework.context.event.EventListener
   public void enqueueRefundInvalidation(RefundChangedEvent event) {
+    if (!org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive()
+        || !org.springframework.transaction.support.TransactionSynchronizationManager.isSynchronizationActive()) return;
     var generationKeys = new ArrayList<String>();
     if (paymentStatusTtl.isPositive())
       generationKeys.add(keyPrefix + "order:" + event.getOrderId() + ":generation");
@@ -280,8 +284,10 @@ public class PaymentReadCacheService {
     cacheInvalidationOutbox.enqueue(generationKeys);
   }
 
-  @TransactionalEventListener(phase = TransactionPhase.BEFORE_COMMIT, fallbackExecution = false)
+  @org.springframework.context.event.EventListener
   public void enqueueEventInvalidation(EventPaymentChangedEvent event) {
+    if (!org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive()
+        || !org.springframework.transaction.support.TransactionSynchronizationManager.isSynchronizationActive()) return;
     var generationKeys = new ArrayList<String>();
     if (refundProgressTtl.isPositive())
       generationKeys.add(keyPrefix + "event:" + event.getEventId() + ":refund-progress:generation");

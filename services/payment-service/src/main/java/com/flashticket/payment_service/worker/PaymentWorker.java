@@ -61,6 +61,11 @@ public class PaymentWorker {
   @Value("${payment.outbox.error-cooldown:PT1S}")
   private Duration outboxErrorCooldown = Duration.ofSeconds(1);
 
+  @Value("${payment.outbox.max-waves:4}")
+  private int maxWaves;
+  @Value("${payment.outbox.drain-budget:PT0.1S}")
+  private Duration drainBudget;
+
   private long nextPollAtNanos;
   private int emptyPollStep;
 
@@ -68,6 +73,15 @@ public class PaymentWorker {
       fixedDelayString = "${payment.outbox.poll-delay:1000}",
       initialDelayString = "${payment.worker.initial-delay:0}")
   public void publishOutbox() {
+    long drainStarted = System.nanoTime();
+    for (int wave = 0; wave < maxWaves; wave++) {
+      if (Thread.currentThread().isInterrupted() || (wave > 0 && System.nanoTime() - drainStarted >= drainBudget.toNanos())) break;
+      if (!publishOutboxWave()) break;
+    }
+  }
+
+  private boolean publishOutboxWave() {
+    boolean waveFailed = false;
     if (outboxPublishBatchSize < 1
         || waveSize < 1
         || waveSize > 32
@@ -82,8 +96,8 @@ public class PaymentWorker {
     if (outboxIdleMax.compareTo(Duration.ofMillis(100)) < 0
         || outboxErrorCooldown.compareTo(Duration.ofSeconds(1)) < 0)
       throw new IllegalArgumentException("Invalid outbox backoff configuration");
-    if (Thread.currentThread().isInterrupted()) return;
-    if (emptyPollStep != 0 && System.nanoTime() - nextPollAtNanos < 0) return;
+    if (Thread.currentThread().isInterrupted()) return false;
+    if (emptyPollStep != 0 && System.nanoTime() - nextPollAtNanos < 0) return false;
     long startedAt = System.nanoTime();
     long leaseNanos = lease.toNanos();
     long timeoutNanos = confirmTimeout.toNanos();
@@ -95,6 +109,7 @@ public class PaymentWorker {
           messaging.claimOutbox(
               now, now.plus(lease), Math.min(100, Math.min(outboxPublishBatchSize, waveSize)));
     } catch (RuntimeException databaseFailure) {
+        waveFailed = true;
       emptyPollStep = -1;
       nextPollAtNanos = System.nanoTime() + outboxErrorCooldown.toNanos();
       throw databaseFailure;
@@ -111,7 +126,7 @@ public class PaymentWorker {
       nextPollAtNanos =
           System.nanoTime()
               + Math.min(Duration.ofMillis(delayMillis).toNanos(), outboxIdleMax.toNanos());
-      return;
+      return false;
     }
     emptyPollStep = 0;
     var correlations = new java.util.ArrayList<CorrelationData>(claimedMessages.size());
@@ -173,6 +188,7 @@ public class PaymentWorker {
       try {
         messaging.markPublishedBatch(acknowledgedAttempts, Instant.now());
       } catch (RuntimeException databaseFailure) {
+        waveFailed = true;
         // ACK đã nhận nhưng finalize rollback: giữ lease để phát lại cùng message ID.
         log.warn(
             "Payment outbox batch completion failed count={} exceptionType={}",
@@ -191,12 +207,16 @@ public class PaymentWorker {
                 .plusSeconds(Math.min(300, 1L << Math.min(8, storedMessage.getAttempts()))),
             "BROKER_DELIVERY_UNCONFIRMED");
       } catch (RuntimeException databaseFailure) {
+        waveFailed = true;
         log.warn(
             "Payment outbox completion failed messageId={} exceptionType={}",
             storedMessage.getMessageId(),
             databaseFailure.getClass().getSimpleName());
       }
     }
+
+    return !waveFailed && acknowledgedAttempts.size() == claimedMessages.size()
+        && claimedMessages.size() == Math.min(100, Math.min(outboxPublishBatchSize, waveSize));
   }
 
   @Scheduled(
