@@ -54,3 +54,6 @@ data:
   VNPAY_APP_RETURN_URL: https://flashticket.sondimid.cloud/payment-result
   PAYMENT_BOOKING_DISCOVERY_ENABLED: 'true'
   SPRING_APPLICATION_JSON: '{"server":{"shutdown":"graceful"},"spring":{"lifecycle":{"timeout-per-shutdown-phase":"30s"},"cloud":{"loadbalancer":{"retry":{"enabled":false},"cache":{"enabled":false}}}},"management":{"endpoint":{"health":{"probes":{"enabled":true},"group":{"liveness":{"include":["livenessState"]},"readiness":{"include":["readinessState"]}}}}},"eureka":{"instance":{"prefer-ip-address":true,"ip-address":"${POD_IP}","instance-id":"${spring.application.name}:${POD_UID}","non-secure-port":"${server.port}"},"client":{"service-url":{"defaultZone":"http://discovery-server:8761/eureka/"},"registry-fetch-interval-seconds":5,"initial-instance-info-replication-interval-seconds":5}}}'
+
+  PAYMENT_OUTBOX_MAX_WAVES: '1'
+  PAYMENT_OUTBOX_DRAIN_BUDGET: 'PT0.1S'

@@ -30,4 +30,24 @@ public interface CacheInvalidationJobRepository extends JpaRepository<CacheInval
   @Lock(LockModeType.PESSIMISTIC_WRITE)
   @Query("select j from CacheInvalidationJob j where j.id in :ids order by j.id")
   List<CacheInvalidationJob> findLockedByIdInOrderByIdAsc(@Param("ids") List<UUID> ids);
+  @org.springframework.data.jpa.repository.Modifying
+  @Query(value = """
+      delete from booking_schema.tbl_cache_invalidation_jobs j
+      using jsonb_to_recordset(cast(:claimsJson as jsonb)) as c(id uuid, attempts integer)
+      where j.id = c.id and j.attempts = c.attempts
+      """, nativeQuery = true)
+  int deleteClaimedJobs(@Param("claimsJson") String claimsJson);
+  @Query(value = """
+      WITH due AS MATERIALIZED (
+        SELECT id FROM booking_schema.tbl_cache_invalidation_jobs
+        WHERE next_attempt_at<=:now ORDER BY next_attempt_at,created_at,id
+        LIMIT :limit FOR UPDATE SKIP LOCKED
+      ), claimed AS (
+        UPDATE booking_schema.tbl_cache_invalidation_jobs j
+        SET attempts=j.attempts+1,next_attempt_at=:leaseUntil,row_version=j.row_version+1
+        WHERE j.id=ANY(ARRAY(SELECT id FROM due)) RETURNING j.*
+      ) SELECT * FROM claimed
+      """, nativeQuery = true)
+  List<CacheInvalidationJob> claimDueJobs(@Param("limit") int limit,
+      @Param("now") Instant now, @Param("leaseUntil") Instant leaseUntil);
 }

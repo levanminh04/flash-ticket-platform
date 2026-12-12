@@ -1,3 +1,6 @@
+purchase:
+  stage-metrics-enabled: ${PURCHASE_STAGE_METRICS_ENABLED:false}
+
 server:
   port: ${TICKET_SERVICE_PORT:8084}
 
@@ -136,6 +139,8 @@ ticket:
     error-cooldown: ${TICKET_OUTBOX_ERROR_COOLDOWN:PT1S}
     batch-size: ${TICKET_OUTBOX_BATCH_SIZE:20}
     wave-size: ${TICKET_OUTBOX_WAVE_SIZE:16}
+    max-waves: ${TICKET_OUTBOX_MAX_WAVES:4}
+    drain-budget: ${TICKET_OUTBOX_DRAIN_BUDGET:PT0.1S}
     poll-delay: ${TICKET_OUTBOX_POLL_DELAY:1s}
     confirm-timeout: ${TICKET_OUTBOX_CONFIRM_TIMEOUT:5s}
     claim-lease: ${TICKET_OUTBOX_CLAIM_LEASE:30s}
@@ -158,6 +163,10 @@ ticket:
     key-ring-location: ${TICKET_QR_KEY_RING_LOCATION:}
 
 management:
+  metrics:
+    distribution:
+      percentiles-histogram:
+        "purchase.stage.duration": ${PURCHASE_STAGE_METRICS_ENABLED:false}
   health:
     redis:
       enabled: false
@@ -166,7 +175,7 @@ management:
   endpoints:
     web:
       exposure:
-        include: health,info
+        include: health,info,metrics
   endpoint:
     health:
       show-details: never

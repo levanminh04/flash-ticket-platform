@@ -57,11 +57,25 @@ public class BookingOutboxWorker {
   @Value("${booking.outbox.error-cooldown:PT1S}")
   private Duration outboxErrorCooldown = Duration.ofSeconds(1);
 
+  @Value("${booking.outbox.max-waves:4}")
+  private int maxWaves;
+  @Value("${booking.outbox.drain-budget:PT0.1S}")
+  private Duration drainBudget;
+
   private long nextPollAtNanos;
   private int emptyPollStep;
 
   @Scheduled(fixedDelayString = "${booking.outbox.poll-interval:PT2S}")
   public void publishDueBookingMessages() {
+    long drainStarted = System.nanoTime();
+    for (int wave = 0; wave < maxWaves; wave++) {
+      if (Thread.currentThread().isInterrupted() || (wave > 0 && System.nanoTime() - drainStarted >= drainBudget.toNanos())) break;
+      if (!publishBookingWave()) break;
+    }
+  }
+
+  private boolean publishBookingWave() {
+    boolean waveFailed = false;
     if (batchSize < 1
         || waveSize < 1
         || waveSize > 32
@@ -76,8 +90,8 @@ public class BookingOutboxWorker {
     if (outboxIdleMax.compareTo(Duration.ofMillis(100)) < 0
         || outboxErrorCooldown.compareTo(Duration.ofSeconds(1)) < 0)
       throw new IllegalArgumentException("Invalid outbox backoff configuration");
-    if (Thread.currentThread().isInterrupted()) return;
-    if (emptyPollStep != 0 && System.nanoTime() - nextPollAtNanos < 0) return;
+    if (Thread.currentThread().isInterrupted()) return false;
+    if (emptyPollStep != 0 && System.nanoTime() - nextPollAtNanos < 0) return false;
     long startedAt = System.nanoTime();
     long leaseNanos = claimLease.toNanos();
     long timeoutNanos = confirmTimeout.toNanos();
@@ -88,6 +102,7 @@ public class BookingOutboxWorker {
           messagingService.claimBookingMessages(
               Math.min(100, Math.min(batchSize, waveSize)), claimLease);
     } catch (RuntimeException databaseFailure) {
+        waveFailed = true;
       emptyPollStep = -1;
       nextPollAtNanos = System.nanoTime() + outboxErrorCooldown.toNanos();
       throw databaseFailure;
@@ -104,7 +119,7 @@ public class BookingOutboxWorker {
       nextPollAtNanos =
           System.nanoTime()
               + Math.min(Duration.ofMillis(delayMillis).toNanos(), outboxIdleMax.toNanos());
-      return;
+      return false;
     }
     emptyPollStep = 0;
     var correlations = new ArrayList<CorrelationData>(claimedMessages.size());
@@ -186,6 +201,7 @@ public class BookingOutboxWorker {
           messagingService.rescheduleBookingMessage(
               row.getMessageId(), row.getAttempts(), failures[index].name());
       } catch (RuntimeException databaseFailure) {
+        waveFailed = true;
         LoggerFactory.getLogger(BookingOutboxWorker.class)
             .warn(
                 "Outbox messageId={} completionErrorCode={}",
@@ -197,11 +213,15 @@ public class BookingOutboxWorker {
       try {
         messagingService.markBookingMessagesPublished(acknowledgedAttempts);
       } catch (RuntimeException databaseFailure) {
+        waveFailed = true;
         emptyPollStep = -1;
         nextPollAtNanos = System.nanoTime() + outboxErrorCooldown.toNanos();
         LoggerFactory.getLogger(BookingOutboxWorker.class)
             .warn("Outbox batch completionErrorCode={}", ErrorCode.from(databaseFailure));
       }
     }
+
+    return !waveFailed && acknowledgedAttempts.size() == claimedMessages.size()
+        && claimedMessages.size() == Math.min(100, Math.min(batchSize, waveSize));
   }
 }

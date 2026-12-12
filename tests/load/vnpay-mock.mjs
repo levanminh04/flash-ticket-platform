@@ -71,16 +71,33 @@ function parseCheckout(url) {
   return data;
 }
 
+const ipnFailures = new Map();
+setInterval(() => {
+  if (ipnFailures.size === 0) return;
+  console.error('VNPAY_MOCK_IPN_FAILURES', JSON.stringify(Object.fromEntries(ipnFailures)));
+  ipnFailures.clear();
+}, 10000).unref();
+
 async function sendIpn(url) {
   try {
     const response = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(5000) });
     if (!response.ok) {
+      const code = `HTTP_${response.status}`;
+      ipnFailures.set(code, (ipnFailures.get(code) || 0) + 1);
       await response.body?.cancel();
       return false;
     }
     const { RspCode } = await response.json();
+    if (RspCode !== '00' && RspCode !== '02') {
+      const code = `RSP_${String(RspCode).slice(0, 8)}`;
+      ipnFailures.set(code, (ipnFailures.get(code) || 0) + 1);
+    }
     return RspCode === '00' || RspCode === '02';
-  } catch { return false; }
+  } catch (error) {
+    const code = error.name || 'UNKNOWN_ERROR';
+    ipnFailures.set(code, (ipnFailures.get(code) || 0) + 1);
+    return false;
+  }
 }
 
 async function confirmPayment(checkout, repeat) {

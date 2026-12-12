@@ -40,7 +40,7 @@ public class SalesConfigurationCacheService {
     purchaseDetails = Caffeine.newBuilder().maximumSize(maxEntries).expireAfterAccess(ttl).build();
   }
 
-  @Transactional(propagation = Propagation.MANDATORY)
+  @Transactional(propagation = Propagation.MANDATORY, noRollbackFor = BusinessException.class)
   public CachedSalesConfiguration getConfiguration(UUID eventId, long sourceConfigVersion) {
     // Caller đã khóa metadata trong cùng transaction; version và payload không đổi giữa hai lần
     // đọc.
@@ -48,7 +48,8 @@ public class SalesConfigurationCacheService {
     return configurations.get(key, ignored -> loadConfiguration(eventId, sourceConfigVersion));
   }
 
-  @Transactional(propagation = Propagation.MANDATORY)
+  // Caller phân xử lỗi cấu hình sau khi khóa order; replay snapshot cũ không cần cấu hình này.
+  @Transactional(propagation = Propagation.MANDATORY, noRollbackFor = BusinessException.class)
   public PurchaseEventDetails getPurchaseDetails(UUID eventId, long sourceConfigVersion) {
     // Caller vẫn giữ READ lock metadata; cache chỉ lưu thông tin theo version bất biến.
     String key = eventId + ":" + sourceConfigVersion;

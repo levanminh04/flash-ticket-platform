@@ -50,6 +50,8 @@ public class TicketSecurityConfiguration {
                         "/actuator/health/**",
                         "/actuator/info")
                     .hasRole("INTERNAL_SERVICE")
+                    .requestMatchers(HttpMethod.GET, "/actuator/metrics", "/actuator/metrics/**")
+                    .hasRole("ADMIN")
                     .anyRequest()
                     .denyAll())
         .exceptionHandling(

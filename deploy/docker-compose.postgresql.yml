@@ -16,6 +16,12 @@ services:
       - -c
       - maintenance_work_mem=${PG_MAINTENANCE_WORK_MEM:-128MB}
       - -c
+      - wal_compression=${PG_WAL_COMPRESSION:-off}
+      - -c
+      - max_wal_size=${PG_MAX_WAL_SIZE:-1GB}
+      - -c
+      - checkpoint_timeout=${PG_CHECKPOINT_TIMEOUT:-5min}
+      - -c
       - password_encryption=scram-sha-256
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-postgres}

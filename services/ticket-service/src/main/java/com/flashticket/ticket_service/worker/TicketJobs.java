@@ -37,9 +37,22 @@ public final class TicketJobs {
     this.batch = batch;
   }
 
+  @Value("${ticket.outbox.max-waves:4}")
+  private int maxWaves;
+  @Value("${ticket.outbox.drain-budget:PT0.1S}")
+  private java.time.Duration drainBudget;
+  @Value("${ticket.outbox.wave-size:16}")
+  private int waveSize;
+
   @Scheduled(fixedDelayString = "${ticket.outbox.poll-delay:1s}")
   public void publish() {
-    safely(() -> outbox.publishBatch(outboxBatchSize));
+    safely(() -> {
+      long started = System.nanoTime();
+      for (int wave = 0; wave < maxWaves; wave++) {
+        if (Thread.currentThread().isInterrupted() || (wave > 0 && System.nanoTime() - started >= drainBudget.toNanos())) break;
+        if (outbox.publishBatch(outboxBatchSize) < Math.min(100, Math.min(outboxBatchSize, waveSize))) break;
+      }
+    });
   }
 
   @Scheduled(fixedDelayString = "${ticket.delivery.poll-delay:1s}")

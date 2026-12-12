@@ -23,6 +23,7 @@ import org.hibernate.type.SqlTypes;
 public class OrderItem {
   @Id
   @GeneratedValue(strategy = GenerationType.UUID)
+  @org.hibernate.annotations.UuidGenerator(style = org.hibernate.annotations.UuidGenerator.Style.VERSION_7)
   @Column(name = "id", nullable = false)
   private UUID id;
 

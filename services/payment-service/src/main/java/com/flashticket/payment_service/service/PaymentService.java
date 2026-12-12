@@ -21,6 +21,8 @@ import com.flashticket.payment_service.hashing.ContractHashService;
 import com.flashticket.payment_service.mapper.*;
 import com.flashticket.payment_service.repository.*;
 import com.flashticket.payment_service.util.VNPayUtil;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.Timer;
 import jakarta.servlet.http.HttpServletRequest;
 import java.math.BigDecimal;
 import java.net.URI;
@@ -33,6 +35,7 @@ import java.util.UUID;
 import lombok.AccessLevel;
 import lombok.RequiredArgsConstructor;
 import lombok.experimental.FieldDefaults;
+import lombok.experimental.NonFinal;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.stereotype.Service;
@@ -65,6 +68,11 @@ public class PaymentService {
   OrderPaymentSnapshotMapper snapshotMapper;
   PaymentSagaService paymentSagaService;
   org.springframework.context.ApplicationEventPublisher applicationEventPublisher;
+  MeterRegistry meterRegistry;
+
+  @NonFinal
+  @org.springframework.beans.factory.annotation.Value("${purchase.stage-metrics-enabled:false}")
+  boolean stageMetricsEnabled;
 
   @Transactional(propagation = Propagation.NEVER)
   public PaymentStart createPayment(
@@ -72,30 +80,75 @@ public class PaymentService {
       HttpServletRequest httpRequest,
       String buyerSubject,
       UUID requestKey) {
-    if (buyerSubject == null || buyerSubject.isBlank())
-      throw new PaymentException(PaymentErrorCode.AUTHENTICATION_REQUIRED);
-    if (requestKey == null) throw new PaymentException(PaymentErrorCode.INVALID_REQUEST);
-    // HTTP hoàn tất trước khi mở TX Payment; Booking là nguồn xác nhận còn payable.
-    var incomingPurchase =
-        bookingPurchaseClient.preparePurchaseSnapshot(request.orderId(), buyerSubject);
-    if (!request.orderId().equals(incomingPurchase.orderId()))
-      throw new PaymentException(PaymentErrorCode.PURCHASE_SNAPSHOT_CONFLICT);
-    String clientIp = resolveClientIp(request, httpRequest);
-    // Snapshot từ Booking đã cố định; hai hash dùng lại cả khi retry transaction.
-    String incomingHash = hashes.purchaseHash(incomingPurchase);
-    String requestHash =
-        hashes.requestHash(incomingPurchase.orderId(), PaymentProvider.VNPAY, buyerSubject);
+    Timer.Sample totalSample = stageMetricsEnabled ? Timer.start(meterRegistry) : null;
     try {
-      return paymentTransactionTemplate.execute(
-          status ->
-              savePaymentAttempt(
-                  incomingPurchase, buyerSubject, requestKey, clientIp, incomingHash, requestHash));
-    } catch (DataIntegrityViolationException ex) {
-      // Unique race: TX trước đã rollback; đọc bản thắng bằng TX hoàn toàn mới.
-      return paymentTransactionTemplate.execute(
-          status ->
-              savePaymentAttempt(
-                  incomingPurchase, buyerSubject, requestKey, clientIp, incomingHash, requestHash));
+      if (buyerSubject == null || buyerSubject.isBlank())
+        throw new PaymentException(PaymentErrorCode.AUTHENTICATION_REQUIRED);
+      if (requestKey == null) throw new PaymentException(PaymentErrorCode.INVALID_REQUEST);
+      // HTTP hoàn tất trước khi mở TX Payment; Booking là nguồn xác nhận còn payable.
+      Timer.Sample bookingSample = stageMetricsEnabled ? Timer.start(meterRegistry) : null;
+      PurchaseSnapshot incomingPurchase;
+      try {
+        incomingPurchase =
+            bookingPurchaseClient.preparePurchaseSnapshot(request.orderId(), buyerSubject);
+      } finally {
+        if (bookingSample != null)
+          bookingSample.stop(
+              Timer.builder("purchase.stage.duration")
+                  .tag("service", "payment")
+                  .tag("stage", "booking_http")
+                  .tag("outcome", "complete")
+                  .register(meterRegistry));
+      }
+      if (!request.orderId().equals(incomingPurchase.orderId()))
+        throw new PaymentException(PaymentErrorCode.PURCHASE_SNAPSHOT_CONFLICT);
+      Timer.Sample prepareSample = stageMetricsEnabled ? Timer.start(meterRegistry) : null;
+      String clientIp = resolveClientIp(request, httpRequest);
+      // Snapshot từ Booking đã cố định; hai hash dùng lại cả khi retry transaction.
+      String incomingHash = hashes.purchaseHash(incomingPurchase);
+      String requestHash =
+          hashes.requestHash(incomingPurchase.orderId(), PaymentProvider.VNPAY, buyerSubject);
+      if (prepareSample != null) prepareSample.stop(Timer.builder("purchase.stage.duration").tag("service", "payment").tag("stage", "payment_prepare").tag("outcome", "complete").register(meterRegistry));
+      Timer.Sample transactionSample = stageMetricsEnabled ? Timer.start(meterRegistry) : null;
+      try {
+        return paymentTransactionTemplate.execute(
+            status ->
+                savePaymentAttempt(
+                    incomingPurchase,
+                    buyerSubject,
+                    requestKey,
+                    clientIp,
+                    incomingHash,
+                    requestHash));
+      } catch (DataIntegrityViolationException ex) {
+        if (stageMetricsEnabled) meterRegistry.counter("purchase.payment.retry").increment();
+        // Unique race: TX trước đã rollback; đọc bản thắng bằng TX hoàn toàn mới.
+        return paymentTransactionTemplate.execute(
+            status ->
+                savePaymentAttempt(
+                    incomingPurchase,
+                    buyerSubject,
+                    requestKey,
+                    clientIp,
+                    incomingHash,
+                    requestHash));
+      } finally {
+        if (transactionSample != null)
+          transactionSample.stop(
+              Timer.builder("purchase.stage.duration")
+                  .tag("service", "payment")
+                  .tag("stage", "payment_transaction")
+                  .tag("outcome", "complete")
+                  .register(meterRegistry));
+      }
+    } finally {
+      if (totalSample != null)
+        totalSample.stop(
+            Timer.builder("purchase.stage.duration")
+                .tag("service", "payment")
+                .tag("stage", "payment_total")
+                .tag("outcome", "complete")
+                .register(meterRegistry));
     }
   }
 
@@ -116,34 +169,38 @@ public class PaymentService {
     // Hạn thanh toán có thể đã hết trong lúc chờ khóa snapshot.
     if (!incomingPurchase.expiresAt().isAfter(Instant.now()))
       throw new PaymentException(PaymentErrorCode.PAYMENT_EXPIRED);
-    if (snapshot == null) {
+    boolean newSnapshot = snapshot == null;
+    if (newSnapshot) {
       snapshot =
           snapshots.save(snapshotMapper.toEntity(incomingPurchase, incomingHash, Instant.now()));
     } else if (!incomingHash.equals(snapshot.getSnapshotHash())) {
       throw new PaymentException(PaymentErrorCode.PURCHASE_SNAPSHOT_CONFLICT);
     }
-    if (confirmations.existsById(snapshot.getOrderId()))
-      throw new PaymentException(PaymentErrorCode.PAYMENT_STATE_INVALID);
-    var startCandidates = attempts.findStartCandidates(snapshot.getOrderId(), requestKey);
-    var storedAttempt =
-        startCandidates.stream()
-            .filter(candidate -> requestKey.equals(candidate.getRequestKey()))
-            .findFirst()
-            .orElse(null);
-    if (storedAttempt != null) {
-      if (!requestHash.equals(storedAttempt.getRequestHash()))
-        throw new PaymentException(PaymentErrorCode.IDEMPOTENCY_CONFLICT);
-      if (storedAttempt.getState() == PaymentAttemptState.UNKNOWN)
+    // Snapshot mới INSERT chưa có dữ liệu con đã commit do FK; race phải rollback và retry TX mới.
+    if (!newSnapshot) {
+      if (confirmations.existsById(snapshot.getOrderId()))
+        throw new PaymentException(PaymentErrorCode.PAYMENT_STATE_INVALID);
+      var startCandidates = attempts.findStartCandidates(snapshot.getOrderId(), requestKey);
+      var storedAttempt =
+          startCandidates.stream()
+              .filter(candidate -> requestKey.equals(candidate.getRequestKey()))
+              .findFirst()
+              .orElse(null);
+      if (storedAttempt != null) {
+        if (!requestHash.equals(storedAttempt.getRequestHash()))
+          throw new PaymentException(PaymentErrorCode.IDEMPOTENCY_CONFLICT);
+        if (storedAttempt.getState() == PaymentAttemptState.UNKNOWN)
+          throw new PaymentException(PaymentErrorCode.PAYMENT_IN_PROGRESS);
+        return starts.toDto(storedAttempt, incomingPurchase.expiresAt());
+      }
+      if (startCandidates.stream().anyMatch(candidate -> candidate.getFinishedAt() == null))
         throw new PaymentException(PaymentErrorCode.PAYMENT_IN_PROGRESS);
-      return starts.toDto(storedAttempt, incomingPurchase.expiresAt());
+      var latestAttempt =
+          attempts.findFirstByOrderIdOrderByStartedAtDescIdDesc(snapshot.getOrderId());
+      if (latestAttempt.isPresent()
+          && latestAttempt.get().getState() == PaymentAttemptState.SUCCEEDED)
+        throw new PaymentException(PaymentErrorCode.PAYMENT_STATE_INVALID);
     }
-    if (startCandidates.stream().anyMatch(candidate -> candidate.getFinishedAt() == null))
-      throw new PaymentException(PaymentErrorCode.PAYMENT_IN_PROGRESS);
-    var latestAttempt =
-        attempts.findFirstByOrderIdOrderByStartedAtDescIdDesc(snapshot.getOrderId());
-    if (latestAttempt.isPresent()
-        && latestAttempt.get().getState() == PaymentAttemptState.SUCCEEDED)
-      throw new PaymentException(PaymentErrorCode.PAYMENT_STATE_INVALID);
     // Chỉ tạo attempt mới nếu còn hạn sau các truy vấn và kiểm tra replay.
     if (!incomingPurchase.expiresAt().isAfter(Instant.now()))
       throw new PaymentException(PaymentErrorCode.PAYMENT_EXPIRED);
@@ -344,7 +401,7 @@ public class PaymentService {
     return httpRequest.getRemoteAddr();
   }
 
-  @Transactional(isolation = Isolation.REPEATABLE_READ)
+  @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
   public PaymentView getPayment(UUID orderId, UUID requestId, String buyerSubject) {
     if (buyerSubject == null || buyerSubject.isBlank())
       throw new PaymentException(PaymentErrorCode.AUTHENTICATION_REQUIRED);

@@ -31,6 +31,9 @@ public class TicketTypeInventory {
   @Column(name = "source_config_version", nullable = false)
   private Long sourceConfigVersion;
 
+  @Column(name = "inventory_bucket_count")
+  private Integer inventoryBucketCount;
+
   @Version
   @Column(name = "row_version", nullable = false)
   private Long rowVersion;
