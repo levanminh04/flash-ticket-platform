@@ -76,3 +76,53 @@ Trong env của Payment Service dành cho lượt đo, dùng các cấu hình s�
 Mock kiểm chữ ký URL, chờ theo VNPAY_MOCK_DELAY_MIN_MS–VNPAY_MOCK_DELAY_MAX_MS rồi gửi IPN có chữ ký về Payment. VNPAY_MOCK_DUPLICATE_EVERY cho phép gửi lặp mỗi N giao dịch bằng cùng mã giao dịch. Để mock chạy cho đến khi k6 đã drain và các giao dịch test đang chờ đã được đối soát. Khôi phục cấu hình merchant sau lượt đo. Kết quả full-flow đo khả năng xử lý thanh toán và phát vé của Flash Ticket với VNPay mô phỏng.
 
 Trên cụm prod, cấu hình đã xác nhận là bổ sung `vnpay.payment-url`, `vnpay.tmn-code` và `vnpay.hash-secret` vào bản sao `SPRING_APPLICATION_JSON` hiện tại của Payment. Đưa bản sao qua Secret tạm của Deployment để giữ nguyên các mục cấu hình Spring khác. Với chỉ các biến `VNPAY_*`, Payment đã trả URL sandbox trong lượt kiểm tra. Trước khi phát tải, kiểm tra đúng một đơn test và xác nhận Payment thành công, Order `COMPLETED`, vé `VALID`. Sau khi drain, khôi phục revision Payment đã ghi trước cửa sổ test, xác nhận rollout và URL sandbox rồi tháo Secret tạm.
+
+## Mixed load: 2.000 GET/s + 200 lượt mua/s, steady 5 phút
+
+Copy `tests/load/mixed.env.example` thành `test-results/k6/mixed.env` riêng của lượt đo.
+Rate mua là lượt bắt đầu hành trình mỗi giây; không phải tổng HTTP request hoặc số vé hoàn tất mỗi giây.
+Đích steady là 300 giây; ramp ban đầu 80 giây, ramp-down 30 giây, graceful drain tối đa 120 giây.
+Hai scenario cùng bắt đầu và cùng pha steady. GET nền giữ mix service 75/10/5/5/5.
+Polling Payment/Order/Ticket trong hành trình mua là traffic bổ sung ngoài 2.000 GET/s.
+
+File ví dụ mặc định tắt quyền phát tải production/ghi. Chỉ bật `K6_ENABLE_PROD_LOAD=true`
+và `K6_ENABLE_PROD_WRITES=true` trong file private khi đã chuẩn bị fixture, mock và cửa sổ chạy.
+Runner nhận `--env-file`; đường dẫn env/fixture/metrics được resolve từ root repository,
+không cần sửa `.env` của session tối ưu khác.
+
+Fixture mixed cần đủ `events`, `paidOrders` cho GET và `seats`, `buyers` cho ghi.
+GET fixture chứa đúng 10 event và các đơn test đã hoàn tất, token còn hạn.
+Không dùng các đơn mới đang mua làm dữ liệu GET nền cố định. Bài hiện dùng SEAT_MAP.
+Với lịch ramp này cần ít nhất 69.230 ghế còn trống và 11.539 buyer riêng nếu hạn mức
+thực tế là 6 vé/buyer; `K6_PURCHASE_LIMIT` chỉ tính ngân sách fixture, không thay hạn mức server.
+Token phải còn hạn ít nhất toàn bộ lịch chạy cộng drain (530 giây), nên chuẩn bị thêm dư địa.
+
+```sh
+node tests/load/prepare-purchase-fixture.mjs test-results/k6/buyer-sessions.json test-results/k6/mixed-fixture.json --env-file test-results/k6/mixed.env --read-fixture test-results/k6/read-fixture.json
+node tests/load/run.mjs inspect --env-file test-results/k6/mixed.env
+node tests/load/run.mjs --env-file test-results/k6/mixed.env
+```
+
+Lệnh prepare đọc API event/availability; inspect chỉ nạp và kiểm cấu hình k6, không phát tải.
+Mock VNPay vẫn chạy riêng trên cùng máy phát tải theo phần hướng dẫn bên trên.
+Không chạy production trước khi merchant/mock và delivery mock được cấu hình qua CD.
+Không đưa fixture chứa token hoặc private env vào Git.
+
+`K6_*_PREALLOCATED_VUS` là số VU khởi tạo; `K6_*_MAX_VUS` là trần mở rộng.
+Trần ví dụ 20.000/scenario chỉ là ngân sách cấu hình, không phải số VU cần dùng hay bảo đảm
+máy phát tải đáp ứng. Theo dõi CPU/RAM máy phát tải và `dropped_iterations`.
+Bài full-flow hiện giữ VU trong lúc poll kết quả; nếu cần đo throughput đồng bộ độc lập,
+phải gộp với thay đổi tách đối soát bất đồng bộ của session tối ưu trước khi kết luận sức tải.
+
+Các metric cần đọc riêng:
+- `booking_errors`: lỗi API tạo đơn/giữ ghế.
+- `payment_errors`: lỗi tạo payment/link thanh toán sau khi tạo đơn thành công.
+- `purchase_api_latency`: từ bắt đầu tạo đơn tới phản hồi tạo payment, lọc `success=true` khi tính latency thành công.
+- `full_flow_errors`, `journey_latency`, `transactions_completed`: kết quả phát vé và độ trễ toàn hành trình.
+- `read_errors`, `read_ok`, `dropped_iterations`: GET nền và khả năng phát đủ tải.
+
+Không đổi tên các lỗi đối soát thành thành công khi replica chậm; hết deadline vẫn được ghi lỗi.
+Lưu riêng thông lượng API accepted và số đơn/vé thực hoàn tất; không gọi 200 lượt bắt đầu/s là 200 vé hoàn tất/s.
+
+Các file này đang được sửa song song ở session tối ưu. Khi merge, đối chiếu lại schedule,
+ngân sách fixture, cách tạo idempotency key và contract đối soát; không chép đè nguyên thư mục.

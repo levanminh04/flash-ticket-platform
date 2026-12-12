@@ -29,7 +29,7 @@ if (fullFlow && !/^http:\/\/127\.0\.0\.1:[1-9][0-9]{0,4}\/checkout$/.test(mockUr
   throw Error('K6_VNPAY_MOCK_URL_INVALID');
 }
 
-const steadySeconds = integer('K6_STEADY_SECONDS', 30, 1, 120);
+const steadySeconds = integer('K6_STEADY_SECONDS', 30, 1, 300);
 const readRate = integer('K6_READ_RATE', 0, writes ? 0 : 1, 5000);
 const bookingRate = writes ? integer('K6_BOOKING_RATE', 0, 1, 500) : 0;
 const timeoutSeconds = integer('K6_REQUEST_TIMEOUT_SECONDS', 10, 1, 10);
@@ -76,13 +76,21 @@ const scenarios = {};
 const thresholds = { dropped_iterations: ['count==0'] };
 const errorThreshold = [{ threshold: 'rate<=0.01', abortOnFail: true, delayAbortEval: '10s' }];
 if (readInputs) {
-  scenarios.read = arrivalScenario('readRequest', readRate, 100, steadySeconds, integer('K6_READ_PREALLOCATED_VUS', 0, 1, 10000), timeoutSeconds, !writes);
+  scenarios.read = arrivalScenario('readRequest', readRate, 100, steadySeconds, integer('K6_READ_PREALLOCATED_VUS', 0, 1, 10000), timeoutSeconds, !writes, integer('K6_READ_MAX_VUS', integer('K6_READ_PREALLOCATED_VUS', 0, 1, 10000), 1, 20000));
   thresholds.read_errors = errorThreshold;
 }
 if (writes) {
-  scenarios.booking = arrivalScenario('bookSeat', bookingRate, 5, steadySeconds, integer('K6_BOOKING_PREALLOCATED_VUS', 0, 1, 10000), journeySeconds);
+  scenarios.booking = arrivalScenario('bookSeat', bookingRate, 5, steadySeconds, integer('K6_BOOKING_PREALLOCATED_VUS', 0, 1, 10000), journeySeconds, false, integer('K6_BOOKING_MAX_VUS', integer('K6_BOOKING_PREALLOCATED_VUS', 0, 1, 10000), 1, 20000));
   thresholds.booking_errors = errorThreshold;
+  if (fullFlow) {
+    thresholds.payment_errors = errorThreshold;
+    thresholds.full_flow_errors = ['rate<=0.01'];
+  }
 }
+for (const scenario of Object.values(scenarios)) {
+  if (scenario.maxVUs < scenario.preAllocatedVUs) throw Error('K6_MAX_VUS_BELOW_PREALLOCATED');
+}
+
 export const options = {
   scenarios, thresholds, discardResponseBodies: true, throw: true,
   systemTags: ['status', 'method', 'name', 'scenario', 'error_code', 'expected_response'],
@@ -96,6 +104,9 @@ const bookingErrors = new Rate('booking_errors');
 const bookingStarts = new Counter('booking_started');
 const held = new Counter('booking_accepted');
 const completed = new Counter('transactions_completed');
+const flowErrors = new Rate('full_flow_errors');
+const purchaseApiLatency = new Trend('purchase_api_latency', true);
+const paymentErrors = new Rate('payment_errors');
 const journeyLatency = new Trend('journey_latency', true);
 let readInput;
 
@@ -156,13 +167,16 @@ function appRequest(method, path, name, buyer, phase, body, deadline) {
   });
 }
 
-function completeOrder(orderId, seat, buyer, phase, deadline) {
+function completeOrder(orderId, seat, buyer, phase, deadline, started) {
   const paymentResponse = appRequest('POST', '/api/v1/payments', 'POST payments', buyer, phase, { orderId }, deadline);
   const payment = responseBody(paymentResponse)?.data;
-  if (paymentResponse.status !== 200 || payment?.orderId !== orderId || !uuid.test(payment?.attemptId)
-    || typeof payment.amount !== 'string' || !/^[1-9][0-9]{0,18}$/.test(payment.amount)
-    || typeof payment.paymentUrl !== 'string' || !payment.paymentUrl.startsWith(mockUrl + '?')
-    || payment.paymentUrl.includes('#')) return false;
+  const paymentValid = paymentResponse.status === 200 && payment?.orderId === orderId && uuid.test(payment?.attemptId)
+    && typeof payment.amount === 'string' && /^[1-9][0-9]{0,18}$/.test(payment.amount)
+    && typeof payment.paymentUrl === 'string' && payment.paymentUrl.startsWith(mockUrl + '?')
+    && !payment.paymentUrl.includes('#');
+  paymentErrors.add(!paymentValid, { phase });
+  purchaseApiLatency.add(Date.now() - started, { phase, success: String(paymentValid) });
+  if (!paymentValid) return false;
 
   const remaining = deadline - Date.now();
   if (remaining <= 0) return false;
@@ -218,9 +232,10 @@ export function bookSeat() {
   const order = classifyBooking(response.status, responseBody(response), seat);
   const accepted = order.kind === 'success';
   held.add(accepted ? 1 : 0, tags);
-  const success = accepted && (!fullFlow || completeOrder(order.orderId, seat, buyer, phase, deadline));
-  bookingErrors.add(!success, tags);
+  const success = accepted && (!fullFlow || completeOrder(order.orderId, seat, buyer, phase, deadline, started));
+  bookingErrors.add(!accepted, tags);
   if (fullFlow) {
+    flowErrors.add(!success, tags);
     journeyLatency.add(Date.now() - started, tags);
     completed.add(success ? 1 : 0, { phase, finished_phase: currentPhase() });
   }
