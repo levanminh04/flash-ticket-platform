@@ -10,7 +10,7 @@ app:
       jdbc-url: jdbc:postgresql://${PG_RW_HOST}:5432,${PG_RO_HOST}:5432/${PG_DB}
       username: ${PG_USER}
       password: ${PG_PASSWORD}
-      maximum-pool-size: ${PG_WRITE_POOL_SIZE:5}
+      maximum-pool-size: ${PG_WRITE_POOL_SIZE:8}
       minimum-idle: 1
       connection-timeout: 5000
       auto-commit: true
