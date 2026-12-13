@@ -260,23 +260,25 @@ public final class TicketOutboxPublisher {
 
   private int completePublished(List<Pending> acknowledgedMessages) {
     if (acknowledgedMessages.isEmpty()) return 0;
-    var orderedMessages = new ArrayList<>(acknowledgedMessages);
-    orderedMessages.sort(Comparator.comparing(Pending::id));
-    return transactions.execute(
-        status -> {
-          int published = 0;
-          for (var message : orderedMessages) {
-            // Đếm row thật sự cập nhật; stale attempt hoặc message đã published trả0.
-            published +=
-                jdbc.update(
-                    "UPDATE ticket_schema.tbl_outbox_messages SET published_at=clock_timestamp(),last_error_code=NULL WHERE message_id=? AND attempts=? AND published_at IS NULL",
-                    message.id(),
-                    message.attempt());
-          }
-          return published;
-        });
+    var claims = acknowledgedMessages.stream()
+        .map(message -> java.util.Map.of("id", message.id().toString(), "attempts", message.attempt()))
+        .toList();
+    String claimsJson = json.writeValueAsString(claims);
+    return transactions.execute(status -> jdbc.update("""
+        WITH claims AS (
+          SELECT * FROM jsonb_to_recordset(cast(? as jsonb)) AS c(id uuid, attempts integer)
+        ), locked AS MATERIALIZED (
+          SELECT m.message_id FROM ticket_schema.tbl_outbox_messages m
+          JOIN claims c ON c.id=m.message_id AND c.attempts=m.attempts
+          WHERE m.published_at IS NULL ORDER BY m.message_id FOR UPDATE OF m
+        )
+        UPDATE ticket_schema.tbl_outbox_messages m
+        SET published_at=clock_timestamp(),last_error_code=NULL
+        FROM locked l,claims c
+        WHERE m.message_id=l.message_id AND m.message_id=c.id
+          AND m.attempts=c.attempts AND m.published_at IS NULL
+        """, claimsJson));
   }
-
   static long retryMillis(int attempt) {
     return Math.min(300_000L, 1000L << Math.min(Math.max(0, attempt - 1), 9));
   }

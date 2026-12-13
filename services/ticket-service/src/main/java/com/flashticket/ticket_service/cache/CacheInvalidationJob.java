@@ -3,6 +3,7 @@ package com.flashticket.ticket_service.cache;
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
 import jakarta.persistence.Id;
+import jakarta.persistence.Index;
 import jakarta.persistence.Table;
 import jakarta.persistence.Version;
 import java.time.Instant;
@@ -17,7 +18,9 @@ import org.hibernate.annotations.JdbcTypeCode;
 import org.hibernate.type.SqlTypes;
 
 @Entity
-@Table(name = "tbl_cache_invalidation_jobs", schema = "ticket_schema")
+@Table(name = "tbl_cache_invalidation_jobs", schema = "ticket_schema",
+    indexes = @Index(name = "idx_cache_invalidation_jobs_due",
+        columnList = "next_attempt_at,created_at,id"))
 @Getter
 @Setter
 @NoArgsConstructor(access = AccessLevel.PROTECTED)

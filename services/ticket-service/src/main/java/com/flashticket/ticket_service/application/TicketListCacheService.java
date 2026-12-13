@@ -16,8 +16,8 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.dao.DataAccessException;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.event.TransactionPhase;
-import org.springframework.transaction.event.TransactionalEventListener;
+
+
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import tools.jackson.core.JacksonException;
 import tools.jackson.databind.json.JsonMapper;
@@ -97,8 +97,10 @@ public class TicketListCacheService {
     return tickets;
   }
 
-  @TransactionalEventListener(phase = TransactionPhase.BEFORE_COMMIT, fallbackExecution = false)
+  @org.springframework.context.event.EventListener
   public void enqueueBuyerTicketsInvalidation(BuyerTicketsChangedEvent event) {
+    if (!org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive()
+        || !org.springframework.transaction.support.TransactionSynchronizationManager.isSynchronizationActive()) return;
     if (cacheTtl.isZero() || cacheTtl.isNegative()) return;
     String buyerKey =
         keyPrefix

@@ -5,8 +5,10 @@ import com.flashticket.booking_service.availability.repository.EventSalesSnapsho
 import com.flashticket.booking_service.availability.repository.PurchaseLimitRepository;
 import com.flashticket.booking_service.availability.repository.SeatInventoryRepository;
 import com.flashticket.booking_service.availability.repository.SectorInventoryRepository;
+import com.flashticket.booking_service.availability.repository.TicketTypeInventoryBucketRepository;
 import com.flashticket.booking_service.availability.repository.TicketTypeInventoryRepository;
 import com.flashticket.booking_service.availability.service.AvailabilityService;
+import com.flashticket.booking_service.availability.service.QuantityInventoryBucketService;
 import com.flashticket.booking_service.dto.message.Envelope;
 import com.flashticket.booking_service.dto.message.EventCancellation;
 import com.flashticket.booking_service.dto.projection.SeatStateProjection;
@@ -53,6 +55,8 @@ import tools.jackson.databind.json.JsonMapper;
 public class AvailabilityServiceImpl implements AvailabilityService {
   private final EventSalesSnapshotRepository eventSalesSnapshotRepository;
   private final TicketTypeInventoryRepository ticketTypeInventoryRepository;
+  private final TicketTypeInventoryBucketRepository bucketRepository;
+  private final QuantityInventoryBucketService quantityInventoryBucketService;
   private final SectorInventoryRepository sectorInventoryRepository;
   private final SeatInventoryRepository seatInventoryRepository;
   private final PurchaseLimitRepository purchaseLimitRepository;
@@ -88,15 +92,40 @@ public class AvailabilityServiceImpl implements AvailabilityService {
             .findAllById(typeIds)
             .forEach(
                 inventory -> inventoryByTicketTypeId.put(inventory.getTicketTypeId(), inventory));
+      var bucketTypeIds =
+          inventoryByTicketTypeId.values().stream()
+              .filter(
+                  i ->
+                      Integer.valueOf(QuantityInventoryBucketService.DEFAULT_BUCKET_COUNT)
+                          .equals(i.getInventoryBucketCount()))
+              .map(TicketTypeInventory::getTicketTypeId)
+              .toList();
+      var freeByType = new HashMap<UUID, Long>();
+      var countByType = new HashMap<UUID, Integer>();
+      if (!bucketTypeIds.isEmpty())
+        bucketRepository
+            .findAvailabilityByEventIdAndTicketTypeIdIn(eventId, bucketTypeIds)
+            .forEach(
+                row -> {
+                  freeByType.merge(row.getTicketTypeId(), row.getAvailable(), Long::sum);
+                  countByType.merge(row.getTicketTypeId(), 1, Integer::sum);
+                });
       for (var type : configuration.ticketTypes()) {
         var inventory = inventoryByTicketTypeId.get(type.ticketTypeId());
+        if (inventory == null) throw new BusinessException(ErrorCode.CONFIG_NOT_READY);
+        long free;
+        if (inventory.getInventoryBucketCount() == null)
+          free = inventory.getConfiguredCapacity() - inventory.getHeld() - inventory.getPurchased();
+        else {
+          if (inventory.getInventoryBucketCount()
+                  != QuantityInventoryBucketService.DEFAULT_BUCKET_COUNT
+              || countByType.getOrDefault(type.ticketTypeId(), 0)
+                  != QuantityInventoryBucketService.DEFAULT_BUCKET_COUNT)
+            throw new BusinessException(ErrorCode.CONFIG_NOT_READY);
+          free = freeByType.get(type.ticketTypeId());
+        }
         ticketTypes.add(
-            new Availability.TicketTypeAvailability(
-                type.ticketTypeId(),
-                Long.toString(
-                    inventory.getConfiguredCapacity()
-                        - inventory.getHeld()
-                        - inventory.getPurchased())));
+            new Availability.TicketTypeAvailability(type.ticketTypeId(), Long.toString(free)));
       }
     } else {
       var availableBySectorId = new HashMap<UUID, Long>();
@@ -368,13 +397,13 @@ public class AvailabilityServiceImpl implements AvailabilityService {
         inventory.setEventId(configuration.eventId());
         inventory.setHeld(0L);
         inventory.setPurchased(0L);
+        inventory.setConfiguredCapacity(Long.parseLong(type.configuredQuantity()));
+        inventory.setSourceConfigVersion(sourceConfigVersion);
+        inventory = ticketTypeInventoryRepository.save(inventory);
       }
       long capacity = Long.parseLong(type.configuredQuantity());
       // Capacity mới phải đủ cho số đang giữ + đã bán; dùng phép trừ để tránh tràn số.
-      if (inventory.getPurchased() > capacity
-          || inventory.getHeld() > capacity - inventory.getPurchased())
-        throw new BusinessException(ErrorCode.SALES_CONFIGURATION_CONFLICT);
-      inventory.setConfiguredCapacity(capacity);
+      quantityInventoryBucketService.synchronizeCapacity(inventory, capacity);
       inventory.setSourceConfigVersion(sourceConfigVersion);
       inventories.add(inventory);
     }

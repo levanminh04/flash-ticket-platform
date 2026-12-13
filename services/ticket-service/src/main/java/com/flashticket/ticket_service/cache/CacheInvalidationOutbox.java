@@ -18,6 +18,17 @@ import org.springframework.transaction.annotation.Transactional;
 @ConditionalOnProperty(prefix = "ticket.features", name = "business-enabled", havingValue = "true")
 public class CacheInvalidationOutbox {
   private final CacheInvalidationJobRepository repository;
+  private final tools.jackson.databind.json.JsonMapper jsonMapper;
+
+  private record PendingInvalidation(java.util.LinkedHashSet<String> generationKeys,
+      Instant createdAt, CacheInvalidationJobRepository repository)
+      implements org.springframework.transaction.support.TransactionSynchronization {
+    @Override
+    public void beforeCommit(boolean readOnly) {
+      // Job commit cùng mutation; lỗi ghi job phải rollback nghiệp vụ.
+      repository.save(CacheInvalidationJob.pending(List.copyOf(generationKeys), createdAt));
+    }
+  }
 
   @Value("${cache.invalidation-outbox.claim-lease:PT30S}")
   private Duration claimLease;
@@ -33,32 +44,33 @@ public class CacheInvalidationOutbox {
   public void enqueue(List<String> generationKeys) {
     if (generationKeys.isEmpty()) return;
     // Job và mutation dùng cùng TX; lỗi INSERT/flush/commit phải rollback cả hai.
-    repository.save(CacheInvalidationJob.pending(generationKeys, Instant.now()));
+    // Synchronizations thuộc TX hiện tại; REQUIRES_NEW không dùng chung job của TX ngoài.
+    for (var synchronization : org.springframework.transaction.support.TransactionSynchronizationManager.getSynchronizations()) {
+      if (synchronization instanceof PendingInvalidation pending) {
+        pending.generationKeys().addAll(generationKeys);
+        return;
+      }
+    }
+
+    org.springframework.transaction.support.TransactionSynchronizationManager.registerSynchronization(
+        new PendingInvalidation(new java.util.LinkedHashSet<>(generationKeys), Instant.now(), repository));
   }
 
   @Transactional
   public List<CacheInvalidationJob> claimJobs(int limit) {
     if (limit <= 0) throw new IllegalArgumentException("Claim limit must be positive");
     var now = Instant.now();
-    var dueJobs = repository.findDueForUpdate(now, Math.min(limit, 20));
-    // Lease và attempt của cả nhóm commit trước mọi Redis I/O.
-    for (var lockedJob : dueJobs) {
-      lockedJob.setAttempts(Math.incrementExact(lockedJob.getAttempts()));
-      lockedJob.setNextAttemptAt(now.plus(claimLease));
-    }
-    return repository.saveAll(dueJobs);
+    return repository.claimDueJobs(Math.min(limit, 100), now, now.plus(claimLease));
   }
 
   @Transactional
   public void completeJobs(Map<UUID, Integer> claimedAttempts) {
     if (claimedAttempts.isEmpty()) return;
-    var lockedJobs = repository.findLockedByIdInOrderByIdAsc(List.copyOf(claimedAttempts.keySet()));
-    // Chỉ xóa job còn thuộc attempt đã claim; worker cũ không xóa nghĩa vụ của lượt mới.
-    repository.deleteAll(
-        lockedJobs.stream()
-            .filter(
-                job -> Integer.valueOf(job.getAttempts()).equals(claimedAttempts.get(job.getId())))
-            .toList());
+    var claims = claimedAttempts.entrySet().stream()
+        .map(entry -> Map.of("id", entry.getKey().toString(), "attempts", entry.getValue()))
+        .toList();
+    // Worker cũ chỉ xóa row còn đúng attempt đã xử lý đủ Redis targets.
+    repository.deleteClaimedJobs(jsonMapper.writeValueAsString(claims));
   }
 
   @Transactional

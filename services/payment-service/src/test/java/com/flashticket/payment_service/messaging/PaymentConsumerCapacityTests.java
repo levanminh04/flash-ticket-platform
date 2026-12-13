@@ -27,7 +27,7 @@ class PaymentConsumerCapacityTests {
       var factory = new SimpleRabbitListenerContainerFactory();
       factory.setConnectionFactory(mock(ConnectionFactory.class));
       factory.setAutoStartup(false);
-      factory.setPrefetchCount(20);
+      factory.setPrefetchCount(2);
       context.getBeanFactory().registerSingleton("rabbitListenerContainerFactory", factory);
       context.getBeanFactory().registerSingleton("codec", mock(ContractCodec.class));
       context
@@ -52,7 +52,7 @@ class PaymentConsumerCapacityTests {
       for (var listenerContainer : registry.getListenerContainers()) {
         var container = (SimpleMessageListenerContainer) listenerContainer;
         assertThat(ReflectionTestUtils.getField(container, "concurrentConsumers")).isEqualTo(1);
-        assertThat(ReflectionTestUtils.getField(container, "prefetchCount")).isEqualTo(20);
+        assertThat(ReflectionTestUtils.getField(container, "prefetchCount")).isEqualTo(2);
         assertThat(container.getAcknowledgeMode()).isEqualTo(AcknowledgeMode.MANUAL);
         assertThat(container.isRunning()).isFalse();
       }
@@ -77,7 +77,7 @@ class PaymentConsumerCapacityTests {
       var factory = new SimpleRabbitListenerContainerFactory();
       factory.setConnectionFactory(mock(ConnectionFactory.class));
       factory.setAutoStartup(false);
-      factory.setPrefetchCount(20);
+      factory.setPrefetchCount(2);
       context.getBeanFactory().registerSingleton("rabbitListenerContainerFactory", factory);
       context.getBeanFactory().registerSingleton("codec", mock(ContractCodec.class));
       context
@@ -109,7 +109,7 @@ class PaymentConsumerCapacityTests {
         assertThat(ReflectionTestUtils.getField(container, "concurrentConsumers"))
             .as(queue)
             .isEqualTo(hot ? 2 : 1);
-        assertThat(ReflectionTestUtils.getField(container, "prefetchCount")).isEqualTo(20);
+        assertThat(ReflectionTestUtils.getField(container, "prefetchCount")).isEqualTo(2);
         assertThat(container.getAcknowledgeMode()).isEqualTo(AcknowledgeMode.MANUAL);
       }
       assertThat(hotQueues).isEqualTo(2);

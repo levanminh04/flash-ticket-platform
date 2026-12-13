@@ -1,0 +1,19 @@
+services:
+  redis:
+    image: redis:7.4.11-alpine
+    container_name: flash-ticket-redis
+    restart: unless-stopped
+    network_mode: host
+    mem_limit: 512m
+    env_file:
+      - /opt/flash-ticket-infra/redis/redis.env
+    command:
+      - sh
+      - -ec
+      - exec redis-server --requirepass "$$REDIS_PASSWORD" --dir /data --appendonly yes --maxmemory 384mb --maxmemory-policy noeviction
+    volumes:
+      - redis-data:/data
+volumes:
+  redis-data:
+    external: true
+    name: flash-ticket-redis-data

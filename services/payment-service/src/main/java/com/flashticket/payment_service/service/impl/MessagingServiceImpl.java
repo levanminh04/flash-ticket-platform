@@ -22,6 +22,7 @@ import tools.jackson.databind.JsonNode;
 public class MessagingServiceImpl implements MessagingService {
   private final InboxMessageRepository inboxMessageRepository;
   private final OutboxMessageRepository outboxMessageRepository;
+  private final tools.jackson.databind.json.JsonMapper jsonMapper;
   private final ContractCodec codec;
   private final ContractHashService hashes;
 
@@ -54,12 +55,8 @@ public class MessagingServiceImpl implements MessagingService {
   public List<OutboxMessage> claimOutbox(Instant now, Instant leaseUntil, int limit) {
     if (!leaseUntil.isAfter(now) || limit < 1)
       throw new IllegalArgumentException("Invalid outbox claim");
-    var messages = outboxMessageRepository.findDueForClaim(now, Math.min(limit, 100));
-    for (var message : messages) {
-      message.setAttempts(Math.addExact(message.getAttempts(), 1));
-      message.setNextAttemptAt(leaseUntil);
-    }
-    return outboxMessageRepository.saveAll(messages);
+    // Lease commit trước broker I/O; không dirty-check/update lại JSON payload.
+    return outboxMessageRepository.claimDueMessages(now, leaseUntil, Math.min(limit, 100));
   }
 
   @Override
@@ -77,18 +74,12 @@ public class MessagingServiceImpl implements MessagingService {
   @Transactional(propagation = Propagation.REQUIRES_NEW)
   public void markPublishedBatch(Map<UUID, Integer> claimedAttempts, Instant publishedAt) {
     if (claimedAttempts.isEmpty()) return;
-    var lockedMessages =
-        outboxMessageRepository.findForUpdateByMessageIdInOrderByMessageIdAsc(
-            List.copyOf(claimedAttempts.keySet()));
-    for (var lockedMessage : lockedMessages) {
-      // ACK của worker cũ không được hoàn tất message đã được claim lại.
-      if (lockedMessage.getPublishedAt() != null
-          || !Integer.valueOf(lockedMessage.getAttempts())
-              .equals(claimedAttempts.get(lockedMessage.getMessageId()))) continue;
-      lockedMessage.setPublishedAt(publishedAt);
-      lockedMessage.setLastErrorCode(null);
-    }
-    // Entity đang managed; dirty checking ghi cả nhóm trong cùng transaction.
+
+    var claims = claimedAttempts.entrySet().stream()
+        .map(entry -> Map.of("id", entry.getKey().toString(), "attempts", entry.getValue()))
+        .toList();
+    // Chỉ finalize đúng attempt đã ACK; lease mới không bị worker cũ ghi đè.
+    outboxMessageRepository.markPublishedClaims(jsonMapper.writeValueAsString(claims), publishedAt);
   }
 
   @Override

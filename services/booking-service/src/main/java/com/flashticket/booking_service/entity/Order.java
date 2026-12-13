@@ -16,6 +16,8 @@ import lombok.NoArgsConstructor;
 import lombok.Setter;
 
 @Entity
+// Chỉ ghi cột đã đổi; chuyển trạng thái không gửi lại JSON snapshot bất biến.
+@org.hibernate.annotations.DynamicUpdate
 @Table(
     name = "tbl_orders",
     schema = "booking_schema",
@@ -33,6 +35,7 @@ import lombok.Setter;
 public class Order {
   @Id
   @GeneratedValue(strategy = GenerationType.UUID)
+  @org.hibernate.annotations.UuidGenerator(style = org.hibernate.annotations.UuidGenerator.Style.VERSION_7)
   @Column(name = "id", nullable = false)
   private UUID id;
 

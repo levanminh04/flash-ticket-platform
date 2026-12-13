@@ -40,7 +40,8 @@ class PaymentServiceTest {
           mock(org.springframework.transaction.support.TransactionTemplate.class),
           mock(OrderPaymentSnapshotMapper.class),
           mock(PaymentSagaService.class),
-          mock(org.springframework.context.ApplicationEventPublisher.class));
+          mock(org.springframework.context.ApplicationEventPublisher.class),
+          new io.micrometer.core.instrument.simple.SimpleMeterRegistry());
   final UUID order = UUID.randomUUID();
 
   @AfterAll

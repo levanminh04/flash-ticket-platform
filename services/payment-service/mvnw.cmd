@@ -33,7 +33,7 @@
 @SET __MVNW_PSMODULEP_SAVE=%PSModulePath%
 @SET PSModulePath=
 @FOR /F "usebackq tokens=1* delims==" %%A IN (`powershell -noprofile "& {$scriptDir='%~dp0'; $script='%__MVNW_ARG0_NAME__%'; icm -ScriptBlock ([Scriptblock]::Create((Get-Content -Raw '%~f0'))) -NoNewScope}"`) DO @(
-  IF "%%A"=="MVN_CMD" (set __MVNW_CMD__=%%B) ELSE IF "%%B"=="" (echo %%A) ELSE (echo %%A=%%B)
+  IF "%%A"=="MVN_CMD" (set __MVNW_CMD__=%%B) ELSE IF "%%A"=="JDK_HOME" (set "JAVA_HOME=%%B"&set "PATH=%%B\bin;%PATH%") ELSE IF "%%B"=="" (echo %%A) ELSE (echo %%A=%%B)
 )
 @SET PSModulePath=%__MVNW_PSMODULEP_SAVE%
 @SET __MVNW_PSMODULEP_SAVE=
@@ -48,6 +48,21 @@
 $ErrorActionPreference = "Stop"
 if ($env:MVNW_VERBOSE -eq "true") {
   $VerbosePreference = "Continue"
+}
+
+# Service requires Java 21; prefer a configured Java 21 and otherwise discover Temurin 21 installed for this user.
+$configuredJava = if ($env:JAVA_HOME) { Join-Path $env:JAVA_HOME "bin/java.exe" } else { $null }
+$javaVersion = if ($configuredJava -and (Test-Path $configuredJava)) {
+  (& $configuredJava --version | Select-String '(\d+)\.' | Select-Object -First 1).Matches.Groups[1].Value
+}
+if ($javaVersion -ne "21") {
+  $jdkRoot = Join-Path $HOME ".jdks"
+  $java21 = Get-ChildItem $jdkRoot -Directory -Filter "temurin-21*" -ErrorAction SilentlyContinue |
+    Sort-Object Name -Descending | Select-Object -First 1
+  if (-not $java21) {
+    Write-Error "Service requires JDK 21. Install Temurin 21 under $jdkRoot or set JAVA_HOME to JDK 21."
+  }
+  Write-Output "JDK_HOME=$($java21.FullName)"
 }
 
 # calculate distributionUrl, requires .mvn/wrapper/maven-wrapper.properties

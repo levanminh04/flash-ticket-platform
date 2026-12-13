@@ -49,6 +49,8 @@ public class PaymentSecurityConfiguration {
                     .permitAll()
                     .requestMatchers(HttpMethod.POST, "/api/v1/payments")
                     .hasRole("BUYER")
+                    .requestMatchers(HttpMethod.GET, "/actuator/metrics", "/actuator/metrics/**")
+                    .hasRole("ADMIN")
                     // Swagger tải giao diện và schema trước khi người dùng nhập JWT.
                     .requestMatchers(
                         HttpMethod.GET,

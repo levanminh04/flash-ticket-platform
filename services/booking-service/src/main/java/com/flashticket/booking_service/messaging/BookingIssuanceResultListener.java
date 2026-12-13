@@ -15,7 +15,7 @@ import org.springframework.stereotype.Component;
 public class BookingIssuanceResultListener {
   private final OrderService orderService;
 
-  @RabbitListener(queues = "booking.tickets-issued.q", ackMode = "AUTO", concurrency = "1")
+  @RabbitListener(queues = "booking.tickets-issued.q", ackMode = "AUTO", concurrency = "${booking.listeners.issuance-result-concurrency:1}")
   public void handleTicketsIssued(Envelope<BookingIssuanceResult> message) {
     if (message == null
         || !"ticket.issued.v1".equals(message.messageType())

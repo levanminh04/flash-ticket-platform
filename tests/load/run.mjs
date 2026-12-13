@@ -2,20 +2,25 @@ import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { parseEnv } from 'node:util';
+import { parseArgs, parseEnv } from 'node:util';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
-const action = process.argv[2] ?? 'run';
-if (!['run', 'inspect'].includes(action) || process.argv.length > 3) {
-  console.error('Usage: node tests/load/run.mjs [inspect]');
+const { values, positionals } = parseArgs({
+  options: { 'env-file': { type: 'string', default: '.env' } },
+  allowPositionals: true,
+});
+const action = positionals[0] ?? 'run';
+if (!['run', 'inspect'].includes(action) || positionals.length > 1) {
+  console.error('Usage: node tests/load/run.mjs [run|inspect] [--env-file path]');
   process.exit(1);
 }
+const envPath = resolve(root, values['env-file']);
 
 let config;
 try {
-  config = parseEnv(readFileSync(resolve(root, '.env'), 'utf8'));
+  config = parseEnv(readFileSync(envPath, 'utf8'));
 } catch {
-  console.error('Không đọc được file .env ở root repo.');
+  console.error('Không đọc được file cấu hình tải đã chọn.');
   process.exit(1);
 }
 if (!config.K6_FIXTURE_FILE) {
@@ -26,7 +31,7 @@ config.K6_FIXTURE_FILE = resolve(root, config.K6_FIXTURE_FILE).replaceAll('\\', 
 const keys = [
   'K6_BASE_URL', 'K6_FIXTURE_FILE', 'K6_WORKLOAD_MODE', 'K6_ENABLE_PROD_LOAD', 'K6_ENABLE_PROD_WRITES',
   'K6_VNPAY_MOCK_URL', 'K6_READ_RATE', 'K6_BOOKING_RATE', 'K6_STEADY_SECONDS',
-  'K6_READ_PREALLOCATED_VUS', 'K6_BOOKING_PREALLOCATED_VUS', 'K6_REQUEST_TIMEOUT_SECONDS',
+  'K6_READ_PREALLOCATED_VUS', 'K6_BOOKING_PREALLOCATED_VUS', 'K6_READ_MAX_VUS', 'K6_BOOKING_MAX_VUS', 'K6_REQUEST_TIMEOUT_SECONDS',
   'K6_JOURNEY_TIMEOUT_SECONDS', 'K6_PAYMENT_POLL_INTERVAL_SECONDS',
 ];
 const runEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^K6_/i.test(key)));

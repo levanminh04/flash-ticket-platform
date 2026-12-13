@@ -12,6 +12,8 @@ import lombok.NoArgsConstructor;
 import lombok.Setter;
 
 @Entity
+// Chỉ đổi trạng thái thì không gửi lại khóa ngoại và dữ liệu giữ vé bất biến.
+@org.hibernate.annotations.DynamicUpdate
 @Table(
     name = "tbl_reservations",
     schema = "booking_schema",
@@ -22,6 +24,7 @@ import lombok.Setter;
 public class Reservation {
   @Id
   @GeneratedValue(strategy = GenerationType.UUID)
+  @org.hibernate.annotations.UuidGenerator(style = org.hibernate.annotations.UuidGenerator.Style.VERSION_7)
   @Column(name = "id", nullable = false)
   private UUID id;
 

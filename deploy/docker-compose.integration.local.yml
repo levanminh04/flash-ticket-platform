@@ -58,6 +58,9 @@ services:
       RESILIENCE4J_TIMELIMITER_INSTANCES_PAYMENTSERVICEBREAKER_TIMEOUTDURATION: 25s
       RESILIENCE4J_TIMELIMITER_INSTANCES_TICKETSERVICEBREAKER_TIMEOUTDURATION: 25s
       RESILIENCE4J_TIMELIMITER_INSTANCES_USERSERVICEBREAKER_TIMEOUTDURATION: 25s
+    networks:
+      - default
+      - flash-ticket-infra
 
   event-service:
     <<: *app-hosts
@@ -75,6 +78,19 @@ services:
     environment:
       <<: *discovery-env
       EVENT_PAYMENT_BASE_URL: http://payment-service:8083
+      PG_RW_HOST: postgres
+      PG_RO_HOST: postgres
+      PG_DB: event_db
+      PG_USER: event_admin
+      PG_PASSWORD: ${EVENT_DB_ADMIN_PASSWORD:?Set EVENT_DB_ADMIN_PASSWORD in the repository-root .env}
+      APP_DB_WRITE_JDBCURL: jdbc:postgresql://postgres:5432/event_db
+      APP_DB_READ_JDBCURL: jdbc:postgresql://postgres:5432/event_db
+      APP_DB_WRITE_DATASOURCEPROPERTIES_SSLMODE: disable
+      APP_DB_READ_DATASOURCEPROPERTIES_SSLMODE: disable
+      EVENT_RABBITMQ_HOST: rabbitmq
+    networks:
+      - default
+      - flash-ticket-infra
 
   user-service:
     <<: *app-hosts
@@ -91,6 +107,10 @@ services:
         required: true
     environment:
       <<: *discovery-env
+      USER_RABBITMQ_HOST: rabbitmq
+    networks:
+      - default
+      - flash-ticket-infra
 
   booking-service:
     <<: *app-hosts
@@ -107,6 +127,31 @@ services:
         required: true
     environment:
       <<: *discovery-env
+      PURCHASE_STAGE_METRICS_ENABLED: ${PURCHASE_STAGE_METRICS_ENABLED:-false}
+      MANAGEMENT_ENDPOINTS_WEB_EXPOSURE_INCLUDE: ${MANAGEMENT_ENDPOINTS_WEB_EXPOSURE_INCLUDE:-health,info}
+      PG_RW_HOST: postgres
+      PG_RO_HOST: postgres
+      PG_DB: booking_db
+      PG_USER: booking_admin
+      PG_PASSWORD: ${BOOKING_DB_ADMIN_PASSWORD:?Set BOOKING_DB_ADMIN_PASSWORD in the repository-root .env}
+      APP_DB_WRITE_JDBCURL: jdbc:postgresql://postgres:5432/booking_db
+      APP_DB_READ_JDBCURL: jdbc:postgresql://postgres:5432/booking_db
+      APP_DB_WRITE_DATASOURCEPROPERTIES_SSLMODE: disable
+      APP_DB_READ_DATASOURCEPROPERTIES_SSLMODE: disable
+      PG_WRITE_POOL_SIZE: 10
+      PG_READ_POOL_SIZE: 2
+      BOOKING_OUTBOX_BATCH_SIZE: ${BOOKING_OUTBOX_BATCH_SIZE:-20}
+      BOOKING_OUTBOX_WAVE_SIZE: ${BOOKING_OUTBOX_WAVE_SIZE:-16}
+      BOOKING_OUTBOX_MAX_WAVES: ${BOOKING_OUTBOX_MAX_WAVES:-4}
+      BOOKING_OUTBOX_DRAIN_BUDGET: ${BOOKING_OUTBOX_DRAIN_BUDGET:-PT0.1S}
+      BOOKING_OUTBOX_POLL_INTERVAL: ${BOOKING_OUTBOX_POLL_INTERVAL:-PT2S}
+      BOOKING_ISSUANCE_RESULT_CONCURRENCY: ${BOOKING_ISSUANCE_RESULT_CONCURRENCY:-2}
+      BOOKING_ACCEPT_PAYMENT_CONCURRENCY: ${BOOKING_ACCEPT_PAYMENT_CONCURRENCY:-1}
+      BOOKING_CACHE_INVALIDATION_BATCH_SIZE: ${BOOKING_CACHE_INVALIDATION_BATCH_SIZE:-20}
+      RABBITMQ_HOST: rabbitmq
+    networks:
+      - default
+      - flash-ticket-infra
 
   payment-service:
     <<: *app-hosts
@@ -126,10 +171,36 @@ services:
         required: true
     environment:
       <<: *discovery-env
+      PURCHASE_STAGE_METRICS_ENABLED: ${PURCHASE_STAGE_METRICS_ENABLED:-false}
+      MANAGEMENT_ENDPOINTS_WEB_EXPOSURE_INCLUDE: ${MANAGEMENT_ENDPOINTS_WEB_EXPOSURE_INCLUDE:-health,info}
       PAYMENT_BOOKING_READ_TIMEOUT: 25s
-      LOGGING_LEVEL_ORG_SPRINGFRAMEWORK_WEB: DEBUG
-      LOGGING_LEVEL_COM_FLASHTICKET: DEBUG
+      LOGGING_LEVEL_ORG_SPRINGFRAMEWORK_WEB: WARN
+      LOGGING_LEVEL_COM_FLASHTICKET: INFO
       BOOKING_SERVICE_URL: http://booking-service:8082
+      PG_RW_HOST: postgres
+      PG_RO_HOST: postgres
+      PG_DB: payment_db
+      PG_USER: payment_admin
+      PG_PASSWORD: ${PAYMENT_DB_ADMIN_PASSWORD:?Set PAYMENT_DB_ADMIN_PASSWORD in the repository-root .env}
+      APP_DB_WRITE_JDBCURL: jdbc:postgresql://postgres:5432/payment_db
+      APP_DB_READ_JDBCURL: jdbc:postgresql://postgres:5432/payment_db
+      APP_DB_WRITE_DATASOURCEPROPERTIES_SSLMODE: disable
+      APP_DB_READ_DATASOURCEPROPERTIES_SSLMODE: disable
+      PG_WRITE_POOL_SIZE: 10
+      PG_READ_POOL_SIZE: 10
+      SPRING_TASK_SCHEDULING_POOL_SIZE: ${PAYMENT_SCHEDULING_POOL_SIZE:-2}
+      PAYMENT_OUTBOX_PUBLISH_BATCH_SIZE: ${PAYMENT_OUTBOX_PUBLISH_BATCH_SIZE:-32}
+      PAYMENT_OUTBOX_WAVE_SIZE: ${PAYMENT_OUTBOX_WAVE_SIZE:-32}
+      PAYMENT_OUTBOX_MAX_WAVES: ${PAYMENT_OUTBOX_MAX_WAVES:-4}
+      PAYMENT_OUTBOX_DRAIN_BUDGET: ${PAYMENT_OUTBOX_DRAIN_BUDGET:-PT0.1S}
+      PAYMENT_OUTBOX_POLL_DELAY: ${PAYMENT_OUTBOX_POLL_DELAY:-20}
+      PAYMENT_DECISION_CONCURRENCY: ${PAYMENT_DECISION_CONCURRENCY:-2}
+      PAYMENT_ISSUANCE_CONCURRENCY: ${PAYMENT_ISSUANCE_CONCURRENCY:-2}
+      PAYMENT_CACHE_INVALIDATION_BATCH_SIZE: ${PAYMENT_CACHE_INVALIDATION_BATCH_SIZE:-20}
+      RABBITMQ_HOST: rabbitmq
+    networks:
+      - default
+      - flash-ticket-infra
 
   ticket-service:
     <<: *app-hosts
@@ -160,6 +231,30 @@ services:
         required: true
     environment:
       <<: *discovery-env
+      PURCHASE_STAGE_METRICS_ENABLED: ${PURCHASE_STAGE_METRICS_ENABLED:-false}
+      MANAGEMENT_ENDPOINTS_WEB_EXPOSURE_INCLUDE: ${MANAGEMENT_ENDPOINTS_WEB_EXPOSURE_INCLUDE:-health,info}
+      PG_RW_HOST: postgres
+      PG_RO_HOST: postgres
+      PG_DB: ticket_db
+      PG_USER: ticket_admin
+      PG_PASSWORD: ${TICKET_DB_ADMIN_PASSWORD:?Set TICKET_DB_ADMIN_PASSWORD in the repository-root .env}
+      APP_DB_WRITE_JDBCURL: jdbc:postgresql://postgres:5432/ticket_db
+      APP_DB_READ_JDBCURL: jdbc:postgresql://postgres:5432/ticket_db
+      APP_DB_WRITE_DATASOURCEPROPERTIES_SSLMODE: disable
+      APP_DB_READ_DATASOURCEPROPERTIES_SSLMODE: disable
+      PG_WRITE_POOL_SIZE: 5
+      PG_READ_POOL_SIZE: 2
+      TICKET_OUTBOX_BATCH_SIZE: ${TICKET_OUTBOX_BATCH_SIZE:-20}
+      TICKET_OUTBOX_WAVE_SIZE: ${TICKET_OUTBOX_WAVE_SIZE:-16}
+      TICKET_OUTBOX_MAX_WAVES: ${TICKET_OUTBOX_MAX_WAVES:-4}
+      TICKET_OUTBOX_DRAIN_BUDGET: ${TICKET_OUTBOX_DRAIN_BUDGET:-PT0.1S}
+      TICKET_OUTBOX_POLL_DELAY: ${TICKET_OUTBOX_POLL_DELAY:-1s}
+      TICKET_ISSUANCE_CONCURRENCY: ${TICKET_ISSUANCE_CONCURRENCY:-1}
+      TICKET_CACHE_INVALIDATION_BATCH_SIZE: ${TICKET_CACHE_INVALIDATION_BATCH_SIZE:-20}
+      TICKET_RABBITMQ_HOST: rabbitmq
+    networks:
+      - default
+      - flash-ticket-infra
 
   frontend:
     profiles: ["frontend"]
@@ -175,3 +270,8 @@ services:
         condition: service_started
     ports:
       - '127.0.0.1:5173:5173'
+
+networks:
+  flash-ticket-infra:
+    external: true
+    name: flash-ticket-infra

@@ -10,8 +10,10 @@ spec:
   strategy:
     type: RollingUpdate
     rollingUpdate:
-      maxUnavailable: 1
-      maxSurge: 0
+      # Với 2..100 replica: thay tối đa N-1 pod, giữ ít nhất một pod available.
+      # Một surge giúp service 1 replica vẫn rollout khi maxUnavailable làm tròn về 0.
+      maxUnavailable: "99%"
+      maxSurge: 1
   selector:
     matchLabels:
       app.kubernetes.io/name: event-service
@@ -50,7 +52,7 @@ spec:
       topologySpreadConstraints:
       - maxSkew: 1
         topologyKey: kubernetes.io/hostname
-        whenUnsatisfiable: DoNotSchedule
+        whenUnsatisfiable: ScheduleAnyway
         nodeAffinityPolicy: Honor
         nodeTaintsPolicy: Honor
         matchLabelKeys:
@@ -128,8 +130,8 @@ spec:
             path: /actuator/health/liveness
             port: http
           periodSeconds: 10
-          timeoutSeconds: 3
-          failureThreshold: 3
+          timeoutSeconds: 10
+          failureThreshold: 6
         lifecycle:
           preStop:
             exec:

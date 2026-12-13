@@ -49,3 +49,11 @@ Ruling: ưu tiên PG phios đã promote thay vì PG cũ trên sondimid vì check
 - Repo có thay đổi manifest và workflow CD để khi deploy sẽ dùng PostgreSQL `.11/.12`, Redis/Rabbit/Mongo `.13`. Chưa commit/push, chưa chạy workflow, do convention chung yêu cầu production rollout qua CI/CD và không dùng SSH để patch runtime. App Secrets/ConfigMaps trên cluster vì vậy vẫn đang giữ endpoint cũ; không đánh dấu datastore cutover hoàn tất.
 - Không chạy smoke tests, probe ứng dụng, giao dịch, hoặc load test theo yêu cầu. Các kiểm tra tình trạng container/replication chỉ là theo dõi kết quả triển khai. Source volumes/instances chưa bị xóa hoặc terminate.
 - Chưa resize/rejoin/phân bổ worker đủ số lượng. Chưa đạt mục tiêu `1 control plane + 13 worker Ready`; không khẳng định Pod xuyên VPC hoặc ứng dụng đã kết nối endpoint mới.
+
+## Cập nhật cutover 12/12/2026
+
+- PR #111 đã merge vào `main` tại `dc95ea25c70b2f31784ca067db732895490a03ba`. CD run `48825843208` deploy Discovery, API Gateway, User, Event, Ticket, Booking, Payment và Assistant; Keycloak rollout thất bại vì `pg_hba.conf` từ chối `keycloak_admin` vào `keycloak_db` từ `10.90.1.14`.
+- Đã bật lại EC2 `i-07e2167f55b35a27e` (`ft-four-workers-04`, `10.90.1.14`) theo plan; node `ft126` trở lại `Ready`, cho phép Pod Keycloak cũ kết thúc.
+- Đã thêm 12 ingress rules trên `sg-00fe7f40b07772ba9`: TCP `5432`, `6379`, `5672`, `27017` từ ba VPC CIDR `172.31.0.0/16`, `10.80.0.0/16`, `10.90.0.0/16`. Các lần CD trước khi sửa HBA vẫn báo timeout do luật HBA thiếu; không coi mở SG là đủ.
+- CD retry `48829310885` tiếp tục thất bại do HBA. Đã chuẩn bị trong nhánh `codex/postgres-hba-allow-worker-vpcs` một snippet chỉ cho `keycloak_db/keycloak_admin` qua TLS từ ba CIDR worker và action workflow `postgres-worker-access`, dùng SSH bastion qua CI/CD để cập nhật HBA và reload PostgreSQL. Thay đổi này chưa được merge/chạy; Keycloak hiện chưa Ready. Frontend CD job đã deploy, nhưng chưa kiểm tra chức năng đăng nhập.
+- Không chạy test, transaction hoặc chủ động probe cổng. Bằng chứng là trạng thái rollout, events, log lỗi hiện hữu và metadata AWS đọc được. Nghiệm thu ứng dụng và việc join/resize số worker còn lại chưa hoàn tất.

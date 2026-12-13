@@ -70,7 +70,8 @@ public class PaymentMessageListener {
 
   @RabbitListener(
       queues = "${payment.queues.completed:payment.order-completed.q}",
-      ackMode = "MANUAL")
+      ackMode = "MANUAL",
+      concurrency = "${payment.listeners.completed-concurrency:1}")
   public void onOrderCompleted(Message message, Channel channel) throws IOException {
     try {
       var envelope =

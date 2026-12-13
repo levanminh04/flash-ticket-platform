@@ -9,16 +9,20 @@ import lombok.NoArgsConstructor;
 import lombok.Setter;
 
 @Entity
+// Chỉ đổi trạng thái thì không gửi lại khóa ngoại và dữ liệu giữ vé bất biến.
+@org.hibernate.annotations.DynamicUpdate
 @Table(
     name = "tbl_reservation_allocations",
     schema = "booking_schema",
-    indexes = @Index(name = "reservation_allocations_reservation_idx", columnList = "reservation_id"))
+    indexes =
+        @Index(name = "reservation_allocations_reservation_idx", columnList = "reservation_id"))
 @Getter
 @Setter
 @NoArgsConstructor
 public class ReservationAllocation {
   @Id
   @GeneratedValue(strategy = GenerationType.UUID)
+  @org.hibernate.annotations.UuidGenerator(style = org.hibernate.annotations.UuidGenerator.Style.VERSION_7)
   @Column(name = "id", nullable = false)
   private UUID id;
 
@@ -42,6 +46,10 @@ public class ReservationAllocation {
 
   @Column(name = "ticket_type_id")
   private UUID ticketTypeId;
+
+  @ManyToOne(fetch = FetchType.LAZY)
+  @JoinColumn(name = "inventory_bucket_id")
+  private TicketTypeInventoryBucket inventoryBucket;
 
   @Column(name = "sector_id")
   private UUID sectorId;

@@ -1,0 +1,73 @@
+name: Configure external Redis
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  configure:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 10
+    concurrency:
+      group: external-redis
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Apply Redis configuration
+        env:
+          BASTION_KEY: ${{ secrets.FT84_SSH_PRIVATE_KEY }}
+          TARGET_KEY: ${{ secrets.FT176_SSH_PRIVATE_KEY }}
+          FALLBACK_KEY: ${{ secrets.FT119_SSH_PRIVATE_KEY }}
+          BASTION_KNOWN_HOSTS: ${{ vars.FT84_SSH_KNOWN_HOSTS }}
+          BASTION_HOST: ${{ vars.FT84_SSH_HOST }}
+        run: |
+          set -euo pipefail
+          umask 077
+          dir=$(mktemp -d)
+          trap 'rm -rf -- "$dir"' EXIT
+          printf '%s\n' "$BASTION_KEY" > "$dir/bastion"
+          printf '%s\n' "$TARGET_KEY" > "$dir/target"
+          printf '%s\n' "$FALLBACK_KEY" > "$dir/fallback"
+          printf '%s\n' "$BASTION_KNOWN_HOSTS" > "$dir/known_hosts"
+          printf '%s\n' '10.110.1.13 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAA0SypbsS24f75RDhGDwSvmFrDaUUx8r1XqPq5tKzwn' >> "$dir/known_hosts"
+          cat > "$dir/config" <<EOF
+          Host bastion
+            HostName $BASTION_HOST
+            User ubuntu
+            IdentityFile $dir/bastion
+            StrictHostKeyChecking yes
+            UserKnownHostsFile $dir/known_hosts
+          Host infra
+            HostName 10.110.1.13
+            User ubuntu
+            IdentityFile $dir/target
+            IdentityFile $dir/fallback
+            IdentityFile $dir/bastion
+            IdentitiesOnly yes
+            ProxyJump bastion
+            StrictHostKeyChecking yes
+            UserKnownHostsFile $dir/known_hosts
+          EOF
+          remote="/tmp/redis-compose-$GITHUB_RUN_ID.yaml"
+          scp -F "$dir/config" deploy/migration/redis.compose.yaml "infra:$remote"
+          ssh -F "$dir/config" infra "sudo bash -s -- '$remote' '$GITHUB_RUN_ID'" <<'REMOTE'
+          set -euo pipefail
+          exec 9>/run/flash-ticket-redis-config.lock
+          flock -w 60 9
+          source=$1
+          old="flash-ticket-redis-before-$2"
+          test -s /opt/flash-ticket-infra/redis/redis.env
+          docker volume inspect flash-ticket-redis-data >/dev/null
+          install -m 600 "$source" /opt/flash-ticket-infra/redis/compose.yaml
+          docker compose -p flash-ticket-external -f /opt/flash-ticket-infra/redis/compose.yaml config --quiet
+          if docker container inspect flash-ticket-redis >/dev/null 2>&1; then
+            docker stop -t 30 flash-ticket-redis
+            docker rename flash-ticket-redis "$old"
+          fi
+          docker compose -p flash-ticket-external -f /opt/flash-ticket-infra/redis/compose.yaml up -d redis
+          docker exec flash-ticket-redis sh -ec 'REDISCLI_AUTH="$REDIS_PASSWORD" redis-cli --no-auth-warning PING' | grep -Fx PONG
+          rm -f -- "$source"
+          REMOTE
