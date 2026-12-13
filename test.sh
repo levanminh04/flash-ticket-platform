@@ -22,12 +22,30 @@ key="$HOME/.ssh/ft-workers-20261128"
 
 # Tham số đã được giới hạn thành số trước khi đưa vào remote command.
 command -v node >/dev/null
+# Luôn ghi báo cáo tại repo chứa script, kể cả gọi từ thư mục khác.
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 node --input-type=module - "$reads" "$buys" "$seconds" <<'JS'
 import {spawn,execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import {homedir} from 'node:os';
-import {mkdirSync,writeFileSync} from 'node:fs';
+import {createConnection, createServer} from 'node:net';
+import {writeFileSync} from 'node:fs';
+import {resolve} from 'node:path';
+import {pathToFileURL} from 'node:url';
+import {createBenchmarkReport} from './tests/load/markdown-report.mjs';
 const run=promisify(execFile),[reads,buys,seconds]=process.argv.slice(2);
+const report=createBenchmarkReport({reads:Number(reads),buys:Number(buys),seconds:Number(seconds),loadHost:process.env.K6_HOST||'10.90.1.67',preflightOnly:process.env.K6_PREFLIGHT_ONLY==='1',startedAt:new Date().toISOString()});
+const console=report.console;
+let dashboardTunnel=null;
+const stopTunnel=()=>{if(dashboardTunnel){dashboardTunnel.kill();dashboardTunnel=null;}};
+const finish=code=>{const link=report.finish(code);if(link)process.stdout.write(link+'\n');};
+// Lỗi preflight hoặc exception vẫn có một báo cáo thay vì mất toàn bộ kết quả.
+process.once('exit',code=>{stopTunnel();finish(code);});
+process.once('SIGINT',()=>{console.error('Bài test bị ngắt bởi người dùng.');process.exit(130);});
+try{process.exitCode=await executeTest();}
+catch(error){console.error(error.stack||error.message);process.exitCode=1;}
+finally{stopTunnel();finish(process.exitCode??0);}
+async function executeTest(){
 const common=['-o','BatchMode=yes','-o','ConnectTimeout=8','-o','IdentitiesOnly=yes'];
 const loadHost=process.env.K6_HOST||'10.90.1.67';
 if(!/^[a-zA-Z0-9.-]+$/.test(loadHost))throw Error('K6_HOST không hợp lệ');
@@ -38,7 +56,7 @@ try{
  console.log('SSH k6 sẵn sàng: '+loadHost);
 }catch(e){
  console.error('Không kết nối được máy k6 '+loadHost+'. Kiểm tra EC2 running, SSH ft84 và IP mới; có thể đặt K6_HOST=<IP>. '+(e.stderr||e.message));
- process.exit(1);
+ return 1;
 }
 if(Number(buys)>0){
  const inspectFixture=`cd /opt/k6 && node --input-type=module <<'CHECK'
@@ -86,11 +104,37 @@ SQL`);
 if(process.env.K6_PREFLIGHT_ONLY==='1'){
  console.log(await ssh(load,'cd /opt/k6 && K6_PREFLIGHT_ONLY=1 ./test.sh '+reads+' '+buys+' '+seconds,300000));
  console.log('PREFLIGHT_OK: chưa phát tải benchmark.');
- process.exit(0);
+ return 0;
+}
+const dashboardEnabled=process.env.K6_DASHBOARD!=='0';
+const dashboardPort=process.env.K6_DASHBOARD_PORT||'5665';
+if(!/^\d{1,5}$/.test(dashboardPort)||Number(dashboardPort)<1024||Number(dashboardPort)>65535)throw Error('K6_DASHBOARD_PORT phải từ1024 đến65535');
+const dashboardStamp=new Date().toISOString().replaceAll(':','-')+'-'+process.pid;
+const dashboardRemote='/opt/k6/results/dashboard-'+dashboardStamp+'.html';
+const dashboardLocal=resolve('test-results/k6/dashboard-'+dashboardStamp+'.html');
+const dashboardUrl='http://127.0.0.1:'+dashboardPort;
+if(dashboardEnabled){
+ // Không chiếm cổng đang được chương trình khác dùng; có thể đổi cổng local bằng env.
+ await new Promise((done,reject)=>{const server=createServer();server.once('error',()=>reject(Error('Cổng dashboard '+dashboardPort+' đang bận; đặt K6_DASHBOARD_PORT khác.')));server.listen(Number(dashboardPort),'127.0.0.1',()=>server.close(done));});
+ let closed=false,tunnelError='';
+ dashboardTunnel=spawn('ssh',[...load.slice(0,-1),'-o','ConnectTimeout=20','-o','ExitOnForwardFailure=yes','-o','ServerAliveInterval=15','-N','-L','127.0.0.1:'+dashboardPort+':127.0.0.1:5665',load.at(-1)],{stdio:['ignore','ignore','pipe']});
+ dashboardTunnel.stderr.on('data',b=>{tunnelError=(tunnelError+b).slice(-1500);});
+ dashboardTunnel.on('error',e=>{closed=true;tunnelError=e.message;});dashboardTunnel.on('exit',()=>{closed=true;});
+ let listening=false;
+ for(let attempt=0;attempt<300;attempt++){
+  if(closed)throw Error('Không mở được tunnel dashboard: '+tunnelError);
+  listening=await new Promise(done=>{const socket=createConnection({host:'127.0.0.1',port:Number(dashboardPort)});socket.setTimeout(200);socket.once('connect',()=>{socket.destroy();done(true);});socket.once('error',()=>done(false));socket.once('timeout',()=>{socket.destroy();done(false);});});
+  if(listening)break;
+  await new Promise(done=>setTimeout(done,100));
+ }
+ if(!listening)throw Error('Tunnel dashboard chưa sẵn sàng; chưa phát tải.');
+ report.setDashboard({url:dashboardUrl,remoteHtml:dashboardRemote,status:'Đang chờ k6 khởi chạy'});
+ process.stderr.write('Dashboard k6: '+dashboardUrl+' (xuất hiện sau khi k6 bắt đầu). Đóng tab dashboard khi test hoàn tất để k6 thoát và lưu báo cáo.\n');
 }
 const samples=[],failures={};let ended=false,exitCode=1,businessInputPath=null,outputTail='';
 // Đo delta /proc trong 1 giây, không dùng bộ đếm tích lũy làm tốc độ.
 const diagnosticSamples=[],diagnosticFailures=[];
+report.setResources({samples,failures,diagnosticSamples,diagnosticFailures});
 const probePython=String.raw`
 import time,json,os,socket,subprocess,datetime,concurrent.futures
 def snapshot():
@@ -223,10 +267,11 @@ async function collect(){
  await Promise.allSettled(diagnosticJobs);
 }
 console.log('Thu thập CPU/RAM khoảng mỗi 15 giây khi k6 phát tải; cần SSH key ft-workers-20261128 cho datastore.');
-const child=spawn('ssh',[...load,`cd /opt/k6 && ./test.sh ${reads} ${buys} ${seconds}`],{stdio:['inherit','pipe','inherit']});
+const dashboardEnv=dashboardEnabled?`K6_WEB_DASHBOARD=true K6_WEB_DASHBOARD_HOST=127.0.0.1 K6_WEB_DASHBOARD_PORT=5665 K6_WEB_DASHBOARD_PERIOD=5s K6_WEB_DASHBOARD_EXPORT=${dashboardRemote} `:'';
+const child=spawn('ssh',[...load,`cd /opt/k6 && ${dashboardEnv}./test.sh ${reads} ${buys} ${seconds}`],{stdio:['inherit','pipe','pipe']});
 let summaryPath;
 child.stdout.on('data',chunk=>{
- process.stdout.write(chunk);
+ report.appendStdout(chunk);
  outputTail+=chunk.toString();
  const lines=outputTail.split('\n');
  outputTail=lines.pop();
@@ -236,20 +281,28 @@ child.stdout.on('data',chunk=>{
   if(match)summaryPath=match[1];
  }
 });
-child.on('error',()=>{ended=true;});child.on('close',code=>{exitCode=code??1;ended=true;});
+child.stderr.on('data',chunk=>report.appendStderr(chunk));
+child.on('error',error=>{console.error('Không chạy được SSH k6: '+error.message);ended=true;});child.on('close',code=>{exitCode=code??1;ended=true;});
 const wait=ms=>new Promise(r=>setTimeout(r,ms));
 while(!ended){await collect();for(let i=0;i<15&&!ended;i++)await wait(1000);}
+stopTunnel();
+if(dashboardEnabled){
+ try{
+  const html=await ssh(load,'cat '+dashboardRemote,30000);
+  if(!/<(?:!doctype\s+html|html)[\s>]/i.test(html))throw Error('Không nhận được HTML dashboard hợp lệ');
+  writeFileSync(dashboardLocal,html,'utf8');
+  report.setDashboard({url:dashboardUrl,htmlUrl:pathToFileURL(dashboardLocal).href,status:'Đã lưu HTML; dashboard live chỉ có trong lúc chạy'});
+ }catch(e){console.error('Không lấy được HTML dashboard: '+e.message);report.setDashboard({url:dashboardUrl,remoteHtml:dashboardRemote,status:'Thiếu HTML; có thể k6 chưa chạy hoặc bị ngắt'});}
+}
 
 if(summaryPath){
  try{
   const raw=await ssh(load,'cat '+summaryPath);
-  if(!JSON.parse(raw).metrics?.http_reqs)throw Error('Thiếu metric http_reqs');
-  mkdirSync('test-results/k6',{recursive:true});
-  const localSummary='test-results/k6/'+summaryPath.split('/').pop();
-  writeFileSync(localSummary,raw);
-  console.log('Summary k6 local: '+localSummary);
- }catch(e){console.error('Không lưu được summary k6: '+e.message);}
-}
+  const summary=JSON.parse(raw);
+  if(!summary.metrics?.http_reqs)throw Error('Thiếu metric http_reqs');
+  report.setSummary(summary);
+ }catch(e){console.error('Không đọc được summary k6: '+e.message);if(exitCode===0)exitCode=1;}
+}else{console.error('Không tìm thấy đường dẫn summary k6; số liệu thiếu là N/A.');if(exitCode===0)exitCode=1;}
 // Đọc timestamp nghiệp vụ sau khi đã ngừng phát tải; không giữ VU chờ vé.
 async function businessReport(){
  if(!businessInputPath||!/^\/opt\/k6\/results\/test-[\w-]+-business-input\.json$/.test(businessInputPath))throw Error('Không tìm thấy artifact nghiệp vụ của lượt test.');
@@ -300,8 +353,7 @@ async function businessReport(){
  const backlog={paymentCreatedOrders:records.length,notConfirmedAtSnapshot:records.length-paid,notIssuedAtSnapshot:records.length-completed,invalidTimestampSamples:invalidTimes};
  console.log('Chưa xác nhận tại snapshot (có thể còn xử lý hoặc thất bại):',backlog);
  console.log('Vé đếm bằng ID trong DB, không suy từ số đơn. Latency chỉ gồm mẫu thành công có timestamp; backlog không tính vào percentile. Timestamp ứng dụng cần đồng bộ đồng hồ.');
- mkdirSync('test-results/k6',{recursive:true});const reportPath='test-results/k6/business-'+new Date().toISOString().replaceAll(':','-')+'.json';
- writeFileSync(reportPath,JSON.stringify({databaseSources:databases,bookingOrdersFound:orders.length,steadyStart:new Date(start).toISOString(),steadyEnd:new Date(end).toISOString(),throughput,latency,backlog},null,2));console.log('Business report local: '+reportPath);
+ report.setBusiness({databaseSources:databases,bookingOrdersFound:orders.length,steadyStart:new Date(start).toISOString(),steadyEnd:new Date(end).toISOString(),throughput,latency,backlog});
 }
 try{await businessReport();}catch(e){console.error('Không hoàn tất đối soát nghiệp vụ: '+e.message+'; các chỉ số thiếu là N/A, không coi là 0.');if(exitCode===0)exitCode=1;}
 
@@ -312,8 +364,6 @@ console.log('\n=== CPU / RAM TRONG BÀI TEST ===');console.table(table);
 console.log('CPU host = user+system, tách I/O wait. CPU node từ metrics-server; CPU container: 100%=1 vCPU. Đỉnh là đỉnh các mẫu, không phải đỉnh tuyệt đối.');
 if(!samples.length)console.log('Không lấy được mẫu trong khoảng k6 chạy.');
 if(Object.keys(failures).length)console.log('Lỗi lấy mẫu theo nguồn (0=node,1=pod,2=primary cũ,3=Booking,4=Payment,5=Ticket,6=reader,7=broker):',failures);
-mkdirSync('test-results/k6',{recursive:true});
-const path='test-results/k6/resources-'+new Date().toISOString().replaceAll(':','-')+'.json';
 const percentile=(values,p)=>{const a=values.filter(Number.isFinite).sort((x,y)=>x-y);return a.length?a[Math.max(0,Math.ceil(a.length*p)-1)]:null;};
 const diagnosticGroups=new Map();
 for(const row of diagnosticSamples){const key=[row.kind,row.name,row.device||row.cpu||row.scope].join('/');if(!diagnosticGroups.has(key))diagnosticGroups.set(key,[]);diagnosticGroups.get(key).push(row);}
@@ -328,6 +378,7 @@ const diagnosticSummary=[...diagnosticGroups].map(([source,rows])=>{
 console.log('\n=== REDIS LATENCY / DISK I/O / CPU WORKER ===');console.table(diagnosticSummary);
 console.log('Redis PING = RTT tại broker qua loopback, không gồm đường mạng worker. TCP = bắt tay worker→Redis, không phải latency lệnh Redis. CPU/I/O lấy cửa sổ 1 giây mỗi vòng (~15s + thời gian thu thập); await là ms/I/O, util không đồng nghĩa % giới hạn EBS. p95/p99 chỉ tính probe thành công; lỗi và mẫu thiếu báo riêng. Timestamp at/observedAt dùng để đối chiếu với k6.');
 if(diagnosticFailures.length)console.log('Lỗi đo chẩn đoán (không coi mẫu thiếu là 0):',diagnosticFailures);
-writeFileSync(path,JSON.stringify({samples,summary:table,failures,diagnosticSamples,diagnosticSummary,diagnosticFailures},null,2));console.log('Resource report local: '+path);
-process.exitCode=exitCode;
+report.setResources({samples,summary:table,failures,diagnosticSamples,diagnosticSummary,diagnosticFailures});
+return exitCode;
+}
 JS

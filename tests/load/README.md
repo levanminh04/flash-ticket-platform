@@ -143,3 +143,24 @@ Mock gửi IPN tới URL production qua HTTPS và xác minh chữ ký; Payment v
 outbox và phát vé thực trong hệ thống. Chưa hỗ trợ mô phỏng hoàn tiền.
 Sau cửa sổ test, đổi `VNPAY_PAYMENT_URL` về URL sandbox qua CD trước khi dùng web
 thanh toán tương tác trở lại. API refund vẫn trỏ sandbox và không nằm trong bài mua vé này.
+
+## Chạy benchmark qua SSH và lấy một báo cáo Markdown
+
+```bash
+cd /d/DATN/flash-ticket-platform
+bash test.sh 2000 150 200
+```
+
+Script ghi một file `test-results/k6/benchmark-<UTC>-<pid>.md`; khi kết thúc console chỉ in link tuyệt đối đến file. Báo cáo gồm request/latency từng API (toàn lượt và steady), throughput và latency nghiệp vụ từ DB, backlog, CPU/RAM, Redis latency, disk I/O, CPU worker, threshold, log và dữ liệu mẫu chi tiết trong các mục mở rộng. Không cần ghép các file JSON local nữa; artifact gốc trên k6 vẫn giữ nguyên.
+
+Lỗi preflight trong Node hoặc test không đạt threshold vẫn tạo báo cáo và giữ exit code lỗi. Metric thiếu là `N/A`, latency không có mẫu không coi là 0. HTTP thành công không đồng nghĩa đã thanh toán/phát vé; p95/p99 API có thể gồm response lỗi. Script không phát tải mới chỉ vì mở báo cáo. Kiểm tra renderer offline: `node --test tests/load/markdown-report.test.mjs`.
+
+### Dashboard k6 trực tiếp và HTML
+
+`bash test.sh 2000 150 200` mặc định bật dashboard k6 trên EC2 và mở SSH tunnel tới `http://127.0.0.1:5665` ở máy đang chạy script. URL được in một lần khi bắt đầu; dashboard có dữ liệu sau khi k6 thực sự phát tải, không phải lúc đang refresh token. Không cần mở cổng public AWS hoặc bật Grafana.
+
+Sau bài test, HTML tự được tải về `test-results/k6/dashboard-<UTC>-<pid>.html`. Console cuối vẫn chỉ in link Markdown; trong Markdown có link mở HTML của đúng lượt đó. Dashboard live chỉ tồn tại trong lúc k6 chạy; HTML có thể xem lại. Đây là số liệu k6, không tự có biểu đồ CPU/RAM/DB của hệ thống đích; các mẫu tài nguyên vẫn nằm trong Markdown.
+
+K6 có thể chờ thoát khi vẫn còn trình duyệt kết nối dashboard: đóng tab dashboard sau khi biểu đồ báo test kết thúc để script tiếp tục lưu kết quả. Nếu không cần dashboard live/HTML, dùng `K6_DASHBOARD=0 bash test.sh 2000 150 200`. Nếu cổng5665 local bận, dùng `K6_DASHBOARD_PORT=5666 bash test.sh 2000 150 200`. `K6_PREFLIGHT_ONLY=1` không bật dashboard và không benchmark.
+
+Runner `/opt/k6/tests/load/run-continue.mjs` cần forward sáu biến `K6_WEB_DASHBOARD*` giống `tests/load/run.mjs`; inspect phải lọc các biến này. Runner đã được đồng bộ riêng trên máy phát tải, không thay image hoặc cấu hình ứng dụng production. Kiểm tra offline: `node --test tests/load/markdown-report.test.mjs tests/load/dashboard-runner.test.mjs`.
