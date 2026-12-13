@@ -109,3 +109,7 @@ Gateway, Booking, Payment, Ticket, Event và User dùng `maxUnavailable: "99%"`,
 Đây là giới hạn khả dụng, không bảo đảm luôn thay đúng N−1 pod đồng thời: còn phụ thuộc trạng thái Ready, lịch scheduling và thời gian termination. Trong rollout khả năng phục vụ có thể giảm còn một pod; không chạy benchmark để so sánh hiệu năng trong giai đoạn này. Có thể cần tài nguyên cho một surge và các pod đang terminating. HPA tiếp tục sở hữu replica. Frontend/Assistant, Keycloak, Discovery, DB và broker giữ strategy hiện có. Native CD áp manifest trực tiếp nên không cần thêm vòng xóa pod hoặc patch runtime.
 
 Tham khảo: https://kubernetes.io/docs/concepts/workloads/controllers/deployment/#max-unavailable
+
+## Pool ghi cho ba primary riêng
+
+Booking, Payment và Ticket dùng `PG_WRITE_POOL_SIZE=9` mỗi pod; `PG_READ_POOL_SIZE=2` giữ nguyên. Với 14 replica/service, pool ghi tối đa 126 kết nối trên từng PostgreSQL primary riêng có `max_connections=150`, còn 24 kết nối cho replication, quản trị và phần phát sinh. Đây là ngân sách cấu hình, không phải số query đồng thời hoặc số kết nối thực mở. ConfigMap được tham chiếu bằng env nên chỉ pod tạo lại mới nhận pool mới; deploy cùng bản rollout trên để tránh restart thêm một lượt.
