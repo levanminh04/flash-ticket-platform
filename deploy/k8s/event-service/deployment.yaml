@@ -128,8 +128,8 @@ spec:
             path: /actuator/health/liveness
             port: http
           periodSeconds: 10
-          timeoutSeconds: 3
-          failureThreshold: 3
+          timeoutSeconds: 10
+          failureThreshold: 6
         lifecycle:
           preStop:
             exec:
