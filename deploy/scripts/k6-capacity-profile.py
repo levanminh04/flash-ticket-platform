@@ -17,9 +17,9 @@ from decimal import Decimal
 LIMITS = {
     'api-gateway': (4, 350, 512, 1024, 0, 0),
     'event-service': (4, 350, 512, 1024, 2, 4),
-    'booking-service': (2, 600, 768, 1536, 6, 2),
+    'booking-service': (2, 600, 768, 1536, 8, 2),
     'payment-service': (3, 400, 640, 1024, 8, 2),
-    'ticket-service': (3, 400, 512, 1024, 6, 2),
+    'ticket-service': (3, 400, 512, 1024, 8, 2),
     'user-service': (1, 100, 384, 768, 0, 0),
     'keycloak': (1, 250, 512, 1024, 20, 0),
     'discovery-server': (1, 50, 256, 384, 0, 0),

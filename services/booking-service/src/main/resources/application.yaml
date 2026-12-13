@@ -11,7 +11,7 @@ app:
       username: ${PG_USER}
       password: ${PG_PASSWORD}
       connection-init-sql: SET ROLE booking_owner
-      maximum-pool-size: ${PG_WRITE_POOL_SIZE:10}
+      maximum-pool-size: ${PG_WRITE_POOL_SIZE:8}
       minimum-idle: 1
       connection-timeout: 30000
     read:
