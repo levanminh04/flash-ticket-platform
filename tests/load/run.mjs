@@ -35,6 +35,13 @@ const keys = [
   'K6_JOURNEY_TIMEOUT_SECONDS', 'K6_PAYMENT_POLL_INTERVAL_SECONDS',
 ];
 const runEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^K6_/i.test(key)));
+// Chỉ forward tùy chọn dashboard khi run; inspect không mở cổng hoặc xuất HTML.
+if (action === 'run') {
+  for (const key of ['K6_WEB_DASHBOARD', 'K6_WEB_DASHBOARD_HOST', 'K6_WEB_DASHBOARD_PORT',
+    'K6_WEB_DASHBOARD_PERIOD', 'K6_WEB_DASHBOARD_OPEN', 'K6_WEB_DASHBOARD_EXPORT']) {
+    if (Object.hasOwn(process.env, key)) runEnv[key] = process.env[key];
+  }
+}
 for (const key of keys) {
   if (Object.hasOwn(config, key)) runEnv[key] = config[key];
 }

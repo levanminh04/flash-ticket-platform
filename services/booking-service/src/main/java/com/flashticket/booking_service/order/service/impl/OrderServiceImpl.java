@@ -40,6 +40,7 @@ import com.flashticket.booking_service.mapper.MappingValueConverter;
 import com.flashticket.booking_service.mapper.OutboxMessageMapper;
 import com.flashticket.booking_service.messaging.repository.InboxMessageRepository;
 import com.flashticket.booking_service.messaging.repository.OutboxMessageRepository;
+import com.flashticket.booking_service.observability.AcceptPaymentObservation;
 import com.flashticket.booking_service.order.event.BuyerOrdersChangedEvent;
 import com.flashticket.booking_service.order.repository.IdempotencyRequestRepository;
 import com.flashticket.booking_service.order.repository.OrderRepository;
@@ -437,6 +438,8 @@ public class OrderServiceImpl implements OrderService {
   private final ApplicationEventPublisher applicationEventPublisher;
   private final MappingValueConverter mappingValueConverter;
   private final MeterRegistry meterRegistry;
+
+  @jakarta.persistence.PersistenceContext private jakarta.persistence.EntityManager entityManager;
 
   @Value("${purchase.stage-metrics-enabled:false}")
   private boolean stageMetricsEnabled;
@@ -1291,73 +1294,108 @@ public class OrderServiceImpl implements OrderService {
   @Override
   @Transactional
   public PaymentDecision acceptPayment(Envelope<AcceptPayment> message) {
-    if (message == null
-        || !validator.validate(message).isEmpty()
-        || !"booking.accept-payment.v1".equals(message.messageType())
-        || !message.aggregateId().equals(message.data().orderId())
-        || !message.aggregateVersion().equals(message.data().sourceOrderVersion()))
-      throw new BusinessException(ErrorCode.INVALID_MESSAGE);
-    String payloadHash = calculateAcceptPaymentHash(message);
-    orderRepository.configureTransactionLockTimeout(reservationLockTimeout);
-    var storedSnapshot =
-        eventSalesMetadataRepository
-            .findForProcessingByOrderId(message.data().orderId())
-            .orElseThrow(() -> new BusinessException(ErrorCode.CONFIG_NOT_READY));
-    UUID eventId = storedSnapshot.getEventId();
-    var lockedOrder =
-        orderRepository
-            .findLockedById(message.data().orderId())
-            .orElseThrow(() -> new BusinessException(ErrorCode.CONFIG_NOT_READY));
-    var receiptId = new InboxMessageId();
-    receiptId.setConsumerName("booking.accept-payment");
-    receiptId.setMessageId(message.messageId());
-    // Message khác có thể đã commit trong lúc chờ khóa order.
-    var receipt = inboxMessageRepository.findById(receiptId);
-    if (receipt.isPresent()) {
-      if (!payloadHash.equals(receipt.get().getPayloadHash()))
-        throw new BusinessException(ErrorCode.MESSAGE_ID_CONFLICT);
-      if (receipt.get().getResponsePayload() == null)
-        throw new BusinessException(ErrorCode.RESERVATION_DATA_CONFLICT);
-      var replayed =
-          objectMapper.treeToValue(receipt.get().getResponsePayload(), PaymentDecision.class);
-      if (!validator.validate(replayed).isEmpty()
-          || !lockedOrder.getId().equals(replayed.orderId())
-          || !message.data().chargeId().equals(replayed.chargeId()))
-        throw new BusinessException(ErrorCode.RESERVATION_DATA_CONFLICT);
-      return replayed;
-    }
-    validatePaymentSnapshot(lockedOrder, message.data());
-    OrderState previousState = lockedOrder.getLifecycleState();
-    PaymentDecision decision;
-    if (lockedOrder.getAcceptedChargeId() != null) {
-      // Charge đã nhận phải được phân xử trước deadline, không đổi ACCEPTED thành LATE.
-      if (lockedOrder.getAcceptedAt() == null)
-        throw new BusinessException(ErrorCode.RESERVATION_DATA_CONFLICT);
-      boolean sameCharge = lockedOrder.getAcceptedChargeId().equals(message.data().chargeId());
-      decision =
-          new PaymentDecision(
-              lockedOrder.getId(),
-              message.data().chargeId(),
-              sameCharge ? lockedOrder.getAcceptedAt() : orderRepository.currentDatabaseTime(),
-              sameCharge ? PaymentDecision.Outcome.ACCEPTED : PaymentDecision.Outcome.DUPLICATE,
-              lockedOrder.getAcceptedChargeId());
-    } else {
-      lockedOrder =
-          orderRepository
-              .findByIdAndBuyerSubject(lockedOrder.getId(), lockedOrder.getBuyerSubject())
-              .orElseThrow(() -> new BusinessException(ErrorCode.CONFIG_NOT_READY));
-      var storedReservation =
-          reservationRepository
-              .findWithAllocationsByOrderId(lockedOrder.getId())
-              .orElseThrow(() -> new BusinessException(ErrorCode.RESERVATION_DATA_CONFLICT));
-      decision =
-          settlePendingPayment(lockedOrder, storedReservation, storedSnapshot, message.data());
-    }
-    persistPaymentDecision(message, payloadHash, decision);
-    if (previousState != lockedOrder.getLifecycleState())
-      applicationEventPublisher.publishEvent(
-          new BuyerOrdersChangedEvent(lockedOrder.getBuyerSubject()));
-    return decision;
+    var observation = new AcceptPaymentObservation(meterRegistry, stageMetricsEnabled);
+    observation.transaction();
+    return observation.measure(
+        "processing",
+        () -> {
+          if (message == null
+              || !validator.validate(message).isEmpty()
+              || !"booking.accept-payment.v1".equals(message.messageType())
+              || !message.aggregateId().equals(message.data().orderId())
+              || !message.aggregateVersion().equals(message.data().sourceOrderVersion()))
+            throw new BusinessException(ErrorCode.INVALID_MESSAGE);
+          String payloadHash =
+              observation.measure("payload_hash", () -> calculateAcceptPaymentHash(message));
+          if (stageMetricsEnabled)
+            observation.measure(
+                "connection_acquire",
+                () ->
+                    entityManager
+                        .unwrap(org.hibernate.Session.class)
+                        .doWork(connection -> connection.getMetaData()));
+          observation.measure(
+              "transaction_setup",
+              () -> orderRepository.configureTransactionLockTimeout(reservationLockTimeout));
+          var storedSnapshot =
+              observation.measure(
+                  "metadata_lock",
+                  () ->
+                      eventSalesMetadataRepository
+                          .findForProcessingByOrderId(message.data().orderId())
+                          .orElseThrow(() -> new BusinessException(ErrorCode.CONFIG_NOT_READY)));
+          UUID eventId = storedSnapshot.getEventId();
+          var lockedOrder =
+              observation.measure(
+                  "order_lock",
+                  () ->
+                      orderRepository
+                          .findLockedById(message.data().orderId())
+                          .orElseThrow(() -> new BusinessException(ErrorCode.CONFIG_NOT_READY)));
+          var receiptId = new InboxMessageId();
+          receiptId.setConsumerName("booking.accept-payment");
+          receiptId.setMessageId(message.messageId());
+          // Message khác có thể đã commit trong lúc chờ khóa order.
+          var receipt =
+              observation.measure("inbox_lookup", () -> inboxMessageRepository.findById(receiptId));
+          if (receipt.isPresent()) {
+            if (!payloadHash.equals(receipt.get().getPayloadHash()))
+              throw new BusinessException(ErrorCode.MESSAGE_ID_CONFLICT);
+            if (receipt.get().getResponsePayload() == null)
+              throw new BusinessException(ErrorCode.RESERVATION_DATA_CONFLICT);
+            var replayed =
+                objectMapper.treeToValue(receipt.get().getResponsePayload(), PaymentDecision.class);
+            if (!validator.validate(replayed).isEmpty()
+                || !lockedOrder.getId().equals(replayed.orderId())
+                || !message.data().chargeId().equals(replayed.chargeId()))
+              throw new BusinessException(ErrorCode.RESERVATION_DATA_CONFLICT);
+            return replayed;
+          }
+          observation.measure(
+              "snapshot_validation", () -> validatePaymentSnapshot(lockedOrder, message.data()));
+          OrderState previousState = lockedOrder.getLifecycleState();
+          PaymentDecision decision;
+          if (lockedOrder.getAcceptedChargeId() != null) {
+            // Charge đã nhận phải được phân xử trước deadline, không đổi ACCEPTED thành LATE.
+            if (lockedOrder.getAcceptedAt() == null)
+              throw new BusinessException(ErrorCode.RESERVATION_DATA_CONFLICT);
+            boolean sameCharge =
+                lockedOrder.getAcceptedChargeId().equals(message.data().chargeId());
+            decision =
+                new PaymentDecision(
+                    lockedOrder.getId(),
+                    message.data().chargeId(),
+                    sameCharge
+                        ? lockedOrder.getAcceptedAt()
+                        : orderRepository.currentDatabaseTime(),
+                    sameCharge
+                        ? PaymentDecision.Outcome.ACCEPTED
+                        : PaymentDecision.Outcome.DUPLICATE,
+                    lockedOrder.getAcceptedChargeId());
+          } else {
+            // Order is already locked and managed; only hydrate its items, not the full order/JSON
+            // again.
+            observation.measure(
+                "load_items", () -> org.hibernate.Hibernate.initialize(lockedOrder.getItems()));
+            var storedReservation =
+                observation.measure(
+                    "load_reservation",
+                    () ->
+                        reservationRepository
+                            .findWithAllocationsByOrderId(lockedOrder.getId())
+                            .orElseThrow(
+                                () -> new BusinessException(ErrorCode.RESERVATION_DATA_CONFLICT)));
+            decision =
+                settlePendingPayment(
+                    lockedOrder, storedReservation, storedSnapshot, message.data(), observation);
+          }
+          observation.measure(
+              "persist_decision", () -> persistPaymentDecision(message, payloadHash, decision));
+          if (previousState != lockedOrder.getLifecycleState())
+            applicationEventPublisher.publishEvent(
+                new BuyerOrdersChangedEvent(lockedOrder.getBuyerSubject()));
+          return decision;
+        });
   }
 
   private String calculateAcceptPaymentHash(Envelope<AcceptPayment> message) {
@@ -1397,71 +1435,81 @@ public class OrderServiceImpl implements OrderService {
       Order lockedOrder,
       Reservation storedReservation,
       EventSalesMetadata storedSnapshot,
-      AcceptPayment requestedPayment) {
-    if (!storedReservation.getEventId().equals(lockedOrder.getEventId())
-        || !storedReservation.getBuyerSubject().equals(lockedOrder.getBuyerSubject())
-        || !storedReservation.getExpiresAt().equals(lockedOrder.getExpiresAt())
-        || storedReservation.getState() == ReservationState.COMMITTED
-        || !List.of(OrderState.PENDING_PAYMENT, OrderState.EXPIRED, OrderState.CANCELLED)
-            .contains(lockedOrder.getLifecycleState()))
-      throw new BusinessException(ErrorCode.RESERVATION_DATA_CONFLICT);
+      AcceptPayment requestedPayment,
+      AcceptPaymentObservation observation) {
     var allocations = storedReservation.getAllocations();
-    if (lockedOrder.getItems().size() != lockedOrder.getFrozenPurchaseSnapshot().items().size()
-        || lockedOrder.getSalesMode() != lockedOrder.getFrozenPurchaseSnapshot().mode()
-        || !Objects.equals(
-            lockedOrder.getSectorId(), lockedOrder.getFrozenPurchaseSnapshot().sectorId()))
-      throw new BusinessException(ErrorCode.RESERVATION_DATA_CONFLICT);
-    if (allocations.isEmpty()
-        || allocations.stream()
-            .anyMatch(
-                a ->
-                    !lockedOrder.getId().equals(a.getOrderId())
-                        || !lockedOrder.getEventId().equals(a.getEventId())
-                        || !lockedOrder.getId().equals(a.getOrderItem().getOrder().getId())
-                        || a.getQuantity() == null
-                        || a.getQuantity() <= 0
-                        || a.getState() != storedReservation.getState()))
-      throw new BusinessException(ErrorCode.RESERVATION_DATA_CONFLICT);
-    var allocatedQuantityByItemId = new HashMap<UUID, Long>();
-    for (var allocation : allocations)
-      allocatedQuantityByItemId.merge(
-          allocation.getOrderItem().getId(), (long) allocation.getQuantity(), Long::sum);
-    var frozenItemById = new HashMap<UUID, PurchaseSnapshot.Item>();
-    for (var frozenItem : lockedOrder.getFrozenPurchaseSnapshot().items())
-      frozenItemById.putIfAbsent(frozenItem.orderItemId(), frozenItem);
-    var storedItemIds = new HashSet<UUID>();
-    for (var storedItem : lockedOrder.getItems()) {
-      storedItemIds.add(storedItem.getId());
-      long allocated = allocatedQuantityByItemId.getOrDefault(storedItem.getId(), 0L);
-      var frozenItem = frozenItemById.get(storedItem.getId());
-      if (frozenItem == null) throw new BusinessException(ErrorCode.RESERVATION_DATA_CONFLICT);
-      if (allocated != storedItem.getQuantity()
-          || allocated != frozenItem.quantity()
-          || !storedItem.getTicketTypeId().equals(frozenItem.ticketTypeId())
-          || !lockedOrder.getEventId().equals(storedItem.getEventId())
-          || !Objects.equals(storedItem.getSectorId(), frozenItem.sectorId())
-          || storedItem.getSelectionSnapshot() == null
-          || storedItem.getSelectionSnapshot().seats() == null
-          || !new HashSet<>(storedItem.getSelectionSnapshot().seats())
-              .equals(new HashSet<>(frozenItem.seats()))
-          || storedItem.getUnitPrice().compareTo(new BigDecimal(frozenItem.unitPrice())) != 0
-          || storedItem.getLineSubtotal().compareTo(new BigDecimal(frozenItem.lineSubtotal())) != 0)
-        throw new BusinessException(ErrorCode.RESERVATION_DATA_CONFLICT);
-    }
-    if (!storedItemIds.containsAll(allocatedQuantityByItemId.keySet()))
-      throw new BusinessException(ErrorCode.RESERVATION_DATA_CONFLICT);
+    observation.measure(
+        "validate_reservation_items",
+        () -> {
+          if (!storedReservation.getEventId().equals(lockedOrder.getEventId())
+              || !storedReservation.getBuyerSubject().equals(lockedOrder.getBuyerSubject())
+              || !storedReservation.getExpiresAt().equals(lockedOrder.getExpiresAt())
+              || storedReservation.getState() == ReservationState.COMMITTED
+              || !List.of(OrderState.PENDING_PAYMENT, OrderState.EXPIRED, OrderState.CANCELLED)
+                  .contains(lockedOrder.getLifecycleState()))
+            throw new BusinessException(ErrorCode.RESERVATION_DATA_CONFLICT);
+          if (lockedOrder.getItems().size()
+                  != lockedOrder.getFrozenPurchaseSnapshot().items().size()
+              || lockedOrder.getSalesMode() != lockedOrder.getFrozenPurchaseSnapshot().mode()
+              || !Objects.equals(
+                  lockedOrder.getSectorId(), lockedOrder.getFrozenPurchaseSnapshot().sectorId()))
+            throw new BusinessException(ErrorCode.RESERVATION_DATA_CONFLICT);
+          if (allocations.isEmpty()
+              || allocations.stream()
+                  .anyMatch(
+                      a ->
+                          !lockedOrder.getId().equals(a.getOrderId())
+                              || !lockedOrder.getEventId().equals(a.getEventId())
+                              || !lockedOrder.getId().equals(a.getOrderItem().getOrder().getId())
+                              || a.getQuantity() == null
+                              || a.getQuantity() <= 0
+                              || a.getState() != storedReservation.getState()))
+            throw new BusinessException(ErrorCode.RESERVATION_DATA_CONFLICT);
+          var allocatedQuantityByItemId = new HashMap<UUID, Long>();
+          for (var allocation : allocations)
+            allocatedQuantityByItemId.merge(
+                allocation.getOrderItem().getId(), (long) allocation.getQuantity(), Long::sum);
+          var frozenItemById = new HashMap<UUID, PurchaseSnapshot.Item>();
+          for (var frozenItem : lockedOrder.getFrozenPurchaseSnapshot().items())
+            frozenItemById.putIfAbsent(frozenItem.orderItemId(), frozenItem);
+          var storedItemIds = new HashSet<UUID>();
+          for (var storedItem : lockedOrder.getItems()) {
+            storedItemIds.add(storedItem.getId());
+            long allocated = allocatedQuantityByItemId.getOrDefault(storedItem.getId(), 0L);
+            var frozenItem = frozenItemById.get(storedItem.getId());
+            if (frozenItem == null)
+              throw new BusinessException(ErrorCode.RESERVATION_DATA_CONFLICT);
+            if (allocated != storedItem.getQuantity()
+                || allocated != frozenItem.quantity()
+                || !storedItem.getTicketTypeId().equals(frozenItem.ticketTypeId())
+                || !lockedOrder.getEventId().equals(storedItem.getEventId())
+                || !Objects.equals(storedItem.getSectorId(), frozenItem.sectorId())
+                || storedItem.getSelectionSnapshot() == null
+                || storedItem.getSelectionSnapshot().seats() == null
+                || !new HashSet<>(storedItem.getSelectionSnapshot().seats())
+                    .equals(new HashSet<>(frozenItem.seats()))
+                || storedItem.getUnitPrice().compareTo(new BigDecimal(frozenItem.unitPrice())) != 0
+                || storedItem.getLineSubtotal().compareTo(new BigDecimal(frozenItem.lineSubtotal()))
+                    != 0) throw new BusinessException(ErrorCode.RESERVATION_DATA_CONFLICT);
+          }
+          if (!storedItemIds.containsAll(allocatedQuantityByItemId.keySet()))
+            throw new BusinessException(ErrorCode.RESERVATION_DATA_CONFLICT);
+        });
     // Reservation cùng order đang được giữ dưới order lock; nạp voucher trước khóa inventory.
     var hasPromotion = lockedOrder.getFrozenPurchaseSnapshot().promotion() != null;
     var storedUsage =
         hasPromotion
-            ? promotionUsageRepository
-                .findByReservationIdAndStateIn(
-                    storedReservation.getId(),
-                    List.of(
-                        PromotionUsageState.HELD,
-                        PromotionUsageState.USED,
-                        PromotionUsageState.RELEASED))
-                .orElse(null)
+            ? observation.measure(
+                "load_promotion_usage",
+                () ->
+                    promotionUsageRepository
+                        .findByReservationIdAndStateIn(
+                            storedReservation.getId(),
+                            List.of(
+                                PromotionUsageState.HELD,
+                                PromotionUsageState.USED,
+                                PromotionUsageState.RELEASED))
+                        .orElse(null))
             : null;
     if ((storedUsage == null) != (lockedOrder.getFrozenPurchaseSnapshot().promotion() == null))
       throw new BusinessException(ErrorCode.RESERVATION_DATA_CONFLICT);
@@ -1481,9 +1529,12 @@ public class OrderServiceImpl implements OrderService {
     limitId.setEventId(lockedOrder.getEventId());
     limitId.setBuyerSubject(lockedOrder.getBuyerSubject());
     var lockedLimit =
-        purchaseLimitRepository
-            .findLockedById(limitId)
-            .orElseThrow(() -> new BusinessException(ErrorCode.RESERVATION_DATA_CONFLICT));
+        observation.measure(
+            "purchase_limit_lock",
+            () ->
+                purchaseLimitRepository
+                    .findLockedById(limitId)
+                    .orElseThrow(() -> new BusinessException(ErrorCode.RESERVATION_DATA_CONFLICT)));
     SectorInventory lockedSector = null;
     List<SeatInventory> lockedSeats = List.of();
     List<TicketTypeInventoryBucket> lockedTypes = List.of();
@@ -1495,21 +1546,32 @@ public class OrderServiceImpl implements OrderService {
       } else if (allocations.stream()
           .allMatch(a -> a.getResourceKind() == ResourceKind.STANDING_SECTOR)) {
         lockedSector =
-            sectorInventoryRepository
-                .findLockedBySectorId(lockedOrder.getSectorId())
-                .orElseThrow(() -> new BusinessException(ErrorCode.RESERVATION_DATA_CONFLICT));
+            observation.measure(
+                "inventory_lock",
+                () ->
+                    sectorInventoryRepository
+                        .findLockedBySectorId(lockedOrder.getSectorId())
+                        .orElseThrow(
+                            () -> new BusinessException(ErrorCode.RESERVATION_DATA_CONFLICT)));
       } else if (allocations.stream().allMatch(a -> a.getResourceKind() == ResourceKind.SEAT)) {
         lockedSeats =
-            seatInventoryRepository.findLockedBySeatIdInOrderBySeatIdAsc(
-                allocations.stream().map(ReservationAllocation::getSeatId).toList());
+            observation.measure(
+                "inventory_lock",
+                () ->
+                    seatInventoryRepository.findLockedBySeatIdInOrderBySeatIdAsc(
+                        allocations.stream().map(ReservationAllocation::getSeatId).toList()));
       } else throw new BusinessException(ErrorCode.RESERVATION_DATA_CONFLICT);
     }
     PromotionInventory lockedPromotion = null;
     if (storedUsage != null) {
       lockedPromotion =
-          promotionInventoryRepository
-              .findLockedByPromotionId(storedUsage.getPromotion().getPromotionId())
-              .orElseThrow(() -> new BusinessException(ErrorCode.RESERVATION_DATA_CONFLICT));
+          observation.measure(
+              "promotion_lock",
+              () ->
+                  promotionInventoryRepository
+                      .findLockedByPromotionId(storedUsage.getPromotion().getPromotionId())
+                      .orElseThrow(
+                          () -> new BusinessException(ErrorCode.RESERVATION_DATA_CONFLICT)));
     }
     if (storedUsage != null
         && !storedUsage.getPromotion().getPromotionId().equals(lockedPromotion.getPromotionId()))
@@ -1517,9 +1579,14 @@ public class OrderServiceImpl implements OrderService {
     if (storedReservation.getState() == ReservationState.HELD
         && lockedOrder.getSalesMode() == com.flashticket.booking_service.enums.SalesMode.QUANTITY)
       lockedTypes =
-          quantityInventoryBucketService.lockReservationBuckets(lockedOrder, storedReservation);
+          observation.measure(
+              "inventory_lock",
+              () ->
+                  quantityInventoryBucketService.lockReservationBuckets(
+                      lockedOrder, storedReservation));
     // Đồng hồ phải đọc sau mọi bước có thể chờ khóa inventory/promotion.
-    Instant decisionAt = orderRepository.currentDatabaseTime();
+    Instant decisionAt =
+        observation.measure("decision_clock", () -> orderRepository.currentDatabaseTime());
     boolean cancelled =
         storedSnapshot.getEventStatus() == EventState.CANCELLED
             || lockedOrder.getLifecycleState() == OrderState.CANCELLED;
@@ -1531,34 +1598,44 @@ public class OrderServiceImpl implements OrderService {
       throw new BusinessException(ErrorCode.RESERVATION_DATA_CONFLICT);
     ReservationState targetState =
         accepted ? ReservationState.COMMITTED : ReservationState.RELEASED;
-    if (storedReservation.getState() == ReservationState.HELD) {
-      updatePurchaseLimitForPaymentDecision(
-          lockedOrder, storedReservation, lockedLimit, targetState);
-      if (lockedOrder.getSalesMode() == com.flashticket.booking_service.enums.SalesMode.QUANTITY) {
-        updateQuantityInventoryForPaymentDecision(
-            lockedOrder, storedReservation, lockedTypes, targetState);
-      } else if (lockedSector != null)
-        updateStandingInventoryForPaymentDecision(
-            lockedOrder, storedReservation, lockedSector, targetState);
-      else
-        updateSeatedInventoryForPaymentDecision(
-            lockedOrder, storedReservation, lockedSeats, targetState);
-      updatePromotionUsageForPaymentDecision(
-          lockedOrder, storedUsage, lockedPromotion, targetState);
-      allocations.forEach(a -> a.setState(targetState));
-      storedReservation.setState(targetState);
-      reservationRepository.save(storedReservation);
-    } else if (storedUsage != null && storedUsage.getState() != PromotionUsageState.RELEASED)
-      throw new BusinessException(ErrorCode.RESERVATION_DATA_CONFLICT);
-    if (accepted) {
-      lockedOrder.setLifecycleState(OrderState.ISSUING);
-      lockedOrder.setAcceptedChargeId(requestedPayment.chargeId());
-      lockedOrder.setAcceptedAt(decisionAt);
-    } else if (lockedOrder.getLifecycleState() == OrderState.PENDING_PAYMENT) {
-      lockedOrder.setLifecycleState(cancelled ? OrderState.CANCELLED : OrderState.EXPIRED);
-    }
-    lockedOrder.setUpdatedAt(decisionAt);
-    orderRepository.save(lockedOrder);
+    final var decisionLimit = lockedLimit;
+    final var decisionTypes = lockedTypes;
+    final var decisionSector = lockedSector;
+    final var decisionSeats = lockedSeats;
+    final var decisionPromotion = lockedPromotion;
+    observation.measure(
+        "apply_changes",
+        () -> {
+          if (storedReservation.getState() == ReservationState.HELD) {
+            updatePurchaseLimitForPaymentDecision(
+                lockedOrder, storedReservation, decisionLimit, targetState);
+            if (lockedOrder.getSalesMode()
+                == com.flashticket.booking_service.enums.SalesMode.QUANTITY) {
+              updateQuantityInventoryForPaymentDecision(
+                  lockedOrder, storedReservation, decisionTypes, targetState);
+            } else if (decisionSector != null)
+              updateStandingInventoryForPaymentDecision(
+                  lockedOrder, storedReservation, decisionSector, targetState);
+            else
+              updateSeatedInventoryForPaymentDecision(
+                  lockedOrder, storedReservation, decisionSeats, targetState);
+            updatePromotionUsageForPaymentDecision(
+                lockedOrder, storedUsage, decisionPromotion, targetState);
+            allocations.forEach(a -> a.setState(targetState));
+            storedReservation.setState(targetState);
+            reservationRepository.save(storedReservation);
+          } else if (storedUsage != null && storedUsage.getState() != PromotionUsageState.RELEASED)
+            throw new BusinessException(ErrorCode.RESERVATION_DATA_CONFLICT);
+          if (accepted) {
+            lockedOrder.setLifecycleState(OrderState.ISSUING);
+            lockedOrder.setAcceptedChargeId(requestedPayment.chargeId());
+            lockedOrder.setAcceptedAt(decisionAt);
+          } else if (lockedOrder.getLifecycleState() == OrderState.PENDING_PAYMENT) {
+            lockedOrder.setLifecycleState(cancelled ? OrderState.CANCELLED : OrderState.EXPIRED);
+          }
+          lockedOrder.setUpdatedAt(decisionAt);
+          orderRepository.save(lockedOrder);
+        });
     return new PaymentDecision(
         lockedOrder.getId(),
         requestedPayment.chargeId(),
@@ -1761,7 +1838,13 @@ public class OrderServiceImpl implements OrderService {
       if (orderId == null) throw new BusinessException(ErrorCode.INVALID_REQUEST);
       Timer.Sample setupSample = stageMetricsEnabled ? Timer.start(meterRegistry) : null;
       orderRepository.configureTransactionLockTimeout(reservationLockTimeout);
-      if (setupSample != null) setupSample.stop(Timer.builder("purchase.stage.duration").tag("service", "booking").tag("stage", "transaction_setup").tag("outcome", "complete").register(meterRegistry));
+      if (setupSample != null)
+        setupSample.stop(
+            Timer.builder("purchase.stage.duration")
+                .tag("service", "booking")
+                .tag("stage", "transaction_setup")
+                .tag("outcome", "complete")
+                .register(meterRegistry));
       long metadataStarted = stageMetricsEnabled ? System.nanoTime() : 0;
       var storedSnapshot =
           eventSalesMetadataRepository
@@ -1840,9 +1923,12 @@ public class OrderServiceImpl implements OrderService {
       if (lockedOrder.getFrozenPurchaseSnapshot() != null
           || lockedOrder.getPaymentSnapshotVersion() != null)
         throw new BusinessException(ErrorCode.CONFIG_NOT_READY);
-      var storedUsage = storedReservation.getHasPromotionUsage()
-          ? promotionUsageRepository.findForPurchaseByReservationId(storedReservation.getId()).orElse(null)
-          : null;
+      var storedUsage =
+          storedReservation.getHasPromotionUsage()
+              ? promotionUsageRepository
+                  .findForPurchaseByReservationId(storedReservation.getId())
+                  .orElse(null)
+              : null;
       if (storedUsage != null
           && (storedUsage.getState() != PromotionUsageState.HELD
               || !eventId.equals(storedUsage.getEventId())
@@ -2004,8 +2090,9 @@ public class OrderServiceImpl implements OrderService {
       // Cold cache được nạp trước khi giữ WRITE lock buyer limit và inventory.
       CachedSalesConfiguration cachedConfiguration;
       try {
-        cachedConfiguration = salesConfigurationCacheService.getConfiguration(
-            request.getEventId(), snapshot.getSourceConfigVersion());
+        cachedConfiguration =
+            salesConfigurationCacheService.getConfiguration(
+                request.getEventId(), snapshot.getSourceConfigVersion());
       } catch (BusinessException ex) {
         replay = findReplayedOrder(requestId, requestHash);
         if (replay.isPresent()) return replay.get();

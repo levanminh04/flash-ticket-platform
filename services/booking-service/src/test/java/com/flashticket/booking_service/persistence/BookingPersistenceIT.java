@@ -17,6 +17,7 @@ import com.flashticket.booking_service.dto.message.AcceptPayment;
 import com.flashticket.booking_service.dto.message.BookingIssuanceResult;
 import com.flashticket.booking_service.dto.message.Envelope;
 import com.flashticket.booking_service.dto.message.EventCancellation;
+import com.flashticket.booking_service.dto.message.PaymentDecision;
 import com.flashticket.booking_service.dto.request.ApplyPromotionRequest;
 import com.flashticket.booking_service.dto.request.CreateOrderRequest;
 import com.flashticket.booking_service.dto.request.OrderSelection;
@@ -128,6 +129,8 @@ import tools.jackson.databind.json.JsonMapper;
   com.flashticket.booking_service.cache.CacheInvalidationWorker.class,
   RedisService.class,
   AvailabilityServiceImpl.class,
+  com.flashticket.booking_service.availability.service.SalesConfigurationCacheService.class,
+  com.flashticket.booking_service.availability.service.QuantityInventoryBucketService.class,
   com.flashticket.booking_service.promotion.service.impl.PromotionServiceImpl.class,
   OrderServiceImpl.class,
   OrderMapperImpl.class,
@@ -256,6 +259,11 @@ class BookingPersistenceIT {
         MountableFile.forHostPath(
             repository.resolve("deploy/migration/cache-invalidation-outbox/booking.sql")),
         "/tmp/cache-outbox.sql");
+    POSTGRES.copyFileToContainer(
+        MountableFile.forHostPath(
+            repository.resolve(
+                "services/booking-service/src/test/resources/quantity-inventory-buckets.sql")),
+        "/tmp/quantity-buckets.sql");
     var result =
         POSTGRES.execInContainer(
             "psql",
@@ -273,7 +281,9 @@ class BookingPersistenceIT {
             "-f",
             "/tmp/99-table-prefix.sql",
             "-f",
-            "/tmp/cache-outbox.sql");
+            "/tmp/cache-outbox.sql",
+            "-f",
+            "/tmp/quantity-buckets.sql");
     assertThat(result.getExitCode()).withFailMessage(result.getStderr()).isZero();
   }
 
@@ -3885,6 +3895,218 @@ class BookingPersistenceIT {
 
   @Test
   @Transactional(propagation = Propagation.NOT_SUPPORTED)
+  void acceptsConcurrentPaymentsAndReplaysWithoutFreeingOrOversellingBuckets() throws Exception {
+    try {
+      int capacity = 8;
+      var config = seedOrderCreationConfiguration(SalesMode.QUANTITY, null, capacity, 2);
+      var messages = new ArrayList<Envelope<AcceptPayment>>();
+      for (int index = 0; index < capacity; index++) {
+        String buyer = "accept-race-" + index;
+        var order =
+            orderService.createOrder(buyer, UUID.randomUUID(), createOrderRequest(config, 1));
+        var purchase = orderService.preparePurchaseSnapshot(buyer, order.getOrderId());
+        messages.add(
+            new Envelope<>(
+                UUID.randomUUID(),
+                "booking.accept-payment.v1",
+                1,
+                order.getOrderId(),
+                purchase.sourceOrderVersion(),
+                Instant.now(),
+                UUID.randomUUID(),
+                null,
+                null,
+                new AcceptPayment(
+                    order.getOrderId(),
+                    UUID.randomUUID(),
+                    UUID.randomUUID(),
+                    purchase.total(),
+                    purchase.currency(),
+                    purchase.sourceOrderVersion())));
+      }
+      try (var executor = Executors.newFixedThreadPool(8)) {
+        var start = new CountDownLatch(1);
+        var futures = new ArrayList<Future<?>>();
+        for (var message : messages) {
+          for (int duplicate = 0; duplicate < 2; duplicate++) {
+            futures.add(
+                executor.submit(
+                    () -> {
+                      start.await();
+                      assertThat(orderService.acceptPayment(message).outcome())
+                          .isEqualTo(PaymentDecision.Outcome.ACCEPTED);
+                      return null;
+                    }));
+          }
+        }
+        for (int index = 0; index < 4; index++) {
+          final String buyer = "accept-extra-" + index;
+          futures.add(
+              executor.submit(
+                  () -> {
+                    start.await();
+                    assertThatThrownBy(
+                            () ->
+                                orderService.createOrder(
+                                    buyer, UUID.randomUUID(), createOrderRequest(config, 1)))
+                        .isInstanceOfSatisfying(
+                            BusinessException.class,
+                            failure ->
+                                assertThat(failure.getErrorCode())
+                                    .isEqualTo(ErrorCode.INSUFFICIENT_QUANTITY));
+                    return null;
+                  }));
+        }
+        start.countDown();
+        for (var future : futures) future.get(30, TimeUnit.SECONDS);
+      }
+      assertThat(
+              jdbc.queryForObject(
+                  "select coalesce(sum(purchased),0) from booking_schema.tbl_ticket_type_inventory_buckets where event_id=?",
+                  Long.class,
+                  config.eventId()))
+          .isEqualTo((long) capacity);
+      assertThat(
+              jdbc.queryForObject(
+                  "select coalesce(sum(held),0) from booking_schema.tbl_ticket_type_inventory_buckets where event_id=?",
+                  Long.class,
+                  config.eventId()))
+          .isZero();
+      assertThat(
+              jdbc.queryForObject(
+                  "select count(*) from booking_schema.tbl_ticket_type_inventory_buckets where event_id=? and (held<0 or purchased<0 or held+purchased>configured_capacity)",
+                  Long.class,
+                  config.eventId()))
+          .isZero();
+      assertThat(
+              jdbc.queryForObject(
+                  "select count(*) from booking_schema.tbl_orders where event_id=?",
+                  Long.class,
+                  config.eventId()))
+          .isEqualTo((long) capacity);
+      assertThat(
+              jdbc.queryForObject(
+                  "select count(*) from booking_schema.tbl_inbox_messages i join booking_schema.tbl_outbox_messages o on o.causation_id=i.message_id where i.consumer_name='booking.accept-payment' and o.aggregate_id in (select id from booking_schema.tbl_orders where event_id=?)",
+                  Long.class,
+                  config.eventId()))
+          .isEqualTo((long) capacity);
+      assertThat(
+              jdbc.queryForObject(
+                  "select count(*) from booking_schema.tbl_orders where event_id=? and lifecycle_state='ISSUING'",
+                  Long.class,
+                  config.eventId()))
+          .isEqualTo((long) capacity);
+    } finally {
+      jdbc.execute(
+          "truncate booking_schema.tbl_event_sales_snapshots, booking_schema.tbl_inbox_messages, booking_schema.tbl_outbox_messages cascade");
+    }
+  }
+
+  @Test
+  @Transactional(propagation = Propagation.NOT_SUPPORTED)
+  void acceptsPaymentWithoutReadingTheLockedOrderAgain() throws Exception {
+    var statistics =
+        em.getEntityManagerFactory().unwrap(org.hibernate.SessionFactory.class).getStatistics();
+    boolean previous = statistics.isStatisticsEnabled();
+    var target = org.springframework.test.util.AopTestUtils.getTargetObject(orderService);
+    boolean previousMetrics =
+        (boolean)
+            org.springframework.test.util.ReflectionTestUtils.getField(
+                target, "stageMetricsEnabled");
+    var meters = context.getBean(io.micrometer.core.instrument.MeterRegistry.class);
+    org.springframework.test.util.ReflectionTestUtils.setField(target, "stageMetricsEnabled", true);
+    try {
+      var config = seedOrderCreationConfiguration(SalesMode.QUANTITY, null, 20, 5);
+      var order =
+          orderService.createOrder(
+              "accept-query-buyer", UUID.randomUUID(), createOrderRequest(config, 2));
+      var purchase = orderService.preparePurchaseSnapshot("accept-query-buyer", order.getOrderId());
+      var message =
+          new Envelope<>(
+              UUID.randomUUID(),
+              "booking.accept-payment.v1",
+              1,
+              order.getOrderId(),
+              purchase.sourceOrderVersion(),
+              Instant.now(),
+              UUID.randomUUID(),
+              null,
+              null,
+              new AcceptPayment(
+                  order.getOrderId(),
+                  UUID.randomUUID(),
+                  UUID.randomUUID(),
+                  purchase.total(),
+                  purchase.currency(),
+                  purchase.sourceOrderVersion()));
+      statistics.setStatisticsEnabled(true);
+      statistics.clear();
+      meters.getMeters().stream()
+          .filter(
+              m ->
+                  m.getId().getName().equals("purchase.stage.duration")
+                      && String.valueOf(m.getId().getTag("stage")).startsWith("accept_"))
+          .toList()
+          .forEach(meters::remove);
+      assertThat(orderService.acceptPayment(message).outcome())
+          .isEqualTo(PaymentDecision.Outcome.ACCEPTED);
+      for (String stage :
+          List.of(
+              "connection_acquire",
+              "metadata_lock",
+              "order_lock",
+              "inbox_lookup",
+              "load_items",
+              "load_reservation",
+              "inventory_lock",
+              "apply_changes",
+              "persist_decision",
+              "commit",
+              "transaction_total")) {
+        assertThat(
+                meters
+                    .get("purchase.stage.duration")
+                    .tag("stage", "accept_" + stage)
+                    .tag("outcome", "complete")
+                    .timer()
+                    .count())
+            .as(stage)
+            .isEqualTo(1);
+      }
+
+      assertThat(
+              statistics
+                  .getQueryStatistics(
+                      "select distinct o from Order o left join fetch o.items where o.id = :id and o.buyerSubject = :buyerSubject")
+                  .getExecutionCount())
+          .as("Already locked order must not be selected and hydrated again")
+          .isZero();
+      assertThat(orderService.acceptPayment(message).outcome())
+          .isEqualTo(PaymentDecision.Outcome.ACCEPTED);
+      assertThat(
+              jdbc.queryForObject(
+                  "select coalesce(sum(purchased),0) from booking_schema.tbl_ticket_type_inventory_buckets where event_id=?",
+                  Long.class,
+                  config.eventId()))
+          .isEqualTo(2L);
+      assertThat(
+              jdbc.queryForObject(
+                  "select coalesce(sum(held),0) from booking_schema.tbl_ticket_type_inventory_buckets where event_id=?",
+                  Long.class,
+                  config.eventId()))
+          .isZero();
+    } finally {
+      org.springframework.test.util.ReflectionTestUtils.setField(
+          target, "stageMetricsEnabled", previousMetrics);
+      statistics.setStatisticsEnabled(previous);
+      statistics.clear();
+      jdbc.execute(
+          "truncate booking_schema.tbl_event_sales_snapshots, booking_schema.tbl_inbox_messages, booking_schema.tbl_outbox_messages cascade");
+    }
+  }
+
+  @Test
+  @Transactional(propagation = Propagation.NOT_SUPPORTED)
   void acceptsPaymentForEveryInventoryMode() throws Exception {
     try {
 
@@ -4686,8 +4908,8 @@ class BookingPersistenceIT {
           connection.setAutoCommit(false);
           try (var st =
               connection.prepareStatement(
-                  "select ticket_type_id from booking_schema.tbl_ticket_type_inventory where event_id=? for update")) {
-            st.setObject(1, config.eventId());
+                  "select b.id from booking_schema.tbl_ticket_type_inventory_buckets b where b.id in (select a.inventory_bucket_id from booking_schema.tbl_reservation_allocations a where a.order_id=?) for update of b")) {
+            st.setObject(1, order.getOrderId());
             st.executeQuery();
           }
           var future = executor.submit(() -> orderService.acceptPayment(message));
@@ -4696,7 +4918,7 @@ class BookingPersistenceIT {
               .until(
                   () ->
                       jdbc.queryForObject(
-                          "select exists(select 1 from pg_locks waiting join pg_locks rel on rel.pid=waiting.pid where not waiting.granted and rel.relation=to_regclass('booking_schema.tbl_ticket_type_inventory'))",
+                          "select exists(select 1 from pg_locks waiting join pg_locks rel on rel.pid=waiting.pid where not waiting.granted and rel.relation=to_regclass('booking_schema.tbl_ticket_type_inventory_buckets'))",
                           Boolean.class));
           Awaitility.await()
               .atMost(Duration.ofSeconds(4))
@@ -8381,7 +8603,7 @@ class BookingPersistenceIT {
             .isEqualTo(paymentFirst ? "ISSUING" : "CANCELLED");
         assertThat(
                 jdbc.queryForMap(
-                    "select held,purchased from booking_schema.tbl_ticket_type_inventory where event_id=?",
+                    "select coalesce(sum(held),0)::bigint held,coalesce(sum(purchased),0)::bigint purchased from booking_schema.tbl_ticket_type_inventory_buckets where event_id=?",
                     config.eventId()))
             .containsEntry("held", 0L)
             .containsEntry("purchased", paymentFirst ? 2L : 0L);
@@ -13329,6 +13551,11 @@ class BookingPersistenceIT {
         "assignments",
         jdbc.queryForList(
             "select * from booking_schema.tbl_order_item_seats where event_id=? order by order_item_id,seat_id",
+            eventId));
+    state.put(
+        "inventoryBuckets",
+        jdbc.queryForList(
+            "select * from booking_schema.tbl_ticket_type_inventory_buckets where event_id=? order by id",
             eventId));
     state.put(
         "ticketInventory",

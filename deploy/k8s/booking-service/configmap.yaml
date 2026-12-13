@@ -7,6 +7,8 @@ metadata:
     app.kubernetes.io/name: booking-service
     app.kubernetes.io/part-of: flash-ticket
 data:
+  PURCHASE_STAGE_METRICS_ENABLED: 'true'
+  MANAGEMENT_ENDPOINTS_WEB_EXPOSURE_INCLUDE: health,info,metrics
   BOOKING_JPA_BATCH_SIZE: '32'
   BOOKING_JPA_ORDER_UPDATES: 'true'
   BOOKING_OUTBOX_WAVE_SIZE: '32'
