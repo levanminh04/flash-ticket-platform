@@ -81,6 +81,34 @@ class AcceptPaymentListenerTests {
   }
 
   @Test
+  void observesListenerFailureWithoutAcknowledgingOrMaskingCommitFailure() {
+    var registry = new io.micrometer.core.instrument.simple.SimpleMeterRegistry();
+    try {
+      ReflectionTestUtils.setField(listener, "meterRegistry", registry);
+      ReflectionTestUtils.setField(listener, "stageMetricsEnabled", true);
+      var failure = new DataAccessResourceFailureException("commit rejected");
+      when(orderService.acceptPayment(null)).thenThrow(failure);
+      assertThatThrownBy(() -> listener.handleAcceptPayment(null)).isSameAs(failure);
+      assertThat(
+              registry
+                  .get("purchase.stage.duration")
+                  .tag("stage", "accept_listener_total")
+                  .tag("outcome", "error")
+                  .timer()
+                  .count())
+          .isEqualTo(1);
+      assertThat(
+              registry
+                  .find("purchase.stage.duration")
+                  .tag("stage", "accept_message_age_on_delivery")
+                  .timer())
+          .isNull();
+    } finally {
+      registry.close();
+    }
+  }
+
+  @Test
   void defaultsAcceptPaymentToOneConsumer() throws Exception {
     try (var context = new AnnotationConfigApplicationContext()) {
       var factory = new SimpleRabbitListenerContainerFactory();
