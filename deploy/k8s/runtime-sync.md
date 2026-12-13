@@ -101,3 +101,15 @@ maxVUs=800. Không đạt tải đỉnh nên không coi là pass 2.000 GET/s. Kh
 ghi trong bài này, không thay thế phép đo mixed flow. Counter ENA
 bw_out_allowance_exceeded trên broker giữ 30.456 trước/sau bài; không lấy counter
 lịch sử đó làm bằng chứng broker bị giới hạn băng thông trong lần chẩn đoán.
+
+## Rollout nhiều pod cùng lúc
+
+Gateway, Booking, Payment, Ticket, Event và User dùng `maxUnavailable: "99%"`, `maxSurge: 1`. Kubernetes làm tròn xuống số pod được phép unavailable: với 2–100 replica, tối đa N−1 pod có thể unavailable và tối thiểu một pod available. Ví dụ 14 replica cho phép 13 unavailable; 12 cho phép 11. Với một replica, unavailable bằng 0 và tạo thêm một pod trước khi thay pod cũ. Trên 100 replica sẽ giữ ít nhất ceil(N/100) pod available.
+
+Đây là giới hạn khả dụng, không bảo đảm luôn thay đúng N−1 pod đồng thời: còn phụ thuộc trạng thái Ready, lịch scheduling và thời gian termination. Trong rollout khả năng phục vụ có thể giảm còn một pod; không chạy benchmark để so sánh hiệu năng trong giai đoạn này. Có thể cần tài nguyên cho một surge và các pod đang terminating. HPA tiếp tục sở hữu replica. Frontend/Assistant, Keycloak, Discovery, DB và broker giữ strategy hiện có. Native CD áp manifest trực tiếp nên không cần thêm vòng xóa pod hoặc patch runtime.
+
+Tham khảo: https://kubernetes.io/docs/concepts/workloads/controllers/deployment/#max-unavailable
+
+## Pool ghi cho ba primary riêng
+
+Booking, Payment và Ticket dùng `PG_WRITE_POOL_SIZE=9` mỗi pod; `PG_READ_POOL_SIZE=2` giữ nguyên. Booking, Payment và Ticket được ghim HPA `minReplicas=maxReplicas=12`. Với 12 replica/service, pool ghi tối đa 108 kết nối trên từng PostgreSQL primary riêng có `max_connections=150`, còn 42 kết nối cho replication, quản trị và phần phát sinh. Đây là ngân sách cấu hình, không phải số query đồng thời hoặc số kết nối thực mở. ConfigMap được tham chiếu bằng env nên chỉ pod tạo lại mới nhận pool mới; deploy cùng bản rollout trên để tránh restart thêm một lượt.
