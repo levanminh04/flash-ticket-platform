@@ -33,7 +33,7 @@ jobs:
           # shellcheck disable=SC2029
           tar -C deploy/addons/headlamp -cf - rbac.yaml headlamp.yaml ingress.yaml | ssh "${opts[@]}" "ubuntu@$SSH_HOST" "umask 077; mkdir '$remote'; tar -C '$remote' -xf -"
           # shellcheck disable=SC2029
-          ssh "${opts[@]}" "ubuntu@$SSH_HOST" "bash -s -- '$remote'" <<'REMOTE'
+          ssh "${opts[@]}" "ubuntu@$SSH_HOST" "sudo -n env KUBECONFIG=/etc/rancher/k3s/k3s.yaml bash -s -- '$remote'" <<'REMOTE'
           set -euo pipefail
           dir=$1
           trap 'rm -rf -- "$dir"' EXIT
@@ -41,7 +41,7 @@ jobs:
           flock -w 300 9
           kubectl apply -f "$dir/rbac.yaml"
           kubectl apply -f "$dir/headlamp.yaml" -f "$dir/ingress.yaml"
-          kubectl label node ft84 svccontroller.k3s.cattle.io/lbpool=ft-ingress svccontroller.k3s.cattle.io/enablelb=true --overwrite
+          kubectl label node -l node-role.kubernetes.io/control-plane=true svccontroller.k3s.cattle.io/lbpool=ft-ingress svccontroller.k3s.cattle.io/enablelb=true --overwrite
           kubectl -n headlamp rollout status deploy/headlamp --timeout=180s
           kubectl -n headlamp get pods -o wide
           REMOTE

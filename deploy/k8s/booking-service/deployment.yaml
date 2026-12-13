@@ -8,7 +8,10 @@ metadata:
     app.kubernetes.io/part-of: flash-ticket
 spec:
   strategy:
-    type: Recreate
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+      maxSurge: 0
   selector:
     matchLabels:
       app.kubernetes.io/name: booking-service

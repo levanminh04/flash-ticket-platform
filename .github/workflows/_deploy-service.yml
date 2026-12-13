@@ -259,6 +259,7 @@ jobs:
           umask 077
           app=$1; service=$2; sha=$3; mode=$4; image=$5; input=$6; run_key=$7
           namespace=flash-ticket
+          export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
           fail() { printf 'DEPLOY_REJECTED %s\n' "$1" >&2; exit 1; }
           [[ $app == /opt/flash-ticket-app && $sha =~ ^[a-f0-9]{40}$ && $run_key =~ ^[0-9]+-[0-9]+$ ]] || fail INVALID_INPUT
           case "$service" in discovery-server|api-gateway|booking-service|payment-service|ticket-service|event-service|user-service|frontend|assistant-service|keycloak) ;; *) fail UNKNOWN_SERVICE;; esac
@@ -271,6 +272,8 @@ jobs:
           [[ ! -e $app/state/maintenance ]] || fail MAINTENANCE_ACTIVE
           [[ -f $app/state/k8s/enabled ]] || fail K8S_NOT_ENABLED
           [[ $service != keycloak || -f $app/state/k8s/keycloak-enabled ]] || fail KEYCLOAK_CUTOVER_REQUIRED
+          [[ -r $KUBECONFIG ]] || fail KUBECONFIG_UNREADABLE
+          kubectl --request-timeout=10s get namespace "$namespace" >/dev/null || fail CLUSTER_NOT_READY
           source_dir="$input/deploy/k8s/$service"
           kind=deployment
           [[ ! -f $source_dir/statefulset.yaml ]] || kind=statefulset
@@ -379,7 +382,7 @@ jobs:
           printf 'DEPLOY_OK %s %s\n' "$service" "$image"
           NATIVE
             # shellcheck disable=SC2029
-            tar -C "$dir/bundle" -cf - . | ssh "${opts[@]}" "$dest" "umask 077; mkdir -p '$release' && mkdir '$input' && tar -C '$input' -xf - && bash '$input/native.sh' '$APP_ROOT' '$SERVICE' '$GITHUB_SHA' '$MODE' '$image' '$input' '$run_key'"
+            tar -C "$dir/bundle" -cf - . | ssh "${opts[@]}" "$dest" "umask 077; mkdir -p '$release' && mkdir '$input' && tar -C '$input' -xf - && sudo -n env KUBECONFIG=/etc/rancher/k3s/k3s.yaml bash '$input/native.sh' '$APP_ROOT' '$SERVICE' '$GITHUB_SHA' '$MODE' '$image' '$input' '$run_key'"
           else
             # Giữ nhánh Compose; không dùng pointer legacy cho nhánh K8s ở trên.
             # shellcheck disable=SC2029

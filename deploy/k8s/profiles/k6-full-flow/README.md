@@ -1,5 +1,7 @@
 # Manifest của profile k6-full-flow
 
+> Profile legacy, không phải cấu hình prod hiện hành sau khi tách DB ngày 13/12/2026. Workflow `_deploy-service.yml` hiện apply trực tiếp `deploy/k8s/<service>/`; không gọi renderer này. Không kích hoạt lại profile/secondary placement cũ trên topology hiện tại. Xem [đối chiếu runtime](../../runtime-sync.md). Các mức replica, tài nguyên và node phía dưới chỉ mô tả contract legacy.
+
 ## SMTP giả lập khi đo tải
 
 Đưa `mailpit.yaml` qua pipeline CI/CD để tạo SMTP nội bộ tại

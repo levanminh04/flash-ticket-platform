@@ -154,7 +154,7 @@ jobs:
           trap 'rm -rf -- "$dir"' EXIT
           printf '%s\n' "$SSH_KEY" > "$dir/key"
           printf '%s\n' "$SSH_KNOWN_HOSTS" > "$dir/known_hosts"
-          ssh -i "$dir/key" -o BatchMode=yes -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$dir/known_hosts" "ubuntu@$SSH_HOST" 'bash -s' <<'REMOTE'
+          ssh -i "$dir/key" -o BatchMode=yes -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$dir/known_hosts" "ubuntu@$SSH_HOST" 'sudo -n env KUBECONFIG=/etc/rancher/k3s/k3s.yaml bash -s' <<'REMOTE'
           set -euo pipefail
           exec 9>/opt/flash-ticket-app/state/k8s/deploy.lock
           flock -w 600 9
@@ -729,7 +729,7 @@ jobs:
           printf '%s\n' "$SSH_KNOWN_HOSTS" > "$dir/known_hosts"
           encoded=$(printf '%s' "$OFFLINE_NODES" | base64 -w0)
           # shellcheck disable=SC2029
-          ssh -i "$dir/key" -p "$SSH_PORT" -o BatchMode=yes -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$dir/known_hosts" "$SSH_USER@$SSH_HOST" "bash -s -- '$encoded'" <<'REMOTE'
+          ssh -i "$dir/key" -p "$SSH_PORT" -o BatchMode=yes -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$dir/known_hosts" "$SSH_USER@$SSH_HOST" "sudo -n env KUBECONFIG=/etc/rancher/k3s/k3s.yaml bash -s -- '$encoded'" <<'REMOTE'
           set -euo pipefail
           # Khóa riêng: thao tác node phải giải phóng Pod đang chặn khóa rollout ứng dụng.
           exec 9>/opt/flash-ticket-app/state/k8s/worker-maintenance.lock
@@ -784,7 +784,7 @@ jobs:
           printf '%s\n' "$SSH_KNOWN_HOSTS" > "$dir/known_hosts"
           opts=(-i "$dir/key" -p "$SSH_PORT" -o BatchMode=yes -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$dir/known_hosts")
           ssh "${opts[@]}" "$SSH_USER@$SSH_HOST" 'cat > /tmp/flash-ticket-traefik-config.yaml' < deploy/https/traefik-config.yaml
-          ssh "${opts[@]}" "$SSH_USER@$SSH_HOST" 'bash -s' <<'REMOTE'
+          ssh "${opts[@]}" "$SSH_USER@$SSH_HOST" 'sudo -n env KUBECONFIG=/etc/rancher/k3s/k3s.yaml bash -s' <<'REMOTE'
           set -euo pipefail
           exec 9>/opt/flash-ticket-app/state/k8s/deploy.lock
           flock -w 600 9
@@ -792,12 +792,13 @@ jobs:
           kubectl wait --for=condition=Ready node -l node-role.kubernetes.io/control-plane=true --timeout=30s
           kubectl label node -l node-role.kubernetes.io/control-plane=true svccontroller.k3s.cattle.io/lbpool=ft-ingress svccontroller.k3s.cattle.io/enablelb=true --overwrite
           # K3s giữ nguồn HelmChartConfig qua restart; không sửa manifest Traefik do K3s quản lý.
-          ingress_nodes=(ft-lvm2911-1 ft-lvm2911-2 ft-sondimid-1 ft-sondimid-2 ft-phios-1 ft-lvm1112-1)
+          mapfile -t ingress_nodes < <(kubectl get nodes -l flash-ticket.io/ingress=true -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}')
+          (( ${#ingress_nodes[@]} > 0 )) || { echo INGRESS_NODE_SET_EMPTY >&2; exit 1; }
           kubectl wait --for=condition=Ready "${ingress_nodes[@]/#/node/}" --timeout=120s
           kubectl label nodes "${ingress_nodes[@]}" flash-ticket.io/ingress=true --overwrite
           kubectl label nodes "${ingress_nodes[@]}" svccontroller.k3s.cattle.io/lbpool=ft-ingress svccontroller.k3s.cattle.io/enablelb=true --overwrite
           sudo install -m 600 /tmp/flash-ticket-traefik-config.yaml /var/lib/rancher/k3s/server/manifests/flash-ticket-traefik-config.yaml
-          sudo kubectl apply -f /var/lib/rancher/k3s/server/manifests/flash-ticket-traefik-config.yaml
+          kubectl apply -f /var/lib/rancher/k3s/server/manifests/flash-ticket-traefik-config.yaml
           # Toleration ServiceLB phải có hiệu lực cả trước khi Helm cập nhật Service.
           kubectl -n kube-system annotate service traefik 'svccontroller.k3s.cattle.io/tolerations=[{"key":"node.kubernetes.io/unschedulable","operator":"Exists","effect":"NoSchedule"}]' --overwrite
           ingress_ip=$(kubectl get nodes -l node-role.kubernetes.io/control-plane=true -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}')
