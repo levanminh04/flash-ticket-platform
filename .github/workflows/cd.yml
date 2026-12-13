@@ -132,6 +132,7 @@ jobs:
       mode: ${{ matrix.service.mode }}
       image_digest: ${{ matrix.service.image_digest }}
       publish_only: ${{ inputs.publish_only || false }}
+      rollout_plan: ${{ needs.plan.outputs.rest }}
     secrets: inherit
 
   infra-hotfix:

@@ -102,13 +102,17 @@ ghi trong bài này, không thay thế phép đo mixed flow. Counter ENA
 bw_out_allowance_exceeded trên broker giữ 30.456 trước/sau bài; không lấy counter
 lịch sử đó làm bằng chứng broker bị giới hạn băng thông trong lần chẩn đoán.
 
-## Rollout nhiều pod cùng lúc
+## Rollout nhiều pod cùng lúc, không cần surge
 
-Gateway, Booking, Payment, Ticket, Event và User dùng `maxUnavailable: "99%"`, `maxSurge: 1`. Kubernetes làm tròn xuống số pod được phép unavailable: với 2–100 replica, tối đa N−1 pod có thể unavailable và tối thiểu một pod available. Ví dụ 14 replica cho phép 13 unavailable; 12 cho phép 11. Với một replica, unavailable bằng 0 và tạo thêm một pod trước khi thay pod cũ. Trên 100 replica sẽ giữ ít nhất ceil(N/100) pod available.
+Gateway, Booking, Payment, Ticket, Event và User dùng `maxUnavailable: "99%"`, `maxSurge: 0`. Với 2–100 replica, controller cho phép hạ tối đa N−1 pod cũ trước để tạo chỗ cho phiên bản mới, giữ ít nhất một pod available. Ví dụ 12 replica cho phép 11 unavailable; không tạo thêm một surge ngoài replica mục tiêu. Trên 100 replica sẽ giữ ít nhất ceil(N/100) pod available.
 
-Đây là giới hạn khả dụng, không bảo đảm luôn thay đúng N−1 pod đồng thời: còn phụ thuộc trạng thái Ready, lịch scheduling và thời gian termination. Trong rollout khả năng phục vụ có thể giảm còn một pod; không chạy benchmark để so sánh hiệu năng trong giai đoạn này. Có thể cần tài nguyên cho một surge và các pod đang terminating. HPA tiếp tục sở hữu replica. Frontend/Assistant, Keycloak, Discovery, DB và broker giữ strategy hiện có. Native CD áp manifest trực tiếp nên không cần thêm vòng xóa pod hoặc patch runtime.
+Kubernetes có thể tạo pod mới ở trạng thái Pending khi pod cũ còn terminating; scheduler chỉ cấp chỗ khi tài nguyên đã được giải phóng. Không force-delete, scale về0 hay xóa ReplicaSet bằng tay. Nếu service chỉ còn một replica, không thể vừa giữ pod cũ vừa chạy pod mới khi không đủ capacity: cơ chế resolve fenceposts của controller cho phép dừng pod cũ trước, có khoảng gián đoạn. Các manifest HPA của sáu service hiện đều có minimum từ2 trở lên.
 
-Tham khảo: https://kubernetes.io/docs/concepts/workloads/controllers/deployment/#max-unavailable
+CD đóng gói và pre-apply HPA chỉ của các service K8s thuộc plan trước khi chờ rollout service đầu tiên, để các giảm replica đã được duyệt (Booking/Payment/Ticket14→12) có thể giải phóng capacity dù Gateway chạy trước. Rollback không pre-apply HPA của service khác. Không thay template/image hoặc pod của service khác trong bước này; HPA vẫn sở hữu replica. Pipeline vẫn chờ đầy đủ rollout, không coi chỉ một pod Ready là thành công. Nếu bản thân số replica mục tiêu vượt capacity, bỏ surge không thể tự khắc phục thiếu CPU/RAM.
+
+Trong rollout khả năng phục vụ có thể giảm còn một pod; không benchmark trong giai đoạn này. Frontend/Assistant, Keycloak, Discovery, DB và broker giữ strategy hiện có.
+
+Tham khảo: https://kubernetes.io/docs/concepts/workloads/controllers/deployment/#max-unavailable và https://github.com/kubernetes/kubernetes/blob/master/pkg/controller/deployment/util/deployment_util.go (ResolveFenceposts).
 
 ## Pool ghi cho ba primary riêng
 
