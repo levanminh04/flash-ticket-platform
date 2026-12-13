@@ -11,9 +11,9 @@ spec:
     type: RollingUpdate
     rollingUpdate:
       # Với 2..100 replica: thay tối đa N-1 pod, giữ ít nhất một pod available.
-      # Một surge giúp service 1 replica vẫn rollout khi maxUnavailable làm tròn về 0.
+      # Không tạo surge: hạ pod cũ trước để giải phóng CPU/RAM cho phiên bản mới.
       maxUnavailable: "99%"
-      maxSurge: 1
+      maxSurge: 0
   selector:
     matchLabels:
       app.kubernetes.io/name: ticket-service
