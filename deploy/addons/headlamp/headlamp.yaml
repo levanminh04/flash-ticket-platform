@@ -18,7 +18,7 @@ spec:
         app.kubernetes.io/part-of: flash-ticket
     spec:
       nodeSelector:
-        kubernetes.io/hostname: ft84
+        kubernetes.io/hostname: ft-lvm1112-1
       tolerations:
         - key: node.kubernetes.io/unschedulable
           operator: Exists
