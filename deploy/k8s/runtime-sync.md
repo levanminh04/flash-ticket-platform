@@ -112,4 +112,4 @@ Tham khảo: https://kubernetes.io/docs/concepts/workloads/controllers/deploymen
 
 ## Pool ghi cho ba primary riêng
 
-Booking, Payment và Ticket dùng `PG_WRITE_POOL_SIZE=9` mỗi pod; `PG_READ_POOL_SIZE=2` giữ nguyên. Với 14 replica/service, pool ghi tối đa 126 kết nối trên từng PostgreSQL primary riêng có `max_connections=150`, còn 24 kết nối cho replication, quản trị và phần phát sinh. Đây là ngân sách cấu hình, không phải số query đồng thời hoặc số kết nối thực mở. ConfigMap được tham chiếu bằng env nên chỉ pod tạo lại mới nhận pool mới; deploy cùng bản rollout trên để tránh restart thêm một lượt.
+Booking, Payment và Ticket dùng `PG_WRITE_POOL_SIZE=9` mỗi pod; `PG_READ_POOL_SIZE=2` giữ nguyên. Booking, Payment và Ticket được ghim HPA `minReplicas=maxReplicas=12`. Với 12 replica/service, pool ghi tối đa 108 kết nối trên từng PostgreSQL primary riêng có `max_connections=150`, còn 42 kết nối cho replication, quản trị và phần phát sinh. Đây là ngân sách cấu hình, không phải số query đồng thời hoặc số kết nối thực mở. ConfigMap được tham chiếu bằng env nên chỉ pod tạo lại mới nhận pool mới; deploy cùng bản rollout trên để tránh restart thêm một lượt.
