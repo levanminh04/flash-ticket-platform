@@ -19,6 +19,9 @@ class PublicTestEventVisibilityTests {
     assertThat(repository.hiddenFromPublic("  [TEST] Concert")).isTrue();
     assertThat(repository.hiddenFromPublic("Concert [Test]")).isFalse();
     assertThat(repository.hiddenFromPublic("Real concert")).isFalse();
+    assertThat(repository.hiddenFromPublic("[K6 TEST — KHÔNG THANH TOÁN] pilot")).isTrue();
+    assertThat(repository.hiddenFromPublic("test seatmap")).isTrue();
+    assertThat(repository.hiddenFromPublic("k6-pilot")).isTrue();
   }
 
   @Test

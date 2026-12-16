@@ -28,13 +28,21 @@ public class EventRepository {
   private boolean hideTestEvents;
 
   public boolean hiddenFromPublic(String title) {
-    return hideTestEvents
-        && title != null
-        && title.stripLeading().toLowerCase(Locale.ROOT).startsWith("[test]");
+    if (!hideTestEvents || title == null) return false;
+    String normalized = title.stripLeading().toLowerCase(Locale.ROOT);
+    return normalized.startsWith("[test]")
+        || normalized.startsWith("[k6 test")
+        || normalized.startsWith("test ")
+        || normalized.startsWith("k6-");
   }
 
   private String publicVisibilitySql() {
-    return hideTestEvents ? " AND lower(ltrim(e.title)) NOT LIKE '[test]%' " : " ";
+    return hideTestEvents
+        ? " AND lower(ltrim(e.title)) NOT LIKE '[test]%' "
+            + "AND lower(ltrim(e.title)) NOT LIKE '[k6 test%' "
+            + "AND lower(ltrim(e.title)) NOT LIKE 'test %' "
+            + "AND lower(ltrim(e.title)) NOT LIKE 'k6-%' "
+        : " ";
   }
 
   public EventRepository(org.springframework.jdbc.core.JdbcTemplate jdbc, SeatMapRepository maps) {
