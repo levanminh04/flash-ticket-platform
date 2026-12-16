@@ -23,8 +23,15 @@ class PublicTestEventVisibilityTests {
 
   @Test
   void homeAggregatesExcludeTestEventsWhileEnabled() {
-    var jdbc = mock(JdbcTemplate.class);
-    var repository = new EventRepository(jdbc, mock(SeatMapRepository.class));
+    var jdbc = mock(org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate.class);
+    org.mockito.Mockito.when(
+            jdbc.queryForObject(
+                org.mockito.ArgumentMatchers.anyString(),
+                org.mockito.ArgumentMatchers.anyMap(),
+                org.mockito.ArgumentMatchers.eq(Long.class)))
+        .thenReturn(0L);
+    var repository = new EventRepository(mock(JdbcTemplate.class), mock(SeatMapRepository.class));
+    ReflectionTestUtils.setField(repository, "jdbc", jdbc);
     ReflectionTestUtils.setField(repository, "hideTestEvents", true);
     repository.homeDiscovery();
     var queries =
