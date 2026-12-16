@@ -12,16 +12,16 @@ data:
   BOOKING_JPA_BATCH_SIZE: '32'
   BOOKING_JPA_ORDER_UPDATES: 'true'
   BOOKING_OUTBOX_WAVE_SIZE: '32'
-  BOOKING_CACHE_INVALIDATION_IDLE_BACKOFF_MAX: 'PT1S'
-  BOOKING_CACHE_INVALIDATION_ERROR_COOLDOWN: 'PT1S'
-  BOOKING_OUTBOX_IDLE_BACKOFF_MAX: 'PT1S'
-  BOOKING_OUTBOX_ERROR_COOLDOWN: 'PT1S'
+  BOOKING_CACHE_INVALIDATION_IDLE_BACKOFF_MAX: PT1S
+  BOOKING_CACHE_INVALIDATION_ERROR_COOLDOWN: PT1S
+  BOOKING_OUTBOX_IDLE_BACKOFF_MAX: PT1S
+  BOOKING_OUTBOX_ERROR_COOLDOWN: PT1S
   BOOKING_SALES_CONFIG_CACHE_MAX_ENTRIES: '2'
   BOOKING_SALES_CONFIG_CACHE_TTL: PT10M
-  BOOKING_ACCEPT_PAYMENT_CONCURRENCY: '2'
+  BOOKING_ACCEPT_PAYMENT_CONCURRENCY: '4'
   BOOKING_OUTBOX_BATCH_SIZE: '100'
-  BOOKING_OUTBOX_POLL_INTERVAL: 'PT0.02S'
-  PG_WRITE_POOL_SIZE: '9'
+  BOOKING_OUTBOX_POLL_INTERVAL: PT0.1S
+  PG_WRITE_POOL_SIZE: '16'
   PG_READ_POOL_SIZE: '2'
   SERVER_ADDRESS: 0.0.0.0
   EUREKA_SERVER_URL: http://discovery-server:8761/eureka/
@@ -38,7 +38,10 @@ data:
   KEYCLOAK_TOKEN_URI: http://keycloak.flash-ticket.svc.cluster.local:8080/realms/flash-ticket/protocol/openid-connect/token
   BOOKING_DDL_AUTO: update
   SPRING_APPLICATION_JSON: '{"server":{"shutdown":"graceful"},"spring":{"lifecycle":{"timeout-per-shutdown-phase":"30s"},"cloud":{"loadbalancer":{"retry":{"enabled":false},"cache":{"enabled":false}}}},"management":{"endpoint":{"health":{"probes":{"enabled":true},"group":{"liveness":{"include":["livenessState"]},"readiness":{"include":["readinessState","db"]}}}}},"eureka":{"instance":{"prefer-ip-address":true,"ip-address":"${POD_IP}","instance-id":"${spring.application.name}:${POD_UID}","non-secure-port":"${server.port}"},"client":{"service-url":{"defaultZone":"http://discovery-server:8761/eureka/"},"registry-fetch-interval-seconds":5,"initial-instance-info-replication-interval-seconds":5}}}'
-
-  BOOKING_OUTBOX_MAX_WAVES: '1'
-  BOOKING_OUTBOX_DRAIN_BUDGET: 'PT0.1S'
-  BOOKING_ISSUANCE_RESULT_CONCURRENCY: '1'
+  BOOKING_OUTBOX_MAX_WAVES: '4'
+  BOOKING_OUTBOX_DRAIN_BUDGET: PT0.2S
+  BOOKING_ISSUANCE_RESULT_CONCURRENCY: '4'
+  BOOKING_AVAILABILITY_CACHE_TTL: PT2S
+  BOOKING_BUYER_ORDERS_CACHE_TTL: PT0S
+  BOOKING_EVENT_CANCELLATION_POLL_INTERVAL: PT20S
+  JAVA_TOOL_OPTIONS: -Xmx320m -XX:+UseG1GC

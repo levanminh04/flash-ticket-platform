@@ -10,9 +10,7 @@ spec:
   strategy:
     type: RollingUpdate
     rollingUpdate:
-      # Với 2..100 replica: thay tối đa N-1 pod, giữ ít nhất một pod available.
-      # Không tạo surge: hạ pod cũ trước để giải phóng CPU/RAM cho phiên bản mới.
-      maxUnavailable: "99%"
+      maxUnavailable: 99%
       maxSurge: 0
   selector:
     matchLabels:
@@ -75,9 +73,9 @@ spec:
         resources:
           requests:
             cpu: 300m
-            memory: 768Mi
+            memory: 512Mi
           limits:
-            memory: 1536Mi
+            memory: 640Mi
         env:
         - name: POD_IP
           valueFrom:
@@ -117,6 +115,46 @@ spec:
             configMapKeyRef:
               name: booking-service-config
               key: SPRING_APPLICATION_JSON
+        - name: BOOKING_ISSUANCE_RESULT_CONCURRENCY
+          valueFrom:
+            configMapKeyRef:
+              name: booking-service-config
+              key: BOOKING_ISSUANCE_RESULT_CONCURRENCY
+        - name: BOOKING_AVAILABILITY_CACHE_TTL
+          valueFrom:
+            configMapKeyRef:
+              name: booking-service-config
+              key: BOOKING_AVAILABILITY_CACHE_TTL
+        - name: BOOKING_BUYER_ORDERS_CACHE_TTL
+          valueFrom:
+            configMapKeyRef:
+              name: booking-service-config
+              key: BOOKING_BUYER_ORDERS_CACHE_TTL
+        - name: BOOKING_EVENT_CANCELLATION_POLL_INTERVAL
+          valueFrom:
+            configMapKeyRef:
+              name: booking-service-config
+              key: BOOKING_EVENT_CANCELLATION_POLL_INTERVAL
+        - name: BOOKING_OUTBOX_MAX_WAVES
+          valueFrom:
+            configMapKeyRef:
+              name: booking-service-config
+              key: BOOKING_OUTBOX_MAX_WAVES
+        - name: BOOKING_OUTBOX_DRAIN_BUDGET
+          valueFrom:
+            configMapKeyRef:
+              name: booking-service-config
+              key: BOOKING_OUTBOX_DRAIN_BUDGET
+        - name: BOOKING_OUTBOX_WAVE_SIZE
+          valueFrom:
+            configMapKeyRef:
+              name: booking-service-config
+              key: BOOKING_OUTBOX_WAVE_SIZE
+        - name: JAVA_TOOL_OPTIONS
+          valueFrom:
+            configMapKeyRef:
+              name: booking-service-config
+              key: JAVA_TOOL_OPTIONS
         envFrom:
         - secretRef:
             name: booking-service-secret
@@ -127,9 +165,15 @@ spec:
             command:
             - sh
             - -ec
-            - |
-              curl -fsS --max-time 2 http://127.0.0.1:8082/actuator/health/readiness >/dev/null
-              curl -fsS --max-time 2 -H "Accept: application/json" "${EUREKA_SERVER_URL%/}/apps/BOOKING-SERVICE/booking-service:${POD_UID}" | jq -e --arg id "booking-service:${POD_UID}" --arg ip "$POD_IP" ' .instance | .status == "UP" and .instanceId == $id and .ipAddr == $ip ' >/dev/null
+            - 'curl -fsS --max-time 2 http://127.0.0.1:8082/actuator/health/readiness
+              >/dev/null
+
+              curl -fsS --max-time 2 -H "Accept: application/json" "${EUREKA_SERVER_URL%/}/apps/BOOKING-SERVICE/booking-service:${POD_UID}"
+              | jq -e --arg id "booking-service:${POD_UID}" --arg ip "$POD_IP" ''
+              .instance | .status == "UP" and .instanceId == $id and .ipAddr == $ip
+              '' >/dev/null
+
+              '
           periodSeconds: 5
           timeoutSeconds: 5
           failureThreshold: 36
@@ -153,10 +197,17 @@ spec:
               command:
               - sh
               - -ec
-              - |
-                # Đưa instance ra khỏi registry, chờ client bỏ địa chỉ rồi mới shutdown.
+              - '# Đưa instance ra khỏi registry, chờ client bỏ địa chỉ rồi mới shutdown.
+
                 result=0
-                curl -fsS --max-time 4 --retry 3 --retry-delay 1 --retry-all-errors -X PUT "${EUREKA_SERVER_URL%/}/apps/BOOKING-SERVICE/booking-service:${POD_UID}/status?value=OUT_OF_SERVICE" >/dev/null || result=$?
+
+                curl -fsS --max-time 4 --retry 3 --retry-delay 1 --retry-all-errors
+                -X PUT "${EUREKA_SERVER_URL%/}/apps/BOOKING-SERVICE/booking-service:${POD_UID}/status?value=OUT_OF_SERVICE"
+                >/dev/null || result=$?
+
                 sleep 75
+
                 exit "$result"
+
+                '
   minReadySeconds: 75
