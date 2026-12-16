@@ -12,8 +12,6 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.dao.DataAccessException;
 import org.springframework.stereotype.Service;
-
-
 import tools.jackson.core.JacksonException;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -89,8 +87,12 @@ public class AvailabilityCacheService {
 
   @org.springframework.context.event.EventListener
   public void enqueueAvailabilityInvalidation(AvailabilityChangedEvent event) {
-    if (!org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive()
-        || !org.springframework.transaction.support.TransactionSynchronizationManager.isSynchronizationActive()) return;
+    if (!org.springframework.transaction.support.TransactionSynchronizationManager
+            .isActualTransactionActive()
+        || !org.springframework.transaction.support.TransactionSynchronizationManager
+            .isSynchronizationActive()) return;
+    // TTL tắt cache => đọc DB trực tiếp, không cần job đổi namespace.
+    if (cacheTtl.isZero() || cacheTtl.isNegative()) return;
     // Nghĩa vụ đổi namespace phải commit/rollback cùng inventory; Redis chạy ở worker.
     cacheInvalidationOutbox.enqueue(List.of(keyPrefix + event.getEventId() + ":generation"));
   }

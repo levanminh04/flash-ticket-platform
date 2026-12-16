@@ -21,6 +21,7 @@ import com.flashticket.payment_service.hashing.ContractHashService;
 import com.flashticket.payment_service.mapper.*;
 import com.flashticket.payment_service.repository.*;
 import com.flashticket.payment_service.util.VNPayUtil;
+import com.github.f4b6a3.uuid.UuidCreator;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Timer;
 import jakarta.servlet.http.HttpServletRequest;
@@ -108,7 +109,13 @@ public class PaymentService {
       String incomingHash = hashes.purchaseHash(incomingPurchase);
       String requestHash =
           hashes.requestHash(incomingPurchase.orderId(), PaymentProvider.VNPAY, buyerSubject);
-      if (prepareSample != null) prepareSample.stop(Timer.builder("purchase.stage.duration").tag("service", "payment").tag("stage", "payment_prepare").tag("outcome", "complete").register(meterRegistry));
+      if (prepareSample != null)
+        prepareSample.stop(
+            Timer.builder("purchase.stage.duration")
+                .tag("service", "payment")
+                .tag("stage", "payment_prepare")
+                .tag("outcome", "complete")
+                .register(meterRegistry));
       Timer.Sample transactionSample = stageMetricsEnabled ? Timer.start(meterRegistry) : null;
       try {
         return paymentTransactionTemplate.execute(
@@ -206,7 +213,7 @@ public class PaymentService {
       throw new PaymentException(PaymentErrorCode.PAYMENT_EXPIRED);
     var payment =
         PaymentAttempt.pending(
-            UUID.randomUUID(),
+            UuidCreator.getTimeOrderedEpoch(),
             snapshot.getOrderId(),
             "VNPAY",
             vnPayConfig.getTmnCode(),

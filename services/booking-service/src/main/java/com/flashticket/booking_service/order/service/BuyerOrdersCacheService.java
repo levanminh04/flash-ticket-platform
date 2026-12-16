@@ -15,8 +15,6 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.dao.DataAccessException;
 import org.springframework.stereotype.Service;
-
-
 import tools.jackson.core.JacksonException;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -102,8 +100,12 @@ public class BuyerOrdersCacheService {
 
   @org.springframework.context.event.EventListener
   public void enqueueBuyerOrdersInvalidation(BuyerOrdersChangedEvent event) {
-    if (!org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive()
-        || !org.springframework.transaction.support.TransactionSynchronizationManager.isSynchronizationActive()) return;
+    if (!org.springframework.transaction.support.TransactionSynchronizationManager
+            .isActualTransactionActive()
+        || !org.springframework.transaction.support.TransactionSynchronizationManager
+            .isSynchronizationActive()) return;
+    // Cache tắt thì API đọc DB trực tiếp, không cần ghi job đổi generation.
+    if (cacheTtl.isZero() || cacheTtl.isNegative()) return;
     String buyerKey =
         keyPrefix
             + Base64.getUrlEncoder()

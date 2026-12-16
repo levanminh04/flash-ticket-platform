@@ -2,6 +2,7 @@ package com.flashticket.payment_service.dto.common;
 
 import com.flashticket.payment_service.dto.message.PromotionDiscount;
 import jakarta.validation.Validator;
+import java.lang.reflect.RecordComponent;
 import java.lang.reflect.TypeVariable;
 import java.time.Instant;
 import java.util.Arrays;
@@ -9,6 +10,8 @@ import java.util.HashSet;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.regex.Pattern;
 import tools.jackson.core.StreamReadFeature;
 import tools.jackson.core.type.TypeReference;
 import tools.jackson.databind.DeserializationFeature;
@@ -18,6 +21,12 @@ import tools.jackson.databind.json.JsonMapper;
 
 /** Strict contract boundary, independent of the application's general-purpose JSON mapper. */
 public final class ContractCodec {
+  // Kiểu contract cố định; tái sử dụng regex/metadata, vẫn kiểm từng giá trị nhận vào.
+  private static final Pattern UUID_PATTERN =
+      Pattern.compile(
+          "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}");
+  private static final ConcurrentHashMap<Class<?>, RecordComponent[]> RECORD_COMPONENTS =
+      new ConcurrentHashMap<>();
   private final JsonMapper mapper;
   private final Validator validator;
 
@@ -113,12 +122,7 @@ public final class ContractCodec {
       return;
     }
     if (raw == UUID.class) {
-      require(
-          node.isString()
-              && node.asString()
-                  .matches(
-                      "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"),
-          path);
+      require(node.isString() && UUID_PATTERN.matcher(node.asString()).matches(), path);
       return;
     }
     if (raw == Integer.class || raw == int.class) {
@@ -159,7 +163,7 @@ public final class ContractCodec {
     }
     require(raw.isRecord() && node.isObject(), path);
     var names = new HashSet<>(additional);
-    for (var component : raw.getRecordComponents()) {
+    for (var component : RECORD_COMPONENTS.computeIfAbsent(raw, Class::getRecordComponents)) {
       String name = component.getName();
       names.add(name);
       if (!node.has(name)) throw invalid(path + "." + name, "REQUIRED_FIELD");

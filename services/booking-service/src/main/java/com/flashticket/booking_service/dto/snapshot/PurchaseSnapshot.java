@@ -17,6 +17,8 @@ import java.util.Collections;
 import java.util.List;
 import java.util.UUID;
 
+// Record và các danh sách con bất biến; Hibernate không cần copy JSON khi dirty-check.
+@org.hibernate.annotations.Immutable
 public record PurchaseSnapshot(
     @Positive int schemaVersion,
     @NotNull UUID orderId,

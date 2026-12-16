@@ -31,7 +31,7 @@ import tools.jackson.databind.json.JsonMapper;
 class PaymentWorkerCapacityTests {
   @Test
   void pipelinesOnlyOneBoundedOutboxWave() throws Exception {
-    for (int wave : List.of(8, 16, 32)) {
+    for (int wave : List.of(8, 16, 32, 100)) {
       for (int batch : List.of(1, 20, 100)) {
         try (var context = new AnnotationConfigApplicationContext()) {
           context
@@ -126,7 +126,15 @@ class PaymentWorkerCapacityTests {
             invocation -> {
               var method = invocation.getMethod().getName();
               if (method.equals("claimOutbox")) return rows;
-              if (method.equals("markPublished") || method.equals("rescheduleOutbox")) {
+              if (method.equals("markPublishedBatch")) {
+                assertThat(sent.size() % 5).isZero();
+                Map<UUID, Integer> claims = invocation.getArgument(0);
+                claims.forEach(
+                    (id, attempt) -> {
+                      assertThat(attempt).isEqualTo(2);
+                      outcomes.add("markPublished:" + id);
+                    });
+              } else if (method.equals("rescheduleOutbox")) {
                 assertThat(sent.size() % 5).isZero();
                 outcomes.add(method + ":" + invocation.getArgument(0));
               }
@@ -142,15 +150,18 @@ class PaymentWorkerCapacityTests {
     org.springframework.test.util.ReflectionTestUtils.setField(
         worker, "confirmTimeout", java.time.Duration.ofMillis(200));
     org.springframework.test.util.ReflectionTestUtils.setField(worker, "exchange", "business.ex");
+    org.springframework.test.util.ReflectionTestUtils.setField(worker, "maxWaves", 1);
+    org.springframework.test.util.ReflectionTestUtils.setField(
+        worker, "drainBudget", java.time.Duration.ofMillis(100));
     for (int attempt = 0; attempt < 2; attempt++) {
       worker.publishOutbox();
       assertThat(outcomes.subList(attempt * 5, (attempt + 1) * 5))
           .containsExactly(
               "markPublished:" + rows.get(0).getMessageId(),
+              "markPublished:" + rows.get(4).getMessageId(),
               "rescheduleOutbox:" + rows.get(1).getMessageId(),
               "rescheduleOutbox:" + rows.get(2).getMessageId(),
-              "rescheduleOutbox:" + rows.get(3).getMessageId(),
-              "markPublished:" + rows.get(4).getMessageId());
+              "rescheduleOutbox:" + rows.get(3).getMessageId());
     }
     assertThat(sentIds.subList(0, 5)).isEqualTo(sentIds.subList(5, 10));
     var correlationIds = new java.util.HashSet<String>();
@@ -207,10 +218,10 @@ class PaymentWorkerCapacityTests {
               invocation -> {
                 var method = invocation.getMethod().getName();
                 if (method.equals("claimOutbox")) return rows;
-                if (method.equals("markPublished") || method.equals("rescheduleOutbox")) {
+                if (method.equals("markPublishedBatch") || method.equals("rescheduleOutbox")) {
                   assertThat(sent).hasSize(3);
                   outcomes.add(method);
-                  if (mode == 2 && outcomes.size() < 3)
+                  if (mode == 2 && method.equals("markPublishedBatch"))
                     throw new org.springframework.dao.DataAccessResourceFailureException(
                         "test completion failure");
                 }
@@ -226,6 +237,9 @@ class PaymentWorkerCapacityTests {
       org.springframework.test.util.ReflectionTestUtils.setField(
           worker, "confirmTimeout", java.time.Duration.ofMillis(200));
       org.springframework.test.util.ReflectionTestUtils.setField(worker, "exchange", "business.ex");
+      org.springframework.test.util.ReflectionTestUtils.setField(worker, "maxWaves", 1);
+      org.springframework.test.util.ReflectionTestUtils.setField(
+          worker, "drainBudget", java.time.Duration.ofMillis(100));
       try {
         worker.publishOutbox();
         if (mode == 1) {
@@ -236,14 +250,14 @@ class PaymentWorkerCapacityTests {
           assertThat(java.time.Duration.ofNanos(System.nanoTime() - lastSendAt[0]))
               .isLessThan(java.time.Duration.ofMillis(500));
           assertThat(outcomes)
-              .containsExactly(
-                  mode == 2 ? "markPublished" : "rescheduleOutbox",
-                  "rescheduleOutbox",
-                  "markPublished");
+              .containsExactlyElementsOf(
+                  mode == 2
+                      ? List.of("markPublishedBatch", "rescheduleOutbox")
+                      : List.of("markPublishedBatch", "rescheduleOutbox", "rescheduleOutbox"));
         }
         for (var correlation : sent)
           correlation.getFuture().complete(new CorrelationData.Confirm(true, null));
-        assertThat(outcomes).hasSize(mode == 1 ? 0 : 3);
+        assertThat(outcomes).hasSize(mode == 1 ? 0 : mode == 2 ? 2 : 3);
       } finally {
         Thread.interrupted();
       }
@@ -463,7 +477,7 @@ class PaymentWorkerCapacityTests {
       context.register(PaymentWorker.class);
       context.refresh();
       context.getBean(PaymentWorker.class).publishOutbox();
-      verify(messaging).markPublished(eq(messageId), eq(3), any());
+      verify(messaging).markPublishedBatch(eq(Map.of(messageId, 3)), any());
       verify(messaging, never()).rescheduleOutbox(any(), anyInt(), any(), anyString());
     }
   }

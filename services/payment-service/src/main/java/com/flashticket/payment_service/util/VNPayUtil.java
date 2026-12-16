@@ -21,9 +21,7 @@ public class VNPayUtil {
       Mac mac = Mac.getInstance("HmacSHA512");
       mac.init(new SecretKeySpec(key.getBytes(StandardCharsets.UTF_8), "HmacSHA512"));
       byte[] bytes = mac.doFinal(data.getBytes(StandardCharsets.UTF_8));
-      StringBuilder sb = new StringBuilder();
-      for (byte b : bytes) sb.append(String.format("%02x", b));
-      return sb.toString();
+      return HexFormat.of().formatHex(bytes);
     } catch (Exception e) {
       throw new RuntimeException("Cannot compute HMAC-SHA512", e);
     }
@@ -45,14 +43,12 @@ public class VNPayUtil {
     for (String field : fieldNames) {
       String value = params.get(field);
       if (value != null && !value.isEmpty()) {
-        hashData
-            .append(field)
-            .append('=')
-            .append(URLEncoder.encode(value, StandardCharsets.US_ASCII));
+        String encodedValue = URLEncoder.encode(value, StandardCharsets.US_ASCII);
+        hashData.append(field).append('=').append(encodedValue);
         query
             .append(URLEncoder.encode(field, StandardCharsets.US_ASCII))
             .append('=')
-            .append(URLEncoder.encode(value, StandardCharsets.US_ASCII));
+            .append(encodedValue);
 
         if (fieldNames.indexOf(field) < fieldNames.size() - 1) {
           hashData.append('&');

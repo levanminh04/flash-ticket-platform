@@ -1,5 +1,7 @@
 package com.flashticket.api_gateway.web;
 
+import static org.springframework.cloud.gateway.filter.factory.cache.LocalResponseCacheGatewayFilterFactory.LOCAL_RESPONSE_CACHE_FILTER_APPLIED;
+import static org.springframework.cloud.gateway.support.ServerWebExchangeUtils.CLIENT_RESPONSE_ATTR;
 import static org.springframework.cloud.gateway.support.ServerWebExchangeUtils.GATEWAY_ROUTE_ATTR;
 
 import java.util.List;
@@ -38,10 +40,20 @@ public final class CorrelationIdFilter implements WebFilter {
               // Booking có thể gắn correlation theo orderId sau khi tạo; giữ giá trị của nó.
               List<String> correlations = headers.getOrEmpty(CORRELATION);
               String downstreamId = correlations.isEmpty() ? null : correlations.getLast();
-              headers.set(CORRELATION, validId(downstreamId) ? downstreamId : correlation);
+              // Cache hit không có upstream response; miss vẫn giữ ID của backend, kể cả body lỗi.
+              boolean publicResponseCache =
+                  Boolean.TRUE.equals(exchange.getAttribute(LOCAL_RESPONSE_CACHE_FILTER_APPLIED))
+                      && !exchange.getAttributes().containsKey(CLIENT_RESPONSE_ATTR);
+              headers.set(
+                  CORRELATION,
+                  !publicResponseCache && validId(downstreamId) ? downstreamId : correlation);
               List<String> requests = headers.getOrEmpty(REQUEST);
               String downstreamRequest = requests.isEmpty() ? null : requests.getLast();
-              headers.set(REQUEST, validId(downstreamRequest) ? downstreamRequest : requestId);
+              headers.set(
+                  REQUEST,
+                  !publicResponseCache && validId(downstreamRequest)
+                      ? downstreamRequest
+                      : requestId);
               HttpStatusCode status = exchange.getResponse().getStatusCode();
               if (status != null && status.isError()) {
                 logFailure(exchange, status, headers.getFirst(CORRELATION), requestId, started);

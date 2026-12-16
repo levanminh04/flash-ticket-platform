@@ -155,6 +155,7 @@ CREATE TABLE outbox_messages (
   next_attempt_at timestamptz NOT NULL DEFAULT now(), last_error_code text
 );
 CREATE INDEX outbox_pending_idx ON outbox_messages(next_attempt_at, occurred_at) WHERE published_at IS NULL;
+CREATE INDEX outbox_unpublished_message_idx ON outbox_messages(message_id) WHERE published_at IS NULL;
 CREATE TABLE inbox_messages (
   consumer_name nonempty_text NOT NULL, message_id uuid NOT NULL,
   payload_hash nonempty_text NOT NULL, processed_at timestamptz NOT NULL DEFAULT now(),

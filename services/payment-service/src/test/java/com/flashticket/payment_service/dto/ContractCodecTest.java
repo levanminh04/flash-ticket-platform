@@ -87,6 +87,28 @@ class ContractCodecTest {
   @Test
   void preservesSnapshotWireFormat() throws Exception {
     var purchase = CODEC.read(purchaseJson(), PurchaseSnapshot.class);
+    var mapper = JsonMapper.builder().build();
+    var uuidBoundary = (ObjectNode) mapper.readTree(purchaseJson());
+    uuidBoundary.put("orderId", "ABCDEFAB-CDEF-4ABC-8DEF-ABCDEFABCDEF");
+    assertThat(
+            CODEC.read(mapper.writeValueAsString(uuidBoundary), PurchaseSnapshot.class).orderId())
+        .isEqualTo(java.util.UUID.fromString("abcdefab-cdef-4abc-8def-abcdefabcdef"));
+    for (var invalidUuid :
+        java.util.List.of(
+            "1-1-1-1-1",
+            "abcdefab-cdef-4abc-8def-abcdefabcdeg",
+            "abcdefab-cdef-4abc-8def-abcdefabcdef ",
+            "abcdefabcdef4abc8defabcdefabcdef")) {
+      uuidBoundary.put("orderId", invalidUuid);
+      assertThatThrownBy(
+              () -> CODEC.read(mapper.writeValueAsString(uuidBoundary), PurchaseSnapshot.class))
+          .isInstanceOfSatisfying(
+              ContractValidationException.class,
+              error -> {
+                assertThat(error.field()).isEqualTo("$.orderId");
+                assertThat(error.code()).isEqualTo("INVALID_TYPE");
+              });
+    }
     assertThat(purchase.total()).isEqualTo("9999999999999999999");
     assertThat(purchase.sourceOrderVersion()).isEqualTo("9223372036854775807");
     var tree = CODEC.toTree(purchase);

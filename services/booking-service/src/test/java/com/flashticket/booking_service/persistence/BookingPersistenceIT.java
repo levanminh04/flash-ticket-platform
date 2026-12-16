@@ -1891,7 +1891,7 @@ class BookingPersistenceIT {
     assertThat(result.getItems()).hasSize(1);
     assertThat(
             jdbc.queryForObject(
-                "select held from booking_schema.tbl_ticket_type_inventory where ticket_type_id=?",
+                "select sum(held) from booking_schema.tbl_ticket_type_inventory_buckets where ticket_type_id=?",
                 Long.class,
                 config.ticketTypes().getFirst().ticketTypeId()))
         .isEqualTo(2L);
@@ -2121,7 +2121,7 @@ class BookingPersistenceIT {
         .isEqualTo(1L);
     assertThat(
             jdbc.queryForObject(
-                "select held from booking_schema.tbl_ticket_type_inventory where ticket_type_id=?",
+                "select sum(held) from booking_schema.tbl_ticket_type_inventory_buckets where ticket_type_id=?",
                 Long.class,
                 config.ticketTypes().getFirst().ticketTypeId()))
         .isEqualTo(1L);
@@ -3273,6 +3273,13 @@ class BookingPersistenceIT {
   @Test
   @Transactional(propagation = Propagation.NOT_SUPPORTED)
   void preparesSnapshotForEverySelectionMode() throws Exception {
+    var snapshotType =
+        em.getEntityManagerFactory()
+            .unwrap(org.hibernate.engine.spi.SessionFactoryImplementor.class)
+            .getMappingMetamodel()
+            .getEntityDescriptor(Order.class)
+            .getPropertyType("frozenPurchaseSnapshot");
+    assertThat(snapshotType.isMutable()).isFalse();
     try {
 
       for (int mode = 0; mode < 3; mode++) {
@@ -4187,7 +4194,8 @@ class BookingPersistenceIT {
                       config.eventId()))
               .containsOnly(1L);
         } else {
-          String table = mode == 0 ? "tbl_ticket_type_inventory" : "tbl_sector_inventory";
+          // QUANTITY giữ counter trên bucket, aggregate được reset khi chuyển sang bucket.
+          String table = mode == 0 ? "tbl_ticket_type_inventory_buckets" : "tbl_sector_inventory";
           assertThat(
                   jdbc.queryForObject(
                       "select sum(purchased) from booking_schema." + table + " where event_id=?",
@@ -5114,6 +5122,9 @@ class BookingPersistenceIT {
             context.getBean(com.flashticket.booking_service.mapper.OutboxMessageMapper.class),
             relayRabbitTemplate);
     org.springframework.test.util.ReflectionTestUtils.setField(worker, "batchSize", 20);
+    org.springframework.test.util.ReflectionTestUtils.setField(worker, "maxWaves", 4);
+    org.springframework.test.util.ReflectionTestUtils.setField(
+        worker, "drainBudget", Duration.ofMillis(100));
     org.springframework.test.util.ReflectionTestUtils.setField(
         worker, "confirmTimeout", Duration.ofSeconds(5));
     org.springframework.test.util.ReflectionTestUtils.setField(worker, "exchange", RELAY_EXCHANGE);
@@ -5259,7 +5270,10 @@ class BookingPersistenceIT {
             .executeWithoutResult(status -> repository.save(row));
       }
       assertThatThrownBy(() -> claim.invoke(messagingService, 2, Duration.ofMinutes(2)))
-          .hasCauseInstanceOf(ArithmeticException.class);
+          .hasCauseInstanceOf(DataIntegrityViolationException.class)
+          .rootCause()
+          .isInstanceOfSatisfying(
+              SQLException.class, failure -> assertThat(failure.getSQLState()).isEqualTo("22003"));
       assertThat(repository.findById(ids.getFirst()).orElseThrow().getAttempts()).isZero();
       assertThat(repository.findById(ids.getFirst()).orElseThrow().getNextAttemptAt())
           .isBefore(Instant.now());
@@ -5289,6 +5303,34 @@ class BookingPersistenceIT {
       var published = repository.findById(ids.getFirst()).orElseThrow();
       assertThat(published.getPublishedAt()).isNotNull();
       assertThat(published.getLastErrorCode()).isNull();
+      messagingService.markBookingMessagesPublished(
+          Map.of(ids.getFirst(), firstAttempt + 1, UUID.randomUUID(), 1));
+      assertThat(repository.findById(ids.getFirst()).orElseThrow().getPublishedAt())
+          .isEqualTo(published.getPublishedAt());
+      // Fixture tạo version tuple mới; batch phải giữ fencing và rollback như single publish.
+      jdbc.update(
+          "update booking_schema.tbl_outbox_messages set published_at=null,attempts=attempts+1,last_error_code='BATCH_TEST' where message_id=?",
+          ids.getFirst());
+      messagingService.markBookingMessagesPublished(Map.of(ids.getFirst(), firstAttempt + 1));
+      assertThat(repository.findById(ids.getFirst()).orElseThrow().getPublishedAt()).isNull();
+      new TransactionTemplate(transactionManager)
+          .executeWithoutResult(
+              status -> {
+                assertThat(
+                        repository.markPublishedClaims(
+                            "[{\"id\":\""
+                                + ids.getFirst()
+                                + "\",\"attempts\":"
+                                + (firstAttempt + 2)
+                                + "}]",
+                            Instant.now()))
+                    .isEqualTo(1);
+                status.setRollbackOnly();
+              });
+      assertThat(repository.findById(ids.getFirst()).orElseThrow().getPublishedAt()).isNull();
+      messagingService.markBookingMessagesPublished(Map.of(ids.getFirst(), firstAttempt + 2));
+      assertThat(repository.findById(ids.getFirst()).orElseThrow().getPublishedAt()).isNotNull();
+      assertThat(repository.findById(ids.getFirst()).orElseThrow().getLastErrorCode()).isNull();
     } finally {
       for (var id : ids)
         jdbc.update("delete from booking_schema.tbl_outbox_messages where message_id=?", id);

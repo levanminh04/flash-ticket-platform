@@ -48,12 +48,16 @@ public interface OutboxMessageRepository extends JpaRepository<OutboxMessage, UU
 
   @Lock(LockModeType.PESSIMISTIC_WRITE)
   Optional<OutboxMessage> findLockedByMessageId(UUID messageId);
+
   @org.springframework.data.jpa.repository.Modifying
-  @Query(value = """
+  // Dùng tuple vừa khóa trong cùng statement; không lưu ctid làm ID lâu dài.
+  @Query(
+      value =
+          """
       WITH claims AS (
         SELECT * FROM jsonb_to_recordset(cast(:claimsJson as jsonb)) AS c(id uuid, attempts integer)
       ), locked AS MATERIALIZED (
-        SELECT m.message_id FROM booking_schema.tbl_outbox_messages m
+        SELECT m.message_id,m.ctid AS row_tid FROM booking_schema.tbl_outbox_messages m
         JOIN claims c ON c.id=m.message_id AND c.attempts=m.attempts
         WHERE m.published_at IS NULL
         ORDER BY m.message_id FOR UPDATE OF m
@@ -61,12 +65,16 @@ public interface OutboxMessageRepository extends JpaRepository<OutboxMessage, UU
       UPDATE booking_schema.tbl_outbox_messages m
       SET published_at=:publishedAt,last_error_code=NULL
       FROM locked l, claims c
-      WHERE m.message_id=l.message_id AND m.message_id=c.id
+      WHERE m.ctid=l.row_tid AND m.message_id=l.message_id AND m.message_id=c.id
         AND m.attempts=c.attempts AND m.published_at IS NULL
-      """, nativeQuery = true)
-  int markPublishedClaims(@Param("claimsJson") String claimsJson,
-      @Param("publishedAt") java.time.Instant publishedAt);
-  @Query(value = """
+      """,
+      nativeQuery = true)
+  int markPublishedClaims(
+      @Param("claimsJson") String claimsJson, @Param("publishedAt") java.time.Instant publishedAt);
+
+  @Query(
+      value =
+          """
       WITH due AS MATERIALIZED (
         SELECT m.message_id FROM booking_schema.tbl_outbox_messages m
         WHERE m.published_at IS NULL AND m.next_attempt_at<=:now
@@ -77,7 +85,10 @@ public interface OutboxMessageRepository extends JpaRepository<OutboxMessage, UU
         SET attempts=m.attempts+1,next_attempt_at=:leaseUntil
         FROM due WHERE m.message_id=due.message_id RETURNING m.*
       ) SELECT * FROM claimed ORDER BY occurred_at,message_id
-      """, nativeQuery = true)
-  java.util.List<OutboxMessage> claimDueMessages(@Param("now") java.time.Instant now,
-      @Param("leaseUntil") java.time.Instant leaseUntil, @Param("limit") int limit);
+      """,
+      nativeQuery = true)
+  java.util.List<OutboxMessage> claimDueMessages(
+      @Param("now") java.time.Instant now,
+      @Param("leaseUntil") java.time.Instant leaseUntil,
+      @Param("limit") int limit);
 }

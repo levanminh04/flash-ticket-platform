@@ -30,6 +30,7 @@ import org.springframework.data.redis.RedisConnectionFailureException;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.ValueOperations;
 import org.springframework.test.util.ReflectionTestUtils;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import tools.jackson.databind.json.JsonMapper;
 
 @ExtendWith(MockitoExtension.class)
@@ -157,6 +158,15 @@ class BuyerOrdersCacheServiceTests {
     cacheService.getOrders("other", null, 0, 10);
     clearInvocations(orderService);
     cacheService.enqueueBuyerOrdersInvalidation(new BuyerOrdersChangedEvent("buyer"));
+    verifyNoInteractions(invalidations);
+    TransactionSynchronizationManager.initSynchronization();
+    TransactionSynchronizationManager.setActualTransactionActive(true);
+    try {
+      cacheService.enqueueBuyerOrdersInvalidation(new BuyerOrdersChangedEvent("buyer"));
+    } finally {
+      TransactionSynchronizationManager.clearSynchronization();
+      TransactionSynchronizationManager.setActualTransactionActive(false);
+    }
     verify(invalidations).enqueue(List.of(BUYER_KEY + ":generation"));
     assertThat(redis.get(BUYER_KEY + ":generation")).isEqualTo("old");
     // Worker đổi token sau commit; enqueue riêng không được ghi Redis.
@@ -247,18 +257,27 @@ class BuyerOrdersCacheServiceTests {
             eq(BUYER_KEY + ":data:initialized-by-other-request:state:ALL:page:0:size:10"),
             anyString(),
             eq(TTL));
-    var failure =
-        new org.springframework.dao.DataAccessResourceFailureException("outbox unavailable");
-    doThrow(failure).when(invalidations).enqueue(List.of(BUYER_KEY + ":generation"));
-    assertThatThrownBy(
-            () -> cacheService.enqueueBuyerOrdersInvalidation(new BuyerOrdersChangedEvent("buyer")))
-        .isSameAs(failure);
-    reset(stringRedisTemplate, values);
-    for (var ttl : List.of(Duration.ZERO, Duration.ofSeconds(-1))) {
-      ReflectionTestUtils.setField(cacheService, "cacheTtl", ttl);
-      assertThat(cacheService.getOrders("buyer", null, 0, 10)).isSameAs(orderPage);
+    TransactionSynchronizationManager.initSynchronization();
+    TransactionSynchronizationManager.setActualTransactionActive(true);
+    try {
+      var failure =
+          new org.springframework.dao.DataAccessResourceFailureException("outbox unavailable");
+      doThrow(failure).when(invalidations).enqueue(List.of(BUYER_KEY + ":generation"));
+      assertThatThrownBy(
+              () ->
+                  cacheService.enqueueBuyerOrdersInvalidation(new BuyerOrdersChangedEvent("buyer")))
+          .isSameAs(failure);
+      reset(stringRedisTemplate, values, invalidations);
+      for (var ttl : List.of(Duration.ZERO, Duration.ofSeconds(-1))) {
+        ReflectionTestUtils.setField(cacheService, "cacheTtl", ttl);
+        assertThat(cacheService.getOrders("buyer", null, 0, 10)).isSameAs(orderPage);
+        cacheService.enqueueBuyerOrdersInvalidation(new BuyerOrdersChangedEvent("buyer"));
+      }
+      verifyNoInteractions(stringRedisTemplate, values, invalidations);
+    } finally {
+      TransactionSynchronizationManager.clearSynchronization();
+      TransactionSynchronizationManager.setActualTransactionActive(false);
     }
-    verifyNoInteractions(stringRedisTemplate, values);
   }
 
   @Test

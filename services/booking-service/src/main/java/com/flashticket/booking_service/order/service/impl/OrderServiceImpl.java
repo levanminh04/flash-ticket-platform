@@ -2152,7 +2152,12 @@ public class OrderServiceImpl implements OrderService {
         order.setCreatedAt(preparedAt);
         order.setUpdatedAt(preparedAt);
         order.setExpiresAt(preparedAt.plus(reservationHoldDuration));
-        order = orderRepository.saveAndFlush(order);
+        // QUANTITY flush order/items cùng buyer/receipt trước CAS bucket trong reserveQuantity.
+        // Giữ INSERT ngoài đoạn khóa inventory; các mode khác vẫn flush ngay như cũ.
+        order =
+            selection instanceof OrderSelection.QuantitySelection
+                ? orderRepository.save(order)
+                : orderRepository.saveAndFlush(order);
         if (preparedQuantity > Integer.MAX_VALUE)
           throw new BusinessException(ErrorCode.INVALID_SELECTION);
         if ((long) limit.getHeld() + limit.getPurchased() + preparedQuantity
