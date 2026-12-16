@@ -14,7 +14,7 @@ vi.mock("../src/pages/Organizer/OrganizerEventCreatePage", () => ({ default: () 
 vi.mock("../src/pages/Organizer/OrganizerMediaPage", () => ({ default: () => <div>Global media</div> }));
 vi.mock("../src/pages/Organizer/OrganizerTicketTypesPage", () => ({ default: () => <div>Obsolete tickets</div> }));
 vi.mock("../src/pages/Organizer/OrganizerLayoutPage", () => ({ default: () => <div>Obsolete layout</div> }));
-vi.mock("../src/pages/Organizer/OrganizerSeatMapPage", () => ({ default: () => <div>Obsolete seat map</div> }));
+vi.mock("../src/pages/Organizer/OrganizerSeatMapPage", () => ({ default: () => <div>Seat map editor</div> }));
 
 afterEach(cleanup);
 function Location() {
@@ -28,7 +28,7 @@ function mount(path: string) {
   expect(AppRoutes, "AppRoutes must expose the real route wiring").toBeTypeOf("function");
   render(<MemoryRouter initialEntries={["/previous", path]}><Location />{AppRoutes && <AppRoutes />}</MemoryRouter>);
 }
-it.each([["ticket-types", "tickets"], ["layout", "sectors"], ["seat-map", "sectors"], ["media", "media"]])("redirects %s to editor without mounting the obsolete screen", async (path, step) => {
+it.each([["ticket-types", "tickets"], ["layout", "sectors"], ["media", "media"]])("redirects %s to editor without mounting the obsolete screen", async (path, step) => {
   mount(`/organizer/events/owned-event/${path}`);
   await screen.findByText("Current editor");
   expect(screen.getByTestId("location").textContent).toBe(`/organizer/events/owned-event/edit?step=${step}`);
@@ -51,6 +51,11 @@ it.each(["media", "pricing", "tickets", "review", "unknown", ""])("preserves con
 it.each(["/organizer/events/new", "/organizer/events/owned-event/edit"])("keeps current editor at %s", async path => {
   mount(path); await screen.findByText("Current editor");
   expect(screen.getByTestId("location").textContent).toBe(path);
+});
+it("opens the seat map editor from the sectors step", async () => {
+  mount("/organizer/events/owned-event/seat-map?phase=sectors");
+  await screen.findByText("Seat map editor");
+  expect(screen.getByTestId("location").textContent).toBe("/organizer/events/owned-event/seat-map?phase=sectors");
 });
 it("keeps global media unchanged", async () => { mount("/organizer/media"); await screen.findByText("Global media"); });
 it("redirects missing eventId to the event list", async () => {

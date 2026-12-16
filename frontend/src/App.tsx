@@ -31,6 +31,7 @@ const OrganizerProfilePage = lazy(() => import("./pages/Organizer/OrganizerProfi
 const OrganizerEventsPage = lazy(() => import("./pages/Organizer/OrganizerEventsPage"));
 const OrganizerEventSeatingPage = lazy(() => import("./pages/Organizer/OrganizerEventSeatingPage"));
 const OrganizerEventCreatePage = lazy(() => import("./pages/Organizer/OrganizerEventCreatePage"));
+const OrganizerSeatMapPage = lazy(() => import("./pages/Organizer/OrganizerSeatMapPage"));
 
 import { ReactKeycloakProvider, useKeycloak } from "@react-keycloak/web";
 import keycloak from "./lib/keycloak";
@@ -150,7 +151,7 @@ export function AppRoutes() {
           <Route path="/organizer/events/:eventId/configure-seating" element={<OrganizerEventSeatingPage />} />
           <Route
             path="/organizer/events/:eventId/seat-map"
-            element={<OrganizerEventSeatingPage destinationStep="sectors" />}
+            element={<OrganizerSeatMapPage />}
           />
           <Route
             path="/organizer/profile"
