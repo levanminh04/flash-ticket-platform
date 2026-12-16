@@ -101,6 +101,12 @@ function getSeatPosition(seat: PublicSeat) {
   };
 }
 
+// Các hình con trong SeatRenderer cũng mang tên "seat-node" (trình vẽ của nhà tổ chức cần tên này)
+// nhưng không có id; chỉ nhóm ngoài cùng mang id ghế, nên phải lọc theo cả tên và id.
+function isSeatGroupNode(node: any) {
+  return node?.name?.() === "seat-node" && Boolean(node?.id?.());
+}
+
 function normalizeSeatStatus(status?: string) {
   if (status === "HELD") return "RESERVED";
   if (status === "PURCHASED") return "SOLD";
@@ -419,7 +425,7 @@ export default function BuyerSeatMapCanvas({
   const handleSeatPointerActivate = useCallback(
     (event: any) => {
       const seatNode = event.target?.findAncestor?.(
-        (node: any) => node?.name?.() === "seat-node",
+        isSeatGroupNode,
         true,
       );
       const seatId = seatNode?.id?.();
@@ -436,7 +442,7 @@ export default function BuyerSeatMapCanvas({
     const container = event.target?.getStage?.()?.container?.();
     if (!container) return;
     const seatNode = event.target?.findAncestor?.(
-      (node: any) => node?.name?.() === "seat-node",
+      isSeatGroupNode,
       true,
     );
     if (seatNode) {
