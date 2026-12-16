@@ -112,6 +112,8 @@ class BookingPurchaseClientTest {
   void discoveryModeResolvesBookingAndPreservesServiceAuthentication() {
     try {
       var config = new PaymentRuntimeConfig();
+      org.springframework.test.util.ReflectionTestUtils.setField(
+          config, "connectionRequestTimeout", java.time.Duration.ofSeconds(1));
       ReflectionTestUtils.setField(config, "bookingDiscoveryEnabled", true);
       ReflectionTestUtils.setField(config, "connectTimeout", Duration.ofSeconds(2));
       ReflectionTestUtils.setField(config, "readTimeout", Duration.ofSeconds(2));
@@ -132,7 +134,12 @@ class BookingPurchaseClientTest {
                       .apply(instance));
       var builder =
           config
-              .bookingRestClient(RestClient.builder(), authorizedClientManager, loadBalancer)
+              .bookingRestClient(
+                  RestClient.builder(),
+                  authorizedClientManager,
+                  loadBalancer,
+                  org.mockito.Mockito.mock(
+                      org.apache.hc.client5.http.impl.classic.CloseableHttpClient.class))
               .mutate();
       server = MockRestServiceServer.bindTo(builder).build();
       client = new BookingPurchaseClient(builder.build(), fixtures.codec);
@@ -163,12 +170,19 @@ class BookingPurchaseClientTest {
   void directModeUsesConfiguredUrlWithoutDiscovery() {
     try {
       var config = new PaymentRuntimeConfig();
+      org.springframework.test.util.ReflectionTestUtils.setField(
+          config, "connectionRequestTimeout", java.time.Duration.ofSeconds(1));
       ReflectionTestUtils.setField(config, "bookingBaseUrl", "https://booking.example.test");
       ReflectionTestUtils.setField(config, "connectTimeout", Duration.ofSeconds(2));
       ReflectionTestUtils.setField(config, "readTimeout", Duration.ofSeconds(2));
       var builder =
           config
-              .bookingRestClient(RestClient.builder(), authorizedClientManager, loadBalancer)
+              .bookingRestClient(
+                  RestClient.builder(),
+                  authorizedClientManager,
+                  loadBalancer,
+                  org.mockito.Mockito.mock(
+                      org.apache.hc.client5.http.impl.classic.CloseableHttpClient.class))
               .mutate();
       server = MockRestServiceServer.bindTo(builder).build();
       client = new BookingPurchaseClient(builder.build(), fixtures.codec);
@@ -194,6 +208,8 @@ class BookingPurchaseClientTest {
   void missingBookingInstanceReturnsUnavailableWithoutRetry() {
     try {
       var config = new PaymentRuntimeConfig();
+      org.springframework.test.util.ReflectionTestUtils.setField(
+          config, "connectionRequestTimeout", java.time.Duration.ofSeconds(1));
       ReflectionTestUtils.setField(config, "bookingDiscoveryEnabled", true);
       ReflectionTestUtils.setField(config, "connectTimeout", Duration.ofSeconds(2));
       ReflectionTestUtils.setField(config, "readTimeout", Duration.ofSeconds(2));
@@ -203,7 +219,12 @@ class BookingPurchaseClientTest {
           .thenThrow(new IllegalStateException("No instances available for booking-service"));
       var builder =
           config
-              .bookingRestClient(RestClient.builder(), authorizedClientManager, loadBalancer)
+              .bookingRestClient(
+                  RestClient.builder(),
+                  authorizedClientManager,
+                  loadBalancer,
+                  org.mockito.Mockito.mock(
+                      org.apache.hc.client5.http.impl.classic.CloseableHttpClient.class))
               .mutate();
       server = MockRestServiceServer.bindTo(builder).build();
       client = new BookingPurchaseClient(builder.build(), fixtures.codec);

@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<FindBugsFilter>
+  <!-- Spring chia sẻ bean cache qua constructor; controller không trả tham chiếu service ra ngoài. -->
+  <Match>
+    <Class name="com.flashticket.event_service.api.EventController"/>
+    <Method name="&lt;init&gt;"/>
+    <Field name="publicCacheService"/>
+    <Bug pattern="EI_EXPOSE_REP2"/>
+  </Match>
+</FindBugsFilter>

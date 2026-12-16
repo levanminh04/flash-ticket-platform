@@ -259,6 +259,9 @@ class PaymentFlowIntegrationTest {
         .isEqualTo(PaymentSagaState.WAITING_BOOKING);
     assertThat(charges.count()).isEqualTo(1);
     assertThat(outbox.count()).isEqualTo(1);
+    assertThat(started.attemptId().version()).isEqualTo(7);
+    assertThat(charges.findAll().getFirst().getId().version()).isEqualTo(7);
+    assertThat(outbox.findAll().getFirst().getMessageId().version()).isEqualTo(7);
     assertThat(payments.handleIPN(ipn)).contains("\"RspCode\":\"02\"");
     assertThat(charges.count()).isEqualTo(1);
     ipn.remove("vnp_SecureHash");
@@ -813,10 +816,42 @@ class PaymentFlowIntegrationTest {
             });
     var claimed = messaging.claimOutbox(Instant.now(), Instant.now().plusSeconds(10), 1).getFirst();
     messaging.markPublished(claimed.getMessageId(), claimed.getAttempts() - 1, Instant.now());
+    messaging.markPublishedBatch(
+        Map.of(claimed.getMessageId(), claimed.getAttempts() - 1, UUID.randomUUID(), 1),
+        Instant.now());
     assertThat(outbox.findById(firstClaim.getMessageId()).orElseThrow().getPublishedAt()).isNull();
     messaging.markPublished(claimed.getMessageId(), claimed.getAttempts(), Instant.now());
     assertThat(outbox.findById(firstClaim.getMessageId()).orElseThrow().getPublishedAt())
         .isNotNull();
+    var publishedAt = outbox.findById(firstClaim.getMessageId()).orElseThrow().getPublishedAt();
+    messaging.markPublishedBatch(
+        Map.of(claimed.getMessageId(), claimed.getAttempts()), Instant.now().plusSeconds(1));
+    assertThat(outbox.findById(firstClaim.getMessageId()).orElseThrow().getPublishedAt())
+        .isEqualTo(publishedAt);
+    jdbc.update(
+        "update payment_schema.tbl_outbox_messages set published_at=null,attempts=attempts+1,last_error_code='BATCH_TEST' where message_id=?",
+        claimed.getMessageId());
+    messaging.markPublishedBatch(
+        Map.of(claimed.getMessageId(), claimed.getAttempts()), Instant.now());
+    assertThat(outbox.findById(claimed.getMessageId()).orElseThrow().getPublishedAt()).isNull();
+    tx.executeWithoutResult(
+        status -> {
+          assertThat(
+                  outbox.markPublishedClaims(
+                      "[{\"id\":\""
+                          + claimed.getMessageId()
+                          + "\",\"attempts\":"
+                          + (claimed.getAttempts() + 1)
+                          + "}]",
+                      Instant.now()))
+              .isEqualTo(1);
+          status.setRollbackOnly();
+        });
+    assertThat(outbox.findById(claimed.getMessageId()).orElseThrow().getPublishedAt()).isNull();
+    messaging.markPublishedBatch(
+        Map.of(claimed.getMessageId(), claimed.getAttempts() + 1), Instant.now());
+    assertThat(outbox.findById(claimed.getMessageId()).orElseThrow().getPublishedAt()).isNotNull();
+    assertThat(outbox.findById(claimed.getMessageId()).orElseThrow().getLastErrorCode()).isNull();
     UUID unroutedId = UUID.randomUUID();
     tx.executeWithoutResult(
         status ->

@@ -4,6 +4,8 @@ import com.flashticket.event_service.api.EventViews;
 import com.flashticket.event_service.application.event.PublicEventDataChangedEvent;
 import com.flashticket.event_service.cache.CacheInvalidationOutbox;
 import com.flashticket.event_service.redis.service.RedisService;
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.math.BigDecimal;
 import java.time.Duration;
@@ -11,7 +13,11 @@ import java.time.LocalDate;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.ConcurrentHashMap;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.dao.DataAccessException;
@@ -28,6 +34,22 @@ public class EventPublicCacheService {
   private final RedisService redisService;
   private final JsonMapper jsonMapper;
   private final CacheInvalidationOutbox cacheInvalidationOutbox;
+  // Chỉ chia sẻ lần đọc DB đang chạy trong cùng generation; luôn xóa cả khi lỗi.
+  private final ConcurrentHashMap<String, CompletableFuture<Object>> inFlightPublicLoads =
+      new ConcurrentHashMap<>();
+  // Chỉ tái sử dụng DTO khi Redis vừa trả cùng JSON; không phục vụ dữ liệu L1 lúc Redis miss/lỗi.
+  // Weight gồm key, JSON và ước lượng DTO; đây không phải giới hạn RSS của JVM.
+  private final Cache<String, Map.Entry<String, Object>> decodedPublicPayloads =
+      Caffeine.newBuilder()
+          .maximumWeight(4 * 1024 * 1024)
+          .weigher(
+              (String cacheKey, Map.Entry<String, Object> payload) ->
+                  (int)
+                      Math.min(
+                          Integer.MAX_VALUE,
+                          256L + 2L * cacheKey.length() + 4L * payload.getKey().length()))
+          .expireAfterAccess(Duration.ofSeconds(30))
+          .build();
 
   @Value("${event.public-cache.enabled:true}")
   private boolean enabled;
@@ -108,6 +130,10 @@ public class EventPublicCacheService {
         String json = redisService.get(key);
         if (json != null) {
           try {
+            var decoded = decodedPublicPayloads.getIfPresent(key);
+            if (decoded != null
+                && json.equals(decoded.getKey())
+                && decoded.getValue() instanceof EventViews.Page<?> cached) return cached;
             EventViews.Page<?> cached =
                 jsonMapper.readValue(
                     json,
@@ -116,7 +142,10 @@ public class EventPublicCacheService {
                         .constructParametricType(
                             EventViews.Page.class,
                             compact ? EventViews.PublicSearchItem.class : EventViews.Public.class));
-            if (cached != null) return cached;
+            if (cached != null) {
+              decodedPublicPayloads.put(key, Map.entry(json, cached));
+              return cached;
+            }
           } catch (JacksonException exception) {
             log.warn(
                 "Event public cache report=list operation=decode errorType={}",
@@ -131,30 +160,81 @@ public class EventPublicCacheService {
             exception.getClass().getSimpleName());
       }
     }
-    // Service proxy kết thúc transaction DB trước khi SET; không catch lỗi DB/nghiệp vụ.
-    EventViews.Page<?> response =
-        eventService.listPublic(
-            q,
-            categoryId,
-            from,
-            to,
-            maxPrice,
-            venue,
-            includePast,
-            size,
-            cursor,
-            compact,
-            includeSeatMap);
-    if (key != null && response != null) {
-      try {
-        redisService.set(key, jsonMapper.writeValueAsString(response), listTtl);
-      } catch (DataAccessException | JacksonException exception) {
-        log.warn(
-            "Event public cache report=list operation=write errorType={}",
-            exception.getClass().getSimpleName());
+    String loadKey = key;
+    var load = key == null ? null : new CompletableFuture<Object>();
+    if (load != null) {
+      var pending = inFlightPublicLoads.putIfAbsent(loadKey, load);
+      if (pending != null) {
+        try {
+          return (EventViews.Page<?>) pending.join();
+        } catch (CompletionException failure) {
+          if (failure.getCause() instanceof RuntimeException sourceFailure) throw sourceFailure;
+          if (failure.getCause() instanceof Error sourceFailure) throw sourceFailure;
+          throw failure;
+        }
       }
     }
-    return response;
+    try {
+      // Request trước có thể vừa SET rồi bỏ lượt đọc đang chạy sau lần GET đầu tiên.
+      if (load != null) {
+        try {
+          String json = redisService.get(loadKey);
+          if (json != null) {
+            EventViews.Page<?> cached =
+                jsonMapper.readValue(
+                    json,
+                    jsonMapper
+                        .getTypeFactory()
+                        .constructParametricType(
+                            EventViews.Page.class,
+                            compact ? EventViews.PublicSearchItem.class : EventViews.Public.class));
+            if (cached != null) {
+              load.complete(cached);
+              return cached;
+            }
+          }
+        } catch (DataAccessException exception) {
+          key = null;
+          log.warn(
+              "Event public cache report=list operation=read errorType={}",
+              exception.getClass().getSimpleName());
+        } catch (JacksonException exception) {
+          log.warn(
+              "Event public cache report=list operation=decode errorType={}",
+              exception.getClass().getSimpleName());
+        }
+      }
+      // Service proxy kết thúc transaction DB trước khi SET; lỗi DB/nghiệp vụ giữ nguyên.
+      EventViews.Page<?> response =
+          eventService.listPublic(
+              q,
+              categoryId,
+              from,
+              to,
+              maxPrice,
+              venue,
+              includePast,
+              size,
+              cursor,
+              compact,
+              includeSeatMap);
+      if (key != null && response != null) {
+        try {
+          redisService.set(key, jsonMapper.writeValueAsString(response), listTtl);
+        } catch (DataAccessException | JacksonException exception) {
+          log.warn(
+              "Event public cache report=list operation=write errorType={}",
+              exception.getClass().getSimpleName());
+        }
+      }
+      if (load != null) load.complete(response);
+      return response;
+    } catch (RuntimeException | Error failure) {
+      if (load != null) load.completeExceptionally(failure);
+      throw failure;
+    } finally {
+      if (load != null) inFlightPublicLoads.remove(loadKey, load);
+    }
   }
 
   public EventViews.Public readPublic(UUID id) {
@@ -203,6 +283,10 @@ public class EventPublicCacheService {
         String json = redisService.get(key);
         if (json != null) {
           try {
+            var decoded = decodedPublicPayloads.getIfPresent(key);
+            if (decoded != null
+                && json.equals(decoded.getKey())
+                && decoded.getValue() instanceof EventViews.HomeDiscovery cached) return cached;
             // HomeCard bỏ field null khi serialize; chỉ reader cache này cho phép field bị lược.
             EventViews.HomeDiscovery cached =
                 jsonMapper
@@ -211,7 +295,10 @@ public class EventPublicCacheService {
                         tools.jackson.databind.DeserializationFeature
                             .FAIL_ON_MISSING_CREATOR_PROPERTIES)
                     .readValue(json);
-            if (cached != null) return cached;
+            if (cached != null) {
+              decodedPublicPayloads.put(key, Map.entry(json, cached));
+              return cached;
+            }
           } catch (JacksonException exception) {
             log.warn(
                 "Event public cache report=home operation=decode errorType={}",
@@ -226,17 +313,66 @@ public class EventPublicCacheService {
             exception.getClass().getSimpleName());
       }
     }
-    EventViews.HomeDiscovery response = eventService.homeDiscovery();
-    if (key != null && response != null) {
-      try {
-        redisService.set(key, jsonMapper.writeValueAsString(response), homeTtl);
-      } catch (DataAccessException | JacksonException exception) {
-        log.warn(
-            "Event public cache report=home operation=write errorType={}",
-            exception.getClass().getSimpleName());
+    String loadKey = key;
+    var load = key == null ? null : new CompletableFuture<Object>();
+    if (load != null) {
+      var pending = inFlightPublicLoads.putIfAbsent(loadKey, load);
+      if (pending != null) {
+        try {
+          return (EventViews.HomeDiscovery) pending.join();
+        } catch (CompletionException failure) {
+          if (failure.getCause() instanceof RuntimeException sourceFailure) throw sourceFailure;
+          if (failure.getCause() instanceof Error sourceFailure) throw sourceFailure;
+          throw failure;
+        }
       }
     }
-    return response;
+    try {
+      if (load != null) {
+        try {
+          String json = redisService.get(loadKey);
+          if (json != null) {
+            EventViews.HomeDiscovery cached =
+                jsonMapper
+                    .readerFor(EventViews.HomeDiscovery.class)
+                    .without(
+                        tools.jackson.databind.DeserializationFeature
+                            .FAIL_ON_MISSING_CREATOR_PROPERTIES)
+                    .readValue(json);
+            if (cached != null) {
+              load.complete(cached);
+              return cached;
+            }
+          }
+        } catch (DataAccessException exception) {
+          key = null;
+          log.warn(
+              "Event public cache report=home operation=read errorType={}",
+              exception.getClass().getSimpleName());
+        } catch (JacksonException exception) {
+          log.warn(
+              "Event public cache report=home operation=decode errorType={}",
+              exception.getClass().getSimpleName());
+        }
+      }
+      EventViews.HomeDiscovery response = eventService.homeDiscovery();
+      if (key != null && response != null) {
+        try {
+          redisService.set(key, jsonMapper.writeValueAsString(response), homeTtl);
+        } catch (DataAccessException | JacksonException exception) {
+          log.warn(
+              "Event public cache report=home operation=write errorType={}",
+              exception.getClass().getSimpleName());
+        }
+      }
+      if (load != null) load.complete(response);
+      return response;
+    } catch (RuntimeException | Error failure) {
+      if (load != null) load.completeExceptionally(failure);
+      throw failure;
+    } finally {
+      if (load != null) inFlightPublicLoads.remove(loadKey, load);
+    }
   }
 
   public List<EventViews.Lookup> categories() {

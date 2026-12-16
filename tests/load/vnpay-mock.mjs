@@ -27,6 +27,9 @@ if (mockOrigin.origin + '/checkout' !== mockOrigin.href || mockOrigin.protocol !
 
 const callback = new URL('/api/v1/payments/vnpay/ipn', env.K6_BASE_URL);
 const local = callback.hostname === '127.0.0.1' && callback.protocol === 'http:';
+const bindHost = env.VNPAY_MOCK_BIND_HOST || '127.0.0.1';
+if (!['127.0.0.1', '0.0.0.0'].includes(bindHost) || (bindHost === '0.0.0.0' && !local))
+  throw Error('VNPAY_MOCK_BIND_HOST_INVALID');
 if (callback.origin !== env.K6_BASE_URL || (!local && callback.protocol !== 'https:')
     || (callback.hostname === 'flashticket.sondimid.cloud' && env.K6_ENABLE_PROD_LOAD !== 'true')
     || env.K6_ENABLE_PROD_WRITES !== 'true') throw Error('VNPAY_MOCK_CALLBACK_TARGET_INVALID');
@@ -135,4 +138,4 @@ const server = createServer((request, response) => {
   response.writeHead(202).end();
   void confirmPayment(checkout, repeat).catch(() => console.error('VNPAY_MOCK_IPN_FAILED'));
 });
-server.listen(Number(mockOrigin.port), '127.0.0.1', () => console.log('VNPay mock: ' + mockOrigin.origin));
+server.listen(Number(mockOrigin.port), bindHost, () => console.log('VNPay mock: ' + mockOrigin.origin));

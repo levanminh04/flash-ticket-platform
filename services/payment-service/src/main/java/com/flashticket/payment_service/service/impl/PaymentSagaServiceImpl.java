@@ -11,6 +11,7 @@ import com.flashticket.payment_service.service.MessagingService;
 import com.flashticket.payment_service.service.PaymentSagaService;
 import com.flashticket.payment_service.service.RefundService;
 import com.flashticket.payment_service.validation.PurchaseSnapshotValidator;
+import com.github.f4b6a3.uuid.UuidCreator;
 import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
@@ -47,7 +48,7 @@ public class PaymentSagaServiceImpl implements PaymentSagaService {
     }
     var snapshot = snapshots.findById(charge.getOrderId()).orElseThrow();
     Instant now = Instant.now();
-    UUID commandId = UUID.randomUUID();
+    UUID commandId = UuidCreator.getTimeOrderedEpoch();
     paymentSagaRepository.save(
         PaymentSaga.waitingBooking(charge.getOrderId(), charge.getId(), commandId, now));
     messaging.enqueue(
@@ -99,7 +100,7 @@ public class PaymentSagaServiceImpl implements PaymentSagaService {
       applicationEventPublisher.publishEvent(
           new com.flashticket.payment_service.event.PaymentChangedEvent(
               snapshot.getOrderId(), snapshot.getEventId()));
-      UUID commandId = UUID.randomUUID();
+      UUID commandId = UuidCreator.getTimeOrderedEpoch();
       saga.setState(PaymentSagaState.WAITING_TICKETS);
       saga.setCommandId(commandId);
       messaging.enqueue(
@@ -181,7 +182,7 @@ public class PaymentSagaServiceImpl implements PaymentSagaService {
             Instant.now());
         saga.setState(PaymentSagaState.COMPENSATING);
       }
-      UUID commandId = UUID.randomUUID();
+      UUID commandId = UuidCreator.getTimeOrderedEpoch();
       saga.setCommandId(commandId);
       // Ticket success vẫn WAITING_TICKETS cho tới khi Booking commit COMPLETED.
       messaging.enqueue(
@@ -355,7 +356,7 @@ public class PaymentSagaServiceImpl implements PaymentSagaService {
                 : "booking.issuance-failed.v1";
       // Chưa gửi/đang retry transport thì không nhân thêm lệnh recovery.
       if (previousCommand.getPublishedAt() != null) {
-        UUID commandId = UUID.randomUUID();
+        UUID commandId = UuidCreator.getTimeOrderedEpoch();
         messaging.enqueue(
             new Envelope<>(
                 commandId,

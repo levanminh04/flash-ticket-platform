@@ -60,6 +60,8 @@ Mỗi lượt cần làm mới phiên buyer và kiểm tra số ghế khả dụ
 
 Chạy mock trên **cùng máy với k6**. Mock nghe 127.0.0.1 và tự gọi IPN về K6_BASE_URL. Dùng file env riêng chứa K6_BASE_URL và hai cờ tải/ghi tương ứng cùng nhóm VNPAY_MOCK_* trong .env.example. Dùng merchant mock và khóa mạnh tạo riêng cho lượt test.
 
+Nếu mock chạy trong Docker còn k6 chạy trên host, đặt `VNPAY_MOCK_BIND_HOST=0.0.0.0` trong env của mock và publish cổng Docker tại `127.0.0.1:18091:18091`. Tùy chọn này yêu cầu callback local, giữ phản hồi checkout 202 và xử lý IPN bất đồng bộ; mặc định mock vẫn chỉ nghe loopback. Không publish mock ra địa chỉ host công cộng.
+
 ~~~sh
 node tests/load/vnpay-mock.mjs /path/to/mock.env
 ~~~

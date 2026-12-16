@@ -1,5 +1,6 @@
 package com.flashticket.payment_service.entity;
 
+import com.github.f4b6a3.uuid.UuidCreator;
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
 import jakarta.persistence.FetchType;
@@ -51,7 +52,8 @@ public class Charge implements Persistable<UUID> {
   public static Charge received(
       PaymentAttempt attempt, String transactionNo, Instant chargedAt, Instant recordedAt) {
     var charge = new Charge();
-    charge.id = UUID.randomUUID();
+    // UUIDv7 giữ các bản ghi mới gần nhau trong index, không đổi định danh đã lưu.
+    charge.id = UuidCreator.getTimeOrderedEpoch();
     charge.attemptId = attempt.getId();
     charge.orderId = attempt.getOrderId();
     charge.provider = attempt.getProvider();

@@ -7,6 +7,7 @@ import com.flashticket.ticket_service.contract.TicketSagaMessages;
 import com.flashticket.ticket_service.qr.QrTokens;
 import com.flashticket.ticket_service.web.*;
 import com.flashticket.ticket_service.web.TicketViews.*;
+import com.github.f4b6a3.uuid.UuidCreator;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Timestamp;
@@ -37,6 +38,7 @@ public class TicketService implements TicketOperations {
       justification = "Shares Spring-managed infrastructure; no dependency accessor is exposed.")
   @org.springframework.beans.factory.annotation.Value("${purchase.stage-metrics-enabled:false}")
   private boolean stageMetricsEnabled;
+
   private final io.micrometer.core.instrument.MeterRegistry meterRegistry;
 
   public TicketService(
@@ -206,14 +208,21 @@ public class TicketService implements TicketOperations {
     return rows.isEmpty() ? null : rows.getFirst();
   }
 
-  private record PreparedTicket(UUID id, UUID orderItemId, int ordinal, UUID ticketTypeId,
-      UUID sectorId, UUID seatId, String displayJson, QrTokens.Sealed qr) {}
+  private record PreparedTicket(
+      UUID id,
+      UUID orderItemId,
+      int ordinal,
+      UUID ticketTypeId,
+      UUID sectorId,
+      UUID seatId,
+      String displayJson,
+      QrTokens.Sealed qr) {}
 
   private List<PreparedTicket> prepareTickets(PurchaseSnapshot purchase) {
     var prepared = new ArrayList<PreparedTicket>();
     for (var item : purchase.items()) {
       for (int ordinal = 1; ordinal <= item.quantity(); ordinal++) {
-        UUID id = UUID.randomUUID();
+        UUID id = UuidCreator.getTimeOrderedEpoch();
         Seat seat = item.seats().isEmpty() ? null : item.seats().get(ordinal - 1);
         var display = new LinkedHashMap<String, Object>();
         display.put("schemaVersion", 1);
@@ -225,13 +234,21 @@ public class TicketService implements TicketOperations {
         display.put("seatLabel", seat == null ? null : seat.seatLabel());
         display.put("rowName", seat == null ? null : seat.rowName());
         display.put("seatNumber", seat == null ? null : seat.seatNumber());
-        prepared.add(new PreparedTicket(id, item.orderItemId(), ordinal, item.ticketTypeId(),
-            item.sectorId(), seat == null ? null : seat.seatId(),
-            json.writeValueAsString(display), qr.issue(id)));
+        prepared.add(
+            new PreparedTicket(
+                id,
+                item.orderItemId(),
+                ordinal,
+                item.ticketTypeId(),
+                item.sectorId(),
+                seat == null ? null : seat.seatId(),
+                json.writeValueAsString(display),
+                qr.issue(id)));
       }
     }
     return List.copyOf(prepared);
   }
+
   public void issue(Envelope<IssueTickets> message) {
     TicketContracts.validateIssue(message);
     var command = message.data();
@@ -242,140 +259,172 @@ public class TicketService implements TicketOperations {
     String serializedPurchase = json.writeValueAsString(purchase);
     List<PreparedTicket> candidateTickets = null;
     RuntimeException candidateFailure = null;
-    var prepareSample = stageMetricsEnabled ? io.micrometer.core.instrument.Timer.start(meterRegistry) : null;
+    var prepareSample =
+        stageMetricsEnabled ? io.micrometer.core.instrument.Timer.start(meterRegistry) : null;
     try {
       // Giữ bộ đệm hữu hạn; đơn lớn tiếp tục dùng batch trong transaction.
       if (TicketContracts.ticketCount(purchase) <= 64) candidateTickets = prepareTickets(purchase);
-    } catch (com.flashticket.ticket_service.qr.QrUnavailableException | tools.jackson.core.JacksonException failure) {
+    } catch (com.flashticket.ticket_service.qr.QrUnavailableException
+        | tools.jackson.core.JacksonException failure) {
       candidateFailure = failure;
     } finally {
-      if (prepareSample != null) prepareSample.stop(io.micrometer.core.instrument.Timer.builder("purchase.stage.duration")
-          .tag("service", "ticket").tag("stage", "issuance_prepare").tag("outcome", "complete").register(meterRegistry));
+      if (prepareSample != null)
+        prepareSample.stop(
+            io.micrometer.core.instrument.Timer.builder("purchase.stage.duration")
+                .tag("service", "ticket")
+                .tag("stage", "issuance_prepare")
+                .tag("outcome", "complete")
+                .register(meterRegistry));
     }
     final List<PreparedTicket> preparedTickets = candidateTickets;
     final RuntimeException preparationFailure = candidateFailure;
-    var issuanceSample = stageMetricsEnabled ? io.micrometer.core.instrument.Timer.start(meterRegistry) : null;
-    if (stageMetricsEnabled) meterRegistry.summary("purchase.ticket.issuance.requested_count").record(TicketContracts.ticketCount(purchase));
+    var issuanceSample =
+        stageMetricsEnabled ? io.micrometer.core.instrument.Timer.start(meterRegistry) : null;
+    if (stageMetricsEnabled)
+      meterRegistry
+          .summary("purchase.ticket.issuance.requested_count")
+          .record(TicketContracts.ticketCount(purchase));
     try {
-    tx(
-        () -> {
-          Access access = event(purchase.eventId(), false);
-          if (access == null) throw new TicketProblem(503, "ACCESS_CONFIGURATION_PENDING");
-          serialize("issuance:" + command.orderId());
-          if (duplicate("ticket.issuance", message, envelopeHash)) return null;
-          Issuance issuance = issuance(command.orderId(), true);
-          if (issuance != null && !issuance.hash().equals(inputHash))
-            throw conflict("ISSUANCE_INPUT_CONFLICT");
-          if (issuance == null) {
-            UUID id = UUID.randomUUID();
-            jdbc.update(
-                "INSERT INTO ticket_schema.tbl_issuances(id,order_id,event_id,buyer_subject,payment_confirmation_id,customer_email,purchase_snapshot,input_hash,expected_ticket_count,state) VALUES(?,?,?,?,?,?,?::jsonb,?,?,'PENDING')",
-                id,
-                command.orderId(),
-                purchase.eventId(),
-                purchase.buyerSubject(),
-                command.orderId().toString(),
-                purchase.customerEmail(),
-                serializedPurchase,
-                inputHash,
-                TicketContracts.ticketCount(purchase));
-            // Các field đã INSERT tường minh; không đọc/decode lại row vừa tạo trong cùng TX.
-            issuance =
-                new Issuance(
-                    id,
-                    command.orderId(),
-                    purchase.eventId(),
-                    purchase.buyerSubject(),
-                    purchase.customerEmail(),
-                    "PENDING",
-                    inputHash,
-                    TicketContracts.ticketCount(purchase),
-                    purchase);
-          }
-          IssuanceResult result;
-          if (issuance.state().equals("PENDING")) {
-            if (access.state().equals("CANCELLED")) {
+      tx(
+          () -> {
+            Access access = event(purchase.eventId(), false);
+            if (access == null) throw new TicketProblem(503, "ACCESS_CONFIGURATION_PENDING");
+            serialize("issuance:" + command.orderId());
+            if (duplicate("ticket.issuance", message, envelopeHash)) return null;
+            Issuance issuance = issuance(command.orderId(), true);
+            if (issuance != null && !issuance.hash().equals(inputHash))
+              throw conflict("ISSUANCE_INPUT_CONFLICT");
+            if (issuance == null) {
+              UUID id = UuidCreator.getTimeOrderedEpoch();
               jdbc.update(
-                  "UPDATE ticket_schema.tbl_issuances SET state='FAILED',failed_at=clock_timestamp(),failure_code='EVENT_CANCELLED',row_version=row_version+1 WHERE id=? AND state='PENDING'",
-                  issuance.id());
-              result =
-                  new IssuanceResult(
+                  "INSERT INTO ticket_schema.tbl_issuances(id,order_id,event_id,buyer_subject,payment_confirmation_id,customer_email,purchase_snapshot,input_hash,expected_ticket_count,state) VALUES(?,?,?,?,?,?,?::jsonb,?,?,'PENDING')",
+                  id,
+                  command.orderId(),
+                  purchase.eventId(),
+                  purchase.buyerSubject(),
+                  command.orderId().toString(),
+                  purchase.customerEmail(),
+                  serializedPurchase,
+                  inputHash,
+                  TicketContracts.ticketCount(purchase));
+              // Các field đã INSERT tường minh; không đọc/decode lại row vừa tạo trong cùng TX.
+              issuance =
+                  new Issuance(
+                      id,
                       command.orderId(),
-                      command.chargeId(),
-                      issuance.id(),
-                      "FAILED",
-                      0,
-                      "EVENT_CANCELLED");
-            } else {
-              // All ticket inserts, completion, notification job, inbox and result outbox commit
-              // together. Chunking only changes JDBC round trips, not the transaction boundary.
-              String ticketInsertSql =
-                  "INSERT INTO ticket_schema.tbl_tickets(id,issuance_id,event_id,order_item_id,ordinal,holder_subject,ticket_type_id,sector_id,seat_id,display_snapshot,state,qr_token_ciphertext,qr_key_version,qr_token_hash) VALUES(?,?,?,?,?,?,?,?,?,?::jsonb,'VALID',?,?,?)";
-              int[] ticketInsertTypes = {
-                java.sql.Types.OTHER,
-                java.sql.Types.OTHER,
-                java.sql.Types.OTHER,
-                java.sql.Types.OTHER,
-                java.sql.Types.INTEGER,
-                java.sql.Types.VARCHAR,
-                java.sql.Types.OTHER,
-                java.sql.Types.OTHER,
-                java.sql.Types.OTHER,
-                java.sql.Types.VARCHAR,
-                java.sql.Types.BINARY,
-                java.sql.Types.VARCHAR,
-                java.sql.Types.VARCHAR
-              };
-              if (preparationFailure != null) throw preparationFailure;
-              int preparedIndex = 0;
-              var ticketBatch = new ArrayList<Object[]>(64);
-              for (var item : purchase.items())
-                for (int ordinal = 1; ordinal <= item.quantity(); ordinal++) {
-                  PreparedTicket prepared = preparedTickets == null ? null : preparedTickets.get(preparedIndex++);
-                  UUID id = prepared == null ? UUID.randomUUID() : prepared.id();
-                  var sealed = prepared == null ? qr.issue(id) : prepared.qr();
-                  Seat seat = item.seats().isEmpty() ? null : item.seats().get(ordinal - 1);
-                  var display = new LinkedHashMap<String, Object>();
-                  display.put("schemaVersion", 1);
-                  display.put("eventTitle", purchase.eventTitle());
-                  display.put("eventStartsAt", purchase.eventStartsAt());
-                  display.put("eventEndsAt", purchase.eventEndsAt());
-                  display.put("venueName", purchase.venueName());
-                  display.put("ticketTypeName", item.ticketTypeName());
-                  display.put("seatLabel", seat == null ? null : seat.seatLabel());
-                  display.put("rowName", seat == null ? null : seat.rowName());
-                  display.put("seatNumber", seat == null ? null : seat.seatNumber());
-                  ticketBatch.add(
-                      new Object[] {
-                        id,
+                      purchase.eventId(),
+                      purchase.buyerSubject(),
+                      purchase.customerEmail(),
+                      "PENDING",
+                      inputHash,
+                      TicketContracts.ticketCount(purchase),
+                      purchase);
+            }
+            IssuanceResult result;
+            if (issuance.state().equals("PENDING")) {
+              if (access.state().equals("CANCELLED")) {
+                jdbc.update(
+                    "UPDATE ticket_schema.tbl_issuances SET state='FAILED',failed_at=clock_timestamp(),failure_code='EVENT_CANCELLED',row_version=row_version+1 WHERE id=? AND state='PENDING'",
+                    issuance.id());
+                result =
+                    new IssuanceResult(
+                        command.orderId(),
+                        command.chargeId(),
                         issuance.id(),
-                        purchase.eventId(),
-                        item.orderItemId(),
-                        ordinal,
-                        purchase.buyerSubject(),
-                        item.ticketTypeId(),
-                        item.sectorId(),
-                        seat == null ? null : seat.seatId(),
-                        prepared == null ? json.writeValueAsString(display) : prepared.displayJson(),
-                        sealed.ciphertext(),
-                        sealed.keyVersion(),
-                        sealed.hash()
-                      });
-                  if (ticketBatch.size() == 64) {
-                    if (stageMetricsEnabled) meterRegistry.counter("purchase.ticket.issuance.insert_batches").increment();
-                    jdbc.batchUpdate(ticketInsertSql, ticketBatch, ticketInsertTypes);
-                    ticketBatch.clear();
+                        "FAILED",
+                        0,
+                        "EVENT_CANCELLED");
+              } else {
+                // All ticket inserts, completion, notification job, inbox and result outbox commit
+                // together. Chunking only changes JDBC round trips, not the transaction boundary.
+                String ticketInsertSql =
+                    "INSERT INTO ticket_schema.tbl_tickets(id,issuance_id,event_id,order_item_id,ordinal,holder_subject,ticket_type_id,sector_id,seat_id,display_snapshot,state,qr_token_ciphertext,qr_key_version,qr_token_hash) VALUES(?,?,?,?,?,?,?,?,?,?::jsonb,'VALID',?,?,?)";
+                int[] ticketInsertTypes = {
+                  java.sql.Types.OTHER,
+                  java.sql.Types.OTHER,
+                  java.sql.Types.OTHER,
+                  java.sql.Types.OTHER,
+                  java.sql.Types.INTEGER,
+                  java.sql.Types.VARCHAR,
+                  java.sql.Types.OTHER,
+                  java.sql.Types.OTHER,
+                  java.sql.Types.OTHER,
+                  java.sql.Types.VARCHAR,
+                  java.sql.Types.BINARY,
+                  java.sql.Types.VARCHAR,
+                  java.sql.Types.VARCHAR
+                };
+                if (preparationFailure != null) throw preparationFailure;
+                int preparedIndex = 0;
+                var ticketBatch = new ArrayList<Object[]>(64);
+                for (var item : purchase.items())
+                  for (int ordinal = 1; ordinal <= item.quantity(); ordinal++) {
+                    PreparedTicket prepared =
+                        preparedTickets == null ? null : preparedTickets.get(preparedIndex++);
+                    UUID id = prepared == null ? UuidCreator.getTimeOrderedEpoch() : prepared.id();
+                    var sealed = prepared == null ? qr.issue(id) : prepared.qr();
+                    Seat seat = item.seats().isEmpty() ? null : item.seats().get(ordinal - 1);
+                    var display = new LinkedHashMap<String, Object>();
+                    display.put("schemaVersion", 1);
+                    display.put("eventTitle", purchase.eventTitle());
+                    display.put("eventStartsAt", purchase.eventStartsAt());
+                    display.put("eventEndsAt", purchase.eventEndsAt());
+                    display.put("venueName", purchase.venueName());
+                    display.put("ticketTypeName", item.ticketTypeName());
+                    display.put("seatLabel", seat == null ? null : seat.seatLabel());
+                    display.put("rowName", seat == null ? null : seat.rowName());
+                    display.put("seatNumber", seat == null ? null : seat.seatNumber());
+                    ticketBatch.add(
+                        new Object[] {
+                          id,
+                          issuance.id(),
+                          purchase.eventId(),
+                          item.orderItemId(),
+                          ordinal,
+                          purchase.buyerSubject(),
+                          item.ticketTypeId(),
+                          item.sectorId(),
+                          seat == null ? null : seat.seatId(),
+                          prepared == null
+                              ? json.writeValueAsString(display)
+                              : prepared.displayJson(),
+                          sealed.ciphertext(),
+                          sealed.keyVersion(),
+                          sealed.hash()
+                        });
+                    if (ticketBatch.size() == 64) {
+                      if (stageMetricsEnabled)
+                        meterRegistry
+                            .counter("purchase.ticket.issuance.insert_batches")
+                            .increment();
+                      jdbc.batchUpdate(ticketInsertSql, ticketBatch, ticketInsertTypes);
+                      ticketBatch.clear();
+                    }
                   }
+                if (!ticketBatch.isEmpty()) {
+                  if (stageMetricsEnabled)
+                    meterRegistry.counter("purchase.ticket.issuance.insert_batches").increment();
+                  jdbc.batchUpdate(ticketInsertSql, ticketBatch, ticketInsertTypes);
                 }
-              if (!ticketBatch.isEmpty()) {
-                if (stageMetricsEnabled) meterRegistry.counter("purchase.ticket.issuance.insert_batches").increment();
-                jdbc.batchUpdate(ticketInsertSql, ticketBatch, ticketInsertTypes);
+                verifyCounts(issuance);
+                jdbc.update(
+                    "UPDATE ticket_schema.tbl_issuances SET state='COMPLETED',completed_at=clock_timestamp(),row_version=row_version+1 WHERE id=? AND state='PENDING'",
+                    issuance.id());
+                delivery(issuance, "SYSTEM", issuance.id(), "AUTO:" + issuance.id());
+                result =
+                    new IssuanceResult(
+                        command.orderId(),
+                        command.chargeId(),
+                        issuance.id(),
+                        "COMPLETED",
+                        issuance.count(),
+                        null);
               }
+              // Listener chỉ đổi generation sau khi toàn bộ issuance/inbox/outbox commit.
+              applicationEventPublisher.publishEvent(
+                  new BuyerTicketsChangedEvent(issuance.buyer()));
+            } else if (issuance.state().equals("COMPLETED")) {
               verifyCounts(issuance);
-              jdbc.update(
-                  "UPDATE ticket_schema.tbl_issuances SET state='COMPLETED',completed_at=clock_timestamp(),row_version=row_version+1 WHERE id=? AND state='PENDING'",
-                  issuance.id());
-              delivery(issuance, "SYSTEM", issuance.id(), "AUTO:" + issuance.id());
               result =
                   new IssuanceResult(
                       command.orderId(),
@@ -384,35 +433,28 @@ public class TicketService implements TicketOperations {
                       "COMPLETED",
                       issuance.count(),
                       null);
+            } else {
+              String code =
+                  jdbc.queryForObject(
+                      "SELECT failure_code FROM ticket_schema.tbl_issuances WHERE id=?",
+                      String.class,
+                      issuance.id());
+              result =
+                  new IssuanceResult(
+                      command.orderId(), command.chargeId(), issuance.id(), "FAILED", 0, code);
             }
-            // Listener chỉ đổi generation sau khi toàn bộ issuance/inbox/outbox commit.
-            applicationEventPublisher.publishEvent(new BuyerTicketsChangedEvent(issuance.buyer()));
-          } else if (issuance.state().equals("COMPLETED")) {
-            verifyCounts(issuance);
-            result =
-                new IssuanceResult(
-                    command.orderId(),
-                    command.chargeId(),
-                    issuance.id(),
-                    "COMPLETED",
-                    issuance.count(),
-                    null);
-          } else {
-            String code =
-                jdbc.queryForObject(
-                    "SELECT failure_code FROM ticket_schema.tbl_issuances WHERE id=?",
-                    String.class,
-                    issuance.id());
-            result =
-                new IssuanceResult(
-                    command.orderId(), command.chargeId(), issuance.id(), "FAILED", 0, code);
-          }
-          appendResult(message, result);
-          inbox("ticket.issuance", message, result, envelopeHash);
-          return null;
-        });
+            appendResult(message, result);
+            inbox("ticket.issuance", message, result, envelopeHash);
+            return null;
+          });
     } finally {
-      if (issuanceSample != null) issuanceSample.stop(io.micrometer.core.instrument.Timer.builder("purchase.stage.duration").tag("service", "ticket").tag("stage", "issuance_transaction").tag("outcome", "complete").register(meterRegistry));
+      if (issuanceSample != null)
+        issuanceSample.stop(
+            io.micrometer.core.instrument.Timer.builder("purchase.stage.duration")
+                .tag("service", "ticket")
+                .tag("stage", "issuance_transaction")
+                .tag("outcome", "complete")
+                .register(meterRegistry));
     }
   }
 
@@ -443,7 +485,7 @@ public class TicketService implements TicketOperations {
   private void appendResult(Envelope<IssueTickets> input, IssuanceResult result) {
     jdbc.update(
         "INSERT INTO ticket_schema.tbl_outbox_messages(message_id,aggregate_id,aggregate_version,message_type,schema_version,payload,occurred_at,correlation_id,causation_id,traceparent) VALUES(?,?,?,?,1,?::jsonb,clock_timestamp(),?,?,?)",
-        UUID.randomUUID(),
+        UuidCreator.getTimeOrderedEpoch(),
         input.data().orderId(),
         TicketContracts.version(input.data().purchase().sourceOrderVersion()),
         saga.messageType(result.state()),
@@ -780,10 +822,12 @@ public class TicketService implements TicketOperations {
     return tx(
         () -> {
           // Chưa có sự kiện hủy thì không quét toàn bộ vé VALID; lần polling sau đọc lại.
-          if (!Boolean.TRUE.equals(jdbc.queryForObject(
-              "SELECT EXISTS (SELECT 1 FROM ticket_schema.tbl_event_access_snapshots WHERE event_status='CANCELLED')",
-              Boolean.class))) return 0;
-          // Lấy sự kiện hủy trước, giới hạn từng event => không quét cả kho khi không còn vé cần hủy.
+          if (!Boolean.TRUE.equals(
+              jdbc.queryForObject(
+                  "SELECT EXISTS (SELECT 1 FROM ticket_schema.tbl_event_access_snapshots WHERE event_status='CANCELLED')",
+                  Boolean.class))) return 0;
+          // Lấy sự kiện hủy trước, giới hạn từng event => không quét cả kho khi không còn vé cần
+          // hủy.
           var changedHolders =
               jdbc.query(
                   """

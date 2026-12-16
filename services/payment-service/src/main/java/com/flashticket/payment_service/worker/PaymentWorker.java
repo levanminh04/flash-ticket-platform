@@ -63,6 +63,7 @@ public class PaymentWorker {
 
   @Value("${payment.outbox.max-waves:4}")
   private int maxWaves;
+
   @Value("${payment.outbox.drain-budget:PT0.1S}")
   private Duration drainBudget;
 
@@ -75,7 +76,8 @@ public class PaymentWorker {
   public void publishOutbox() {
     long drainStarted = System.nanoTime();
     for (int wave = 0; wave < maxWaves; wave++) {
-      if (Thread.currentThread().isInterrupted() || (wave > 0 && System.nanoTime() - drainStarted >= drainBudget.toNanos())) break;
+      if (Thread.currentThread().isInterrupted()
+          || (wave > 0 && System.nanoTime() - drainStarted >= drainBudget.toNanos())) break;
       if (!publishOutboxWave()) break;
     }
   }
@@ -84,7 +86,7 @@ public class PaymentWorker {
     boolean waveFailed = false;
     if (outboxPublishBatchSize < 1
         || waveSize < 1
-        || waveSize > 32
+        || waveSize > 100
         || lease == null
         || lease.isNegative()
         || lease.isZero()
@@ -102,14 +104,14 @@ public class PaymentWorker {
     long leaseNanos = lease.toNanos();
     long timeoutNanos = confirmTimeout.toNanos();
     Instant now = Instant.now();
-    // Một claim TX commit trước mọi send; không drain nhiều wave trong một invocation.
+    // Mỗi wave commit claim trước broker I/O; giới hạn claim/finalize vẫn là 100 message.
     java.util.List<com.flashticket.payment_service.entity.OutboxMessage> claimedMessages;
     try {
       claimedMessages =
           messaging.claimOutbox(
               now, now.plus(lease), Math.min(100, Math.min(outboxPublishBatchSize, waveSize)));
     } catch (RuntimeException databaseFailure) {
-        waveFailed = true;
+      waveFailed = true;
       emptyPollStep = -1;
       nextPollAtNanos = System.nanoTime() + outboxErrorCooldown.toNanos();
       throw databaseFailure;
@@ -215,7 +217,8 @@ public class PaymentWorker {
       }
     }
 
-    return !waveFailed && acknowledgedAttempts.size() == claimedMessages.size()
+    return !waveFailed
+        && acknowledgedAttempts.size() == claimedMessages.size()
         && claimedMessages.size() == Math.min(100, Math.min(outboxPublishBatchSize, waveSize));
   }
 

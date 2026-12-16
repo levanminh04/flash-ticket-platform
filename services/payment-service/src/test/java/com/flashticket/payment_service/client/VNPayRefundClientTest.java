@@ -74,6 +74,8 @@ class VNPayRefundClientTest {
   void productionVnpayClientDoesNotUseBookingDiscoveryOrBearerToken() {
     var config = new PaymentRuntimeConfig();
     org.springframework.test.util.ReflectionTestUtils.setField(
+        config, "connectionRequestTimeout", java.time.Duration.ofSeconds(1));
+    org.springframework.test.util.ReflectionTestUtils.setField(
         config, "bookingDiscoveryEnabled", true);
     org.springframework.test.util.ReflectionTestUtils.setField(
         config, "connectTimeout", java.time.Duration.ofSeconds(2));
@@ -86,7 +88,12 @@ class VNPayRefundClientTest {
     org.springframework.test.util.ReflectionTestUtils.setField(
         config, "vnpayReadTimeout", java.time.Duration.ofSeconds(2));
     var sharedBuilder = RestClient.builder();
-    config.bookingRestClient(sharedBuilder, authorizedClientManager, loadBalancer);
+    config.bookingRestClient(
+        sharedBuilder,
+        authorizedClientManager,
+        loadBalancer,
+        org.mockito.Mockito.mock(
+            org.apache.hc.client5.http.impl.classic.CloseableHttpClient.class));
     var builder = config.vnpayRestClient(sharedBuilder).mutate();
     var probeServer = MockRestServiceServer.bindTo(builder).build();
     probeServer

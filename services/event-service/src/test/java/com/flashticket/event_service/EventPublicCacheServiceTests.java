@@ -16,6 +16,8 @@ import java.math.BigDecimal;
 import java.time.Duration;
 import java.time.LocalDate;
 import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
@@ -37,7 +39,7 @@ class EventPublicCacheServiceTests {
   void setUp() {
     events = mock(EventService.class);
     redis = mock(RedisService.class);
-    store = new HashMap<>();
+    store = new ConcurrentHashMap<>();
     new ApplicationContextRunner()
         .withConfiguration(AutoConfigurations.of(JacksonAutoConfiguration.class))
         .withUserConfiguration(EventJsonConfig.class)
@@ -92,7 +94,7 @@ class EventPublicCacheServiceTests {
     doReturn(new EventViews.Page<>(List.of(compact), "next"))
         .when(events)
         .listPublic(null, null, null, null, null, null, false, 20, null, true, true);
-    for (int attempt = 0; attempt < 2; attempt++) {
+    for (int attempt = 0; attempt < 3; attempt++) {
       assertThat(cache.readPublic(id)).isEqualTo(detail);
       assertThat(cache.homeDiscovery()).isEqualTo(home);
       assertThat(cache.categories()).isEqualTo(categories);
@@ -212,21 +214,98 @@ class EventPublicCacheServiceTests {
 
   @Test
   void keepsSlowReadersInTheirOriginalGeneration() {
-    store.put("fixture:event:generation", "old");
-    var response = HomeDiscoveryTests.sampleDiscovery(1);
-    when(events.homeDiscovery())
-        .thenAnswer(
+    for (String endpoint : List.of("home", "list")) {
+      for (boolean sourceFails : List.of(false, true)) {
+        store.clear();
+        clearInvocations(events);
+        store.put("fixture:event:generation", "old");
+        Object response =
+            endpoint.equals("home")
+                ? HomeDiscoveryTests.sampleDiscovery(1)
+                : new EventViews.Page<>(List.of(), null);
+        var sourceFailure = EventProblem.missing();
+        var ownerAtDatabase = new CountDownLatch(1);
+        var releaseOwner = new CountDownLatch(1);
+        var readersMissed = new CountDownLatch(2);
+        var readerThreads = ConcurrentHashMap.<Long>newKeySet();
+        var sourceCalls = new AtomicInteger();
+        doAnswer(
+                i -> {
+                  String key = i.getArgument(0);
+                  String cached = store.get(key);
+                  if (cached == null
+                      && key.startsWith("fixture:event:data:old:")
+                      && readerThreads.add(Thread.currentThread().threadId()))
+                    readersMissed.countDown();
+                  return cached;
+                })
+            .when(redis)
+            .get(anyString());
+        org.mockito.stubbing.Answer<Object> load =
             i -> {
-              // Worker đổi namespace trong lúc reader đang đọc DB.
-              store.put("fixture:event:generation", UUID.randomUUID().toString());
+              if (sourceCalls.incrementAndGet() == 1) {
+                ownerAtDatabase.countDown();
+                assertThat(releaseOwner.await(10, TimeUnit.SECONDS)).isTrue();
+              }
+              if (sourceFails) throw sourceFailure;
               return response;
-            });
-    assertThat(cache.homeDiscovery()).isEqualTo(response);
-    assertThat(store).containsKey("fixture:event:data:old:home");
-    assertThat(store.get("fixture:event:generation")).isNotEqualTo("old");
-    when(events.homeDiscovery()).thenReturn(response);
-    cache.homeDiscovery();
-    verify(events, times(2)).homeDiscovery();
+            };
+        Callable<Object> read;
+        if (endpoint.equals("home")) {
+          doAnswer(load).when(events).homeDiscovery();
+          read = cache::homeDiscovery;
+        } else {
+          doAnswer(load)
+              .when(events)
+              .listPublic(null, null, null, null, null, null, false, 20, null, false, true);
+          read =
+              () ->
+                  cache.listPublic(
+                      null, null, null, null, null, null, false, 20, null, false, true);
+        }
+        var executor = Executors.newFixedThreadPool(2);
+        try {
+          var owner = executor.submit(read);
+          assertThat(ownerAtDatabase.await(10, TimeUnit.SECONDS)).isTrue();
+          var waiter = executor.submit(read);
+          assertThat(readersMissed.await(10, TimeUnit.SECONDS)).isTrue();
+          // Request thứ hai phải chờ cùng lần đọc, không chạy một query mới trước owner.
+          assertThatThrownBy(() -> waiter.get(100, TimeUnit.MILLISECONDS))
+              .isInstanceOf(TimeoutException.class);
+          store.put("fixture:event:generation", "new");
+          releaseOwner.countDown();
+          for (var future : List.of(owner, waiter)) {
+            if (sourceFails) {
+              var failure = catchThrowable(() -> future.get(10, TimeUnit.SECONDS));
+              assertThat(failure).isInstanceOf(ExecutionException.class);
+              assertThat(failure.getCause()).isSameAs(sourceFailure);
+            } else assertThat(future.get(10, TimeUnit.SECONDS)).isSameAs(response);
+          }
+          assertThat(sourceCalls).hasValue(1);
+          assertThat(store.keySet()).noneMatch(key -> key.startsWith("fixture:event:data:new:"));
+          if (sourceFails)
+            assertThat(store.keySet()).noneMatch(key -> key.startsWith("fixture:event:data:old:"));
+          else
+            assertThat(store.keySet()).anyMatch(key -> key.startsWith("fixture:event:data:old:"));
+          // Lỗi hoặc token cũ không được giữ thành cache cho request mới.
+          if (endpoint.equals("home")) doReturn(response).when(events).homeDiscovery();
+          else
+            doReturn(response)
+                .when(events)
+                .listPublic(null, null, null, null, null, null, false, 20, null, false, true);
+          assertThat(read.call()).isSameAs(response);
+          if (endpoint.equals("home")) verify(events, times(2)).homeDiscovery();
+          else
+            verify(events, times(2))
+                .listPublic(null, null, null, null, null, null, false, 20, null, false, true);
+        } catch (Exception failure) {
+          throw new AssertionError(failure);
+        } finally {
+          releaseOwner.countDown();
+          executor.shutdownNow();
+        }
+      }
+    }
   }
 
   @Test
@@ -258,6 +337,16 @@ class EventPublicCacheServiceTests {
     var response = HomeDiscoveryTests.sampleDiscovery(1);
     when(events.homeDiscovery()).thenReturn(response);
     store.put("fixture:event:generation", "token");
+    assertThat(cache.homeDiscovery()).isEqualTo(response);
+    assertThat(cache.homeDiscovery()).isEqualTo(response);
+    assertThat(cache.homeDiscovery()).isEqualTo(response);
+    // Redis đổi JSON trong cùng generation => không được trả DTO đã giải mã trước đó.
+    var replacement = HomeDiscoveryTests.sampleDiscovery(2);
+    store.put("fixture:event:data:token:home", json.writeValueAsString(replacement));
+    assertThat(cache.homeDiscovery()).isEqualTo(replacement);
+    // Redis miss/corrupt/lỗi vẫn phải đi DB, kể cả DTO replacement còn trong L1.
+    store.remove("fixture:event:data:token:home");
+    assertThat(cache.homeDiscovery()).isEqualTo(response);
     for (String invalidJson : List.of("{broken", "null", "{}")) {
       store.put("fixture:event:data:token:home", invalidJson);
       assertThat(cache.homeDiscovery()).isEqualTo(response);

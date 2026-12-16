@@ -125,6 +125,59 @@ class GatewayHttpTests {
               UUID.fromString(value);
               assertNotEquals(ORDER_ID, value);
             });
+
+    var cachedExchange =
+        org.springframework.mock.web.server.MockServerWebExchange.from(
+            org.springframework.mock.http.server.reactive.MockServerHttpRequest.get(
+                    "/api/v1/events")
+                .header(CORRELATION, ORDER_ID)
+                .build());
+    cachedExchange
+        .getAttributes()
+        .put(
+            org.springframework.cloud.gateway.filter.factory.cache
+                .LocalResponseCacheGatewayFilterFactory.LOCAL_RESPONSE_CACHE_FILTER_APPLIED,
+            true);
+    String cachedRequestId = UUID.randomUUID().toString();
+    new com.flashticket.api_gateway.web.CorrelationIdFilter()
+        .filter(
+            cachedExchange,
+            downstream -> {
+              downstream.getResponse().getHeaders().set(CORRELATION, UUID.randomUUID().toString());
+              downstream.getResponse().getHeaders().set(REQUEST, cachedRequestId);
+              return downstream.getResponse().setComplete();
+            })
+        .block();
+    assertEquals(ORDER_ID, cachedExchange.getResponse().getHeaders().getFirst(CORRELATION));
+    String freshRequestId = cachedExchange.getResponse().getHeaders().getFirst(REQUEST);
+    UUID.fromString(freshRequestId);
+    assertNotEquals(cachedRequestId, freshRequestId);
+
+    var upstreamExchange =
+        org.springframework.mock.web.server.MockServerWebExchange.from(
+            org.springframework.mock.http.server.reactive.MockServerHttpRequest.get(
+                    "/api/v1/events")
+                .build());
+    upstreamExchange.getAttributes().putAll(cachedExchange.getAttributes());
+    upstreamExchange
+        .getAttributes()
+        .put(
+            org.springframework.cloud.gateway.support.ServerWebExchangeUtils.CLIENT_RESPONSE_ATTR,
+            new Object());
+    String upstreamCorrelation = UUID.randomUUID().toString();
+    new com.flashticket.api_gateway.web.CorrelationIdFilter()
+        .filter(
+            upstreamExchange,
+            downstream -> {
+              downstream.getResponse().setStatusCode(org.springframework.http.HttpStatus.NOT_FOUND);
+              downstream.getResponse().getHeaders().set(CORRELATION, upstreamCorrelation);
+              downstream.getResponse().getHeaders().set(REQUEST, cachedRequestId);
+              return downstream.getResponse().setComplete();
+            })
+        .block();
+    assertEquals(
+        upstreamCorrelation, upstreamExchange.getResponse().getHeaders().getFirst(CORRELATION));
+    assertEquals(cachedRequestId, upstreamExchange.getResponse().getHeaders().getFirst(REQUEST));
   }
 
   @Test

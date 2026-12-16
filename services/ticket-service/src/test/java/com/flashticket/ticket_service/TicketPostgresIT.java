@@ -103,6 +103,7 @@ class TicketPostgresIT {
     Files.writeString(
         ring, "{\"keys\":{\"v1\":\"" + Base64.getEncoder().encodeToString(new byte[32]) + "\"}}");
     tokens = new QrTokens(new FileSystemResource(ring), "v1");
+    tokens.loadKeyRing();
     applicationEventPublisher =
         org.mockito.Mockito.mock(org.springframework.context.ApplicationEventPublisher.class);
     service =
@@ -210,6 +211,24 @@ class TicketPostgresIT {
   void issuancePublishesBuyerInvalidationOnlyForChangedState() throws Exception {
     var command = issue();
     service.issue(command);
+    var issued = service.listTickets(order, buyer);
+    assertThat(issued.tickets()).hasSize(2);
+    assertThat(issued.tickets())
+        .allSatisfy(ticket -> assertThat(ticket.ticketId().version()).isEqualTo(7));
+    assertThat(
+            jdbc.queryForObject(
+                    "SELECT id FROM ticket_schema.tbl_issuances WHERE order_id=?",
+                    UUID.class,
+                    order)
+                .version())
+        .isEqualTo(7);
+    assertThat(
+            jdbc.queryForObject(
+                    "SELECT message_id FROM ticket_schema.tbl_outbox_messages WHERE aggregate_id=?",
+                    UUID.class,
+                    order)
+                .version())
+        .isEqualTo(7);
     var changed =
         org.mockito.ArgumentCaptor.forClass(
             com.flashticket.ticket_service.application.event.BuyerTicketsChangedEvent.class);
@@ -336,6 +355,8 @@ class TicketPostgresIT {
   void missingKeysRollbackAllTicketsAndAllowRetry() throws Exception {
     var command = issue();
     Files.delete(temp.resolve("ring.json"));
+    // Giả lập pod thiếu key; xóa file không xóa key đã nạp trong RAM của pod cũ.
+    org.springframework.test.util.ReflectionTestUtils.setField(tokens, "keyRing", Map.of());
     assertThatThrownBy(() -> service.issue(command))
         .isInstanceOf(com.flashticket.ticket_service.qr.QrUnavailableException.class);
     assertThat(
@@ -344,6 +365,7 @@ class TicketPostgresIT {
     Files.writeString(
         temp.resolve("ring.json"),
         "{\"keys\":{\"v1\":\"" + Base64.getEncoder().encodeToString(new byte[32]) + "\"}}");
+    tokens.loadKeyRing();
     service.issue(command);
     assertThat(service.listTickets(order, buyer).tickets()).hasSize(2);
   }
@@ -457,6 +479,7 @@ class TicketPostgresIT {
     var tokens =
         org.mockito.Mockito.spy(
             new QrTokens(new FileSystemResource(temp.resolve("ring.json")), "v1"));
+    tokens.loadKeyRing();
     var calls = new java.util.concurrent.atomic.AtomicInteger();
     org.mockito.Mockito.doAnswer(
             call -> {
@@ -1339,7 +1362,7 @@ class TicketPostgresIT {
                     invocation.getMethod().getName().equals("queryForList")
                         && invocation.getArgument(0).toString().contains("GROUP BY order_item_id"))
             .count();
-    assertThat(groupedReads).isEqualTo(1);
+    assertThat(groupedReads).isZero();
     watchedService.issue(
         new Envelope<>(
             UUID.randomUUID(),
@@ -1359,7 +1382,7 @@ class TicketPostgresIT {
                     invocation.getMethod().getName().equals("queryForList")
                         && invocation.getArgument(0).toString().contains("GROUP BY order_item_id"))
             .count();
-    assertThat(replayGroupedReads).isEqualTo(2);
+    assertThat(replayGroupedReads).isEqualTo(1);
     jdbc.update(
         "DELETE FROM ticket_schema.tbl_tickets WHERE issuance_id=? AND ordinal=1", issuanceId);
     assertThatThrownBy(() -> watchedService.listTickets(order, buyer))
@@ -1385,7 +1408,7 @@ class TicketPostgresIT {
                     invocation.getMethod().getName().equals("queryForList")
                         && invocation.getArgument(0).toString().contains("GROUP BY order_item_id"))
             .count();
-    assertThat(finalGroupedReads).isEqualTo(5);
+    assertThat(finalGroupedReads).isEqualTo(1);
   }
 
   @Test
@@ -1641,6 +1664,7 @@ class TicketPostgresIT {
     Path ring = temp.resolve("ring.json");
     String keys = Files.readString(ring);
     Files.delete(ring);
+    org.springframework.test.util.ReflectionTestUtils.setField(tokens, "keyRing", Map.of());
     assertThat(worker.deliverBatch(1)).isZero();
     assertThat(mail.sent).isEmpty();
     assertThat(
@@ -1650,6 +1674,7 @@ class TicketPostgresIT {
     assertThat(jdbc.queryForObject("SELECT count(*) FROM ticket_schema.tbl_tickets", Integer.class))
         .isEqualTo(2);
     Files.writeString(ring, keys);
+    tokens.loadKeyRing();
     jdbc.update("UPDATE ticket_schema.tbl_ticket_deliveries SET next_attempt_at=clock_timestamp()");
     assertThat(worker.deliverBatch(1)).isEqualTo(1);
     assertThat(service.qr(service.listTickets(order, buyer).tickets().getFirst().ticketId(), buyer))

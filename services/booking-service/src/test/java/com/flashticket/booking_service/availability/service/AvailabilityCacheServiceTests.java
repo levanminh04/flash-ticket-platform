@@ -31,6 +31,7 @@ import org.springframework.data.redis.RedisConnectionFailureException;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.ValueOperations;
 import org.springframework.test.util.ReflectionTestUtils;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import tools.jackson.core.JacksonException;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -212,11 +213,19 @@ class AvailabilityCacheServiceTests {
   void bypassesRedisWhenCacheTtlIsNotPositive() {
     var expected = new Availability(EVENT, "1", NOW, List.of(), List.of(), List.of());
     when(availabilityService.getAvailability(EVENT)).thenReturn(expected);
-    for (Duration ttl : List.of(Duration.ZERO, Duration.ofSeconds(-1))) {
-      ReflectionTestUtils.setField(cacheService, "cacheTtl", ttl);
-      assertThat(cacheService.getAvailability(EVENT)).isSameAs(expected);
+    TransactionSynchronizationManager.initSynchronization();
+    TransactionSynchronizationManager.setActualTransactionActive(true);
+    try {
+      for (Duration ttl : List.of(Duration.ZERO, Duration.ofSeconds(-1))) {
+        ReflectionTestUtils.setField(cacheService, "cacheTtl", ttl);
+        assertThat(cacheService.getAvailability(EVENT)).isSameAs(expected);
+        cacheService.enqueueAvailabilityInvalidation(new AvailabilityChangedEvent(EVENT));
+      }
+      verifyNoInteractions(stringRedisTemplate, values, invalidations);
+    } finally {
+      TransactionSynchronizationManager.clearSynchronization();
+      TransactionSynchronizationManager.setActualTransactionActive(false);
     }
-    verifyNoInteractions(stringRedisTemplate, values);
   }
 
   @Test
@@ -316,13 +325,23 @@ class AvailabilityCacheServiceTests {
   void enqueuesOnlyTheAffectedEventAndPropagatesOutboxFailure() {
     var keys = List.of(PREFIX + EVENT + ":generation");
     cacheService.enqueueAvailabilityInvalidation(new AvailabilityChangedEvent(EVENT));
-    verify(invalidations).enqueue(keys);
-    verifyNoInteractions(availabilityService, stringRedisTemplate, values);
-    var failure =
-        new org.springframework.dao.DataAccessResourceFailureException("outbox unavailable");
-    doThrow(failure).when(invalidations).enqueue(keys);
-    assertThatThrownBy(
-            () -> cacheService.enqueueAvailabilityInvalidation(new AvailabilityChangedEvent(EVENT)))
-        .isSameAs(failure);
+    verifyNoInteractions(invalidations);
+    TransactionSynchronizationManager.initSynchronization();
+    TransactionSynchronizationManager.setActualTransactionActive(true);
+    try {
+      cacheService.enqueueAvailabilityInvalidation(new AvailabilityChangedEvent(EVENT));
+      verify(invalidations).enqueue(keys);
+      verifyNoInteractions(availabilityService, stringRedisTemplate, values);
+      var failure =
+          new org.springframework.dao.DataAccessResourceFailureException("outbox unavailable");
+      doThrow(failure).when(invalidations).enqueue(keys);
+      assertThatThrownBy(
+              () ->
+                  cacheService.enqueueAvailabilityInvalidation(new AvailabilityChangedEvent(EVENT)))
+          .isSameAs(failure);
+    } finally {
+      TransactionSynchronizationManager.clearSynchronization();
+      TransactionSynchronizationManager.setActualTransactionActive(false);
+    }
   }
 }
