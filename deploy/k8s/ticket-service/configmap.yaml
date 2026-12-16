@@ -13,11 +13,11 @@ data:
   TICKET_OUTBOX_ERROR_COOLDOWN: 'PT1S'
   TICKET_DELIVERY_MOCK_BATCH_SIZE: '100'
   # Khi tắt mock qua CD, đồng thời trả delivery poll-delay về 1s.
-  TICKET_DELIVERY_POLL_DELAY: '20ms'
+  TICKET_DELIVERY_POLL_DELAY: '1s'
   TICKET_DELIVERY_IDLE_BACKOFF_MAX: 'PT1S'
   TICKET_DELIVERY_ERROR_COOLDOWN: 'PT1S'
-  # Load đồ án: giữ job notification, bỏ render/SMTP và ghi NOT_SENT/MOCK_DELIVERY.
-  TICKET_DELIVERY_MOCK_ENABLED: 'true'
+  # Demo: render and deliver tickets through the configured SMTP service.
+  TICKET_DELIVERY_MOCK_ENABLED: 'false'
   TICKET_ISSUANCE_CONCURRENCY: '4'
   TICKET_OUTBOX_BATCH_SIZE: '32'
   TICKET_OUTBOX_WAVE_SIZE: '32'

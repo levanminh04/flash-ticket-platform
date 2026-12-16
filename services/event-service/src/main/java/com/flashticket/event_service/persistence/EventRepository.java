@@ -24,6 +24,19 @@ public class EventRepository {
   private final NamedParameterJdbcTemplate jdbc;
   private final SeatMapRepository maps;
 
+  @org.springframework.beans.factory.annotation.Value("${event.public.hide-test-events:false}")
+  private boolean hideTestEvents;
+
+  public boolean hiddenFromPublic(String title) {
+    return hideTestEvents
+        && title != null
+        && title.stripLeading().toLowerCase(Locale.ROOT).startsWith("[test]");
+  }
+
+  private String publicVisibilitySql() {
+    return hideTestEvents ? " AND lower(ltrim(e.title)) NOT LIKE '[test]%' " : " ";
+  }
+
   public EventRepository(org.springframework.jdbc.core.JdbcTemplate jdbc, SeatMapRepository maps) {
     this.jdbc = new NamedParameterJdbcTemplate(jdbc);
     this.maps = maps;
@@ -32,7 +45,8 @@ public class EventRepository {
   private static final ZoneId VIETNAM_ZONE = ZoneId.of("Asia/Ho_Chi_Minh");
 
   private static final String SELECT =
-      "SELECT e.*,v.name AS venue_name FROM event_schema.tbl_events e LEFT JOIN event_schema.tbl_venues v ON v.id=e.venue_id ";
+      "SELECT e.*,v.name AS venue_name FROM event_schema.tbl_events e LEFT JOIN"
+          + " event_schema.tbl_venues v ON v.id=e.venue_id ";
 
   public Optional<EventData> find(UUID id, boolean lock) {
     var rows =
@@ -77,7 +91,7 @@ public class EventRepository {
       sql.append(" AND e.organizer_subject=:owner");
       params.addValue("owner", owner);
     }
-    if (published) sql.append(" AND e.status='PUBLISHED'");
+    if (published) sql.append(" AND e.status='PUBLISHED'").append(publicVisibilitySql());
     else if (status != null) {
       sql.append(" AND e.status=:status");
       params.addValue("status", status);
@@ -107,7 +121,8 @@ public class EventRepository {
     }
     if (maxPrice != null) {
       sql.append(
-          " AND EXISTS (SELECT 1 FROM event_schema.tbl_ticket_types tt WHERE tt.event_id=e.id AND tt.unit_price<=:maxPrice)");
+          " AND EXISTS (SELECT 1 FROM event_schema.tbl_ticket_types tt WHERE tt.event_id=e.id AND"
+              + " tt.unit_price<=:maxPrice)");
       params.addValue("maxPrice", maxPrice);
     }
     if (venue != null && !venue.isBlank()) {
@@ -143,7 +158,8 @@ public class EventRepository {
     Map<UUID, List<EventData.TicketType>> types = new HashMap<>();
     Map<UUID, List<EventData.Promotion>> promotions = new HashMap<>();
     jdbc.query(
-        "SELECT * FROM event_schema.tbl_event_images WHERE event_id IN (:ids) ORDER BY image_role,display_order,id",
+        "SELECT * FROM event_schema.tbl_event_images WHERE event_id IN (:ids) ORDER BY"
+            + " image_role,display_order,id",
         params,
         (org.springframework.jdbc.core.RowCallbackHandler)
             rs ->
@@ -205,7 +221,9 @@ public class EventRepository {
   public void insert(UUID id, String organizer, DraftConfiguration draft) {
     var p = parameters(id, draft).addValue("organizer", organizer);
     jdbc.update(
-        "INSERT INTO event_schema.tbl_events(id,organizer_subject,category_id,venue_id,title,short_description,description,sales_mode,status,starts_at,ends_at,sale_starts_at,sale_ends_at,checkin_starts_at,checkin_ends_at,purchase_limit) VALUES(:id,:organizer,:category,:venue,:title,:shortDescription,:description,:mode,'DRAFT',:start,:end,:saleStart,:saleEnd,:start,:end,:limit)",
+        "INSERT INTO"
+            + " event_schema.tbl_events(id,organizer_subject,category_id,venue_id,title,short_description,description,sales_mode,status,starts_at,ends_at,sale_starts_at,sale_ends_at,checkin_starts_at,checkin_ends_at,purchase_limit)"
+            + " VALUES(:id,:organizer,:category,:venue,:title,:shortDescription,:description,:mode,'DRAFT',:start,:end,:saleStart,:saleEnd,:start,:end,:limit)",
         p);
     replaceChildren(id, draft);
   }
@@ -214,7 +232,9 @@ public class EventRepository {
     var p = parameters(existing.id(), draft).addValue("version", existing.rowVersion());
     int changed =
         jdbc.update(
-            "UPDATE event_schema.tbl_events SET category_id=:category,venue_id=:venue,title=:title,short_description=:shortDescription,description=:description,starts_at=:start,ends_at=:end,sale_starts_at=:saleStart,sale_ends_at=:saleEnd,checkin_starts_at=:start,checkin_ends_at=:end,purchase_limit=:limit,row_version=row_version+1,source_config_version=source_config_version+1,updated_at=clock_timestamp() WHERE id=:id AND row_version=:version AND status='DRAFT'",
+            "UPDATE event_schema.tbl_events SET"
+                + " category_id=:category,venue_id=:venue,title=:title,short_description=:shortDescription,description=:description,starts_at=:start,ends_at=:end,sale_starts_at=:saleStart,sale_ends_at=:saleEnd,checkin_starts_at=:start,checkin_ends_at=:end,purchase_limit=:limit,row_version=row_version+1,source_config_version=source_config_version+1,updated_at=clock_timestamp()"
+                + " WHERE id=:id AND row_version=:version AND status='DRAFT'",
             p);
     if (changed != 1) throw EventProblem.conflict("STALE_EVENT_VERSION");
     replaceChildren(existing.id(), draft);
@@ -234,7 +254,8 @@ public class EventRepository {
     if ("DRAFT".equals(next)) review = ",fee_rate=NULL,approved_by=NULL,approved_at=NULL";
     int count =
         jdbc.update(
-            "UPDATE event_schema.tbl_events SET status=:next,row_version=row_version+1,source_config_version=source_config_version+1,updated_at=clock_timestamp()"
+            "UPDATE event_schema.tbl_events SET"
+                + " status=:next,row_version=row_version+1,source_config_version=source_config_version+1,updated_at=clock_timestamp()"
                 + review
                 + " WHERE id=:id AND row_version=:version",
             p);
@@ -244,7 +265,9 @@ public class EventRepository {
   public void replaceImages(EventData existing, List<EventData.Image> images) {
     int changed =
         jdbc.update(
-            "UPDATE event_schema.tbl_events SET row_version=row_version+1,source_config_version=source_config_version+1,updated_at=clock_timestamp() WHERE id=:id AND row_version=:version AND status='DRAFT'",
+            "UPDATE event_schema.tbl_events SET"
+                + " row_version=row_version+1,source_config_version=source_config_version+1,updated_at=clock_timestamp()"
+                + " WHERE id=:id AND row_version=:version AND status='DRAFT'",
             new MapSqlParameterSource("id", existing.id())
                 .addValue("version", existing.rowVersion()));
     if (changed != 1) throw EventProblem.conflict("STALE_EVENT_VERSION");
@@ -253,7 +276,9 @@ public class EventRepository {
         Map.of("id", existing.id()));
     for (var image : images)
       jdbc.update(
-          "INSERT INTO event_schema.tbl_event_images(id,event_id,object_reference,display_order,image_role) VALUES(:id,:event,:reference,:position,:role)",
+          "INSERT INTO"
+              + " event_schema.tbl_event_images(id,event_id,object_reference,display_order,image_role)"
+              + " VALUES(:id,:event,:reference,:position,:role)",
           new MapSqlParameterSource("id", image.id())
               .addValue("event", existing.id())
               .addValue("reference", image.objectReference())
@@ -264,7 +289,9 @@ public class EventRepository {
   public boolean imageReferenced(String reference) {
     return Boolean.TRUE.equals(
         jdbc.queryForObject(
-            "SELECT EXISTS(SELECT 1 FROM event_schema.tbl_event_images WHERE object_reference=:reference) OR EXISTS(SELECT 1 FROM event_schema.tbl_event_layouts WHERE background_image_reference=:reference)",
+            "SELECT EXISTS(SELECT 1 FROM event_schema.tbl_event_images WHERE"
+                + " object_reference=:reference) OR EXISTS(SELECT 1 FROM"
+                + " event_schema.tbl_event_layouts WHERE background_image_reference=:reference)",
             Map.of("reference", reference),
             Boolean.class));
   }
@@ -290,16 +317,22 @@ public class EventRepository {
   public EventViews.HomeDiscovery homeDiscovery() {
     var now = utc(Instant.now());
     var liveWhere =
-        "FROM event_schema.tbl_events e WHERE e.sales_mode IN ('QUANTITY','SEAT_MAP') AND e.status='PUBLISHED' AND COALESCE(e.ends_at,e.starts_at)>=:now";
+        "FROM event_schema.tbl_events e WHERE e.sales_mode IN ('QUANTITY','SEAT_MAP') AND"
+            + " e.status='PUBLISHED' "
+            + publicVisibilitySql()
+            + " AND COALESCE(e.ends_at,e.starts_at)>=:now";
     var nowParam = Map.of("now", now);
 
     Long totalCount = jdbc.queryForObject("SELECT COUNT(*) " + liveWhere, nowParam, Long.class);
     long totalLiveEvents = totalCount == null ? 0L : totalCount;
 
     var rowSelect =
-        "SELECT e.id,e.organizer_subject,e.title,e.category_id,e.starts_at,e.ends_at,v.name AS venue_name "
-            + "FROM event_schema.tbl_events e LEFT JOIN event_schema.tbl_venues v ON v.id=e.venue_id "
-            + "WHERE e.sales_mode IN ('QUANTITY','SEAT_MAP') AND e.status='PUBLISHED' AND COALESCE(e.ends_at,e.starts_at)>=:now ";
+        "SELECT e.id,e.organizer_subject,e.title,e.category_id,e.starts_at,e.ends_at,v.name AS"
+            + " venue_name FROM event_schema.tbl_events e LEFT JOIN event_schema.tbl_venues v ON"
+            + " v.id=e.venue_id WHERE e.sales_mode IN ('QUANTITY','SEAT_MAP') AND"
+            + " e.status='PUBLISHED' "
+            + publicVisibilitySql()
+            + " AND COALESCE(e.ends_at,e.starts_at)>=:now ";
 
     List<HomeEventRow> upcomingRows =
         jdbc.query(
@@ -310,7 +343,9 @@ public class EventRepository {
     List<HomeEventRow> featuredRows =
         jdbc.query(
             rowSelect
-                + "ORDER BY EXISTS (SELECT 1 FROM event_schema.tbl_event_images i WHERE i.event_id=e.id AND i.image_role='BANNER') DESC, e.starts_at ASC, e.id ASC LIMIT 4",
+                + "ORDER BY EXISTS (SELECT 1 FROM event_schema.tbl_event_images i WHERE"
+                + " i.event_id=e.id AND i.image_role='BANNER') DESC, e.starts_at ASC, e.id ASC"
+                + " LIMIT 4",
             nowParam,
             EventRepository::mapHomeRow);
 
@@ -320,7 +355,9 @@ public class EventRepository {
             "SELECT c.id, c.name, COUNT(e.id) AS cnt "
                 + "FROM event_schema.tbl_events e "
                 + "JOIN event_schema.tbl_categories c ON c.id=e.category_id "
-                + "WHERE e.sales_mode IN ('QUANTITY','SEAT_MAP') AND e.status='PUBLISHED' AND COALESCE(e.ends_at,e.starts_at)>=:now "
+                + "WHERE e.sales_mode IN ('QUANTITY','SEAT_MAP') AND e.status='PUBLISHED' "
+                + publicVisibilitySql()
+                + " AND COALESCE(e.ends_at,e.starts_at)>=:now "
                 + "GROUP BY c.id, c.name ORDER BY cnt DESC, c.name ASC LIMIT 4",
             nowParam,
             (rs, n) ->
@@ -333,11 +370,14 @@ public class EventRepository {
           new MapSqlParameterSource("now", now)
               .addValue("catIds", topCats.stream().map(CatAgg::id).toList());
       jdbc.query(
-          "SELECT id,organizer_subject,title,category_id,starts_at,ends_at,venue_name FROM ("
-              + "SELECT e.id,e.organizer_subject,e.title,e.category_id,e.starts_at,e.ends_at,v.name AS venue_name,"
-              + "ROW_NUMBER() OVER (PARTITION BY e.category_id ORDER BY e.starts_at ASC,e.id ASC) AS rn "
-              + "FROM event_schema.tbl_events e LEFT JOIN event_schema.tbl_venues v ON v.id=e.venue_id "
-              + "WHERE e.sales_mode IN ('QUANTITY','SEAT_MAP') AND e.status='PUBLISHED' "
+          "SELECT id,organizer_subject,title,category_id,starts_at,ends_at,venue_name FROM (SELECT"
+              + " e.id,e.organizer_subject,e.title,e.category_id,e.starts_at,e.ends_at,v.name AS"
+              + " venue_name,ROW_NUMBER() OVER (PARTITION BY e.category_id ORDER BY e.starts_at"
+              + " ASC,e.id ASC) AS rn FROM event_schema.tbl_events e LEFT JOIN"
+              + " event_schema.tbl_venues v ON v.id=e.venue_id WHERE e.sales_mode IN"
+              + " ('QUANTITY','SEAT_MAP') AND e.status='PUBLISHED' "
+              + publicVisibilitySql()
+              + " "
               + "AND COALESCE(e.ends_at,e.starts_at)>=:now AND e.category_id IN (:catIds)"
               + ") ranked WHERE rn <= 5 ORDER BY starts_at ASC, id ASC",
           catParams,
@@ -351,8 +391,10 @@ public class EventRepository {
     List<EventViews.HomeOrganizerCount> topOrganizers =
         jdbc.query(
             "SELECT e.organizer_subject, COUNT(*) AS cnt FROM event_schema.tbl_events e "
-                + "WHERE e.sales_mode IN ('QUANTITY','SEAT_MAP') AND e.status='PUBLISHED' AND e.organizer_subject IS NOT NULL "
-                + "GROUP BY e.organizer_subject ORDER BY cnt DESC, e.organizer_subject ASC LIMIT 10",
+                + "WHERE e.sales_mode IN ('QUANTITY','SEAT_MAP') AND e.status='PUBLISHED' "
+                + publicVisibilitySql()
+                + " AND e.organizer_subject IS NOT NULL GROUP BY e.organizer_subject ORDER BY cnt"
+                + " DESC, e.organizer_subject ASC LIMIT 10",
             Map.of(),
             (rs, n) ->
                 new EventViews.HomeOrganizerCount(
@@ -368,17 +410,18 @@ public class EventRepository {
     if (!eventIds.isEmpty()) {
       var idParams = Map.of("ids", List.copyOf(eventIds));
       jdbc.query(
-          "SELECT event_id, object_reference FROM ("
-              + "SELECT event_id, object_reference, ROW_NUMBER() OVER (PARTITION BY event_id ORDER BY display_order ASC, id ASC) AS rn "
-              + "FROM event_schema.tbl_event_images WHERE event_id IN (:ids) AND image_role='BANNER'"
-              + ") b WHERE rn = 1",
+          "SELECT event_id, object_reference FROM (SELECT event_id, object_reference, ROW_NUMBER()"
+              + " OVER (PARTITION BY event_id ORDER BY display_order ASC, id ASC) AS rn FROM"
+              + " event_schema.tbl_event_images WHERE event_id IN (:ids) AND image_role='BANNER') b"
+              + " WHERE rn = 1",
           idParams,
           (org.springframework.jdbc.core.RowCallbackHandler)
               rs ->
                   banners.put(
                       rs.getObject("event_id", UUID.class), rs.getString("object_reference")));
       jdbc.query(
-          "SELECT event_id, MIN(unit_price) AS min_price FROM event_schema.tbl_ticket_types WHERE event_id IN (:ids) GROUP BY event_id",
+          "SELECT event_id, MIN(unit_price) AS min_price FROM event_schema.tbl_ticket_types WHERE"
+              + " event_id IN (:ids) GROUP BY event_id",
           idParams,
           (org.springframework.jdbc.core.RowCallbackHandler)
               rs ->
@@ -518,7 +561,9 @@ public class EventRepository {
     jdbc.update("DELETE FROM event_schema.tbl_promotions WHERE event_id=:id", Map.of("id", id));
     for (var i : draft.images())
       jdbc.update(
-          "INSERT INTO event_schema.tbl_event_images(id,event_id,object_reference,display_order,image_role) VALUES(:child,:event,:reference,:position,:role)",
+          "INSERT INTO"
+              + " event_schema.tbl_event_images(id,event_id,object_reference,display_order,image_role)"
+              + " VALUES(:child,:event,:reference,:position,:role)",
           new MapSqlParameterSource("child", i.id())
               .addValue("event", id)
               .addValue("reference", i.objectReference())
@@ -526,7 +571,9 @@ public class EventRepository {
               .addValue("role", i.role().name()));
     for (var t : draft.ticketTypes())
       jdbc.update(
-          "INSERT INTO event_schema.tbl_ticket_types(id,event_id,name,sales_mode,sector_id,color_code,unit_price,currency,configured_quantity) VALUES(:child,:event,:name,'QUANTITY',NULL,:color,:price,'VND',:quantity)",
+          "INSERT INTO"
+              + " event_schema.tbl_ticket_types(id,event_id,name,sales_mode,sector_id,color_code,unit_price,currency,configured_quantity)"
+              + " VALUES(:child,:event,:name,'QUANTITY',NULL,:color,:price,'VND',:quantity)",
           new MapSqlParameterSource("child", t.id())
               .addValue("event", id)
               .addValue("name", t.name())
@@ -535,7 +582,9 @@ public class EventRepository {
               .addValue("quantity", t.configuredQuantity()));
     for (var promotion : draft.promotions())
       jdbc.update(
-          "INSERT INTO event_schema.tbl_promotions(id,event_id,code,starts_at,ends_at,discount_kind,fixed_discount,currency,discount_rate,maximum_uses,maximum_uses_per_user) VALUES(:child,:event,:code,:start,:end,:kind,:fixed,:currency,:rate,:uses,1)",
+          "INSERT INTO"
+              + " event_schema.tbl_promotions(id,event_id,code,starts_at,ends_at,discount_kind,fixed_discount,currency,discount_rate,maximum_uses,maximum_uses_per_user)"
+              + " VALUES(:child,:event,:code,:start,:end,:kind,:fixed,:currency,:rate,:uses,1)",
           new MapSqlParameterSource("child", promotion.id())
               .addValue("event", id)
               .addValue("code", promotion.code())

@@ -145,7 +145,8 @@ public class EventService {
   @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ, timeout = 5)
   public EventViews.Public readPublic(UUID id) {
     var event = repository.find(id, false).orElseThrow(EventProblem::missing);
-    if (!"PUBLISHED".equals(event.status())) throw EventProblem.missing();
+    if (!"PUBLISHED".equals(event.status()) || repository.hiddenFromPublic(event.title()))
+      throw EventProblem.missing();
     supportedMode(event);
     return EventViews.publicView(event);
   }
