@@ -1,14 +1,14 @@
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  EVENT_PUBLIC_HIDE_TEST_EVENTS: 'true'
-  EVENT_PUBLIC_CACHE_KEY_PREFIX: 'flash-ticket:prod:event:public:demo-20261216:'
   name: event-service-config
   namespace: flash-ticket
   labels:
     app.kubernetes.io/name: event-service
     app.kubernetes.io/part-of: flash-ticket
 data:
+  EVENT_PUBLIC_HIDE_TEST_EVENTS: 'true'
+  EVENT_PUBLIC_CACHE_KEY_PREFIX: 'flash-ticket:prod:event:public:demo-20261216:'
   EVENT_REDIS_HOST: 10.90.1.13
   PG_WRITE_POOL_SIZE: '1'
   PG_READ_POOL_SIZE: '4'
