@@ -17,3 +17,4 @@ spec:
     targetPort: http
   clusterIP: None
   publishNotReadyAddresses: true
+

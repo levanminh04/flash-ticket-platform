@@ -14,3 +14,4 @@ spec:
   - name: http
     port: 8086
     targetPort: http
+

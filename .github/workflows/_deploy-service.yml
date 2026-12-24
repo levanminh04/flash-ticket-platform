@@ -226,23 +226,23 @@ jobs:
                 }
                 case "$SERVICE" in
                   booking-service)
-                    set_endpoint PG_RW_HOST 10.90.1.222
-                    set_endpoint PG_RO_HOST 10.110.1.12
+                    set_endpoint PG_RW_HOST 10.110.1.252
+                    set_endpoint PG_RO_HOST 10.110.1.252
                     ;;
                   payment-service)
-                    set_endpoint PG_RW_HOST 10.90.1.125
-                    set_endpoint PG_RO_HOST 10.110.1.12
+                    set_endpoint PG_RW_HOST 10.110.1.252
+                    set_endpoint PG_RO_HOST 10.110.1.252
                     ;;
                   ticket-service)
-                    set_endpoint PG_RW_HOST 172.31.32.23
-                    set_endpoint PG_RO_HOST 10.110.1.12
+                    set_endpoint PG_RW_HOST 10.110.1.252
+                    set_endpoint PG_RO_HOST 10.110.1.252
                     ;;
                   event-service)
-                    set_endpoint PG_RW_HOST 10.110.1.11
-                    set_endpoint PG_RO_HOST 10.110.1.12
+                    set_endpoint PG_RW_HOST 10.110.1.252
+                    set_endpoint PG_RO_HOST 10.110.1.252
                     ;;
                 esac
-                if [[ $SERVICE == event-service ]]; then set_endpoint EVENT_REDIS_HOST 10.90.1.13; fi
+                if [[ $SERVICE == event-service ]]; then set_endpoint EVENT_REDIS_HOST 10.110.1.100; fi
                 if [[ $SERVICE == user-service ]]; then
                   python3 - "$dir/bundle/candidate.env" <<'PY'
           from pathlib import Path
@@ -257,7 +257,7 @@ jobs:
               if separator and key in keys:
                   value = re.sub(
                       r"^(mongodb(?:\+srv)?://(?:[^/@]+@)?)([^/:,?]+)",
-                      r"\g<1>10.90.1.13",
+                      r"\g<1>10.110.1.100",
                       value,
                   )
                   lines[index] = f"{key}={value}"
@@ -367,7 +367,7 @@ jobs:
           if [[ -f $work/secret.yaml ]]; then
             kubectl apply -f "$work/secret.yaml" > /dev/null 2> "$work/secret.error" || fail SECRET_APPLY_FAILED
             if [[ $service == user-service ]]; then
-              kubectl -n "$namespace" patch secret user-service-redis --type=merge -p '{"stringData":{"SPRING_DATA_REDIS_HOST":"10.90.1.13"}}' > /dev/null 2> "$work/secret.error" || fail REDIS_SECRET_PATCH_FAILED
+              kubectl -n "$namespace" patch secret user-service-redis --type=merge -p '{"stringData":{"SPRING_DATA_REDIS_HOST":"10.110.1.100"}}' > /dev/null 2> "$work/secret.error" || fail REDIS_SECRET_PATCH_FAILED
             fi
             if [[ -f $work/qr.yaml ]]; then
               kubectl apply -f "$work/qr.yaml" > /dev/null 2> "$work/secret.error" || fail QR_SECRET_APPLY_FAILED
