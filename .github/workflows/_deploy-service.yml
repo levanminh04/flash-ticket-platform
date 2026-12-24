@@ -242,7 +242,7 @@ jobs:
                     set_endpoint PG_RO_HOST 10.110.1.12
                     ;;
                 esac
-                if [[ $SERVICE == event-service ]]; then set_endpoint EVENT_REDIS_HOST 10.110.1.13; fi
+                if [[ $SERVICE == event-service ]]; then set_endpoint EVENT_REDIS_HOST 10.110.1.100; fi
                 if [[ $SERVICE == user-service ]]; then
                   python3 - "$dir/bundle/candidate.env" <<'PY'
           from pathlib import Path
@@ -257,7 +257,7 @@ jobs:
               if separator and key in keys:
                   value = re.sub(
                       r"^(mongodb(?:\+srv)?://(?:[^/@]+@)?)([^/:,?]+)",
-                      r"\g<1>10.110.1.13",
+                      r"\g<1>10.110.1.100",
                       value,
                   )
                   lines[index] = f"{key}={value}"

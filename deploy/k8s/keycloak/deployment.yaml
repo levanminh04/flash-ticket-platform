@@ -59,7 +59,7 @@ spec:
               containerPort: 8080
           env:
           - name: FT_IDENTITY_RABBITMQ_HOST
-            value: 10.90.1.13
+            value: 10.110.1.100
           # Driver chỉ chọn host đang cho phép ghi, kể cả sau khi secondary được promote.
           - name: KC_DB_URL
             value: jdbc:postgresql://172.31.47.115:5432,172.31.43.13:5432/keycloak_db?targetServerType=primary&connectTimeout=3&hostRecheckSeconds=5&sslmode=require
