@@ -48,8 +48,8 @@ data:
   KEYCLOAK_AUDIENCE: flash-ticket-api
   PAYMENT_WORKER_ENABLED: 'true'
   VNPAY_API_URL: https://sandbox.vnpayment.vn/merchant_webapi/api/transaction
-  # Load test: URL checkout được k6 mở trên máy phát tải đang chạy VNPay mock.
-  VNPAY_PAYMENT_URL: http://127.0.0.1:18091/checkout
+  # Sandbox VNPay checkout; load tests override this via their own profile/env.
+  VNPAY_PAYMENT_URL: https://sandbox.vnpayment.vn/paymentv2/vpcpay.html
   VNPAY_RETURN_URL: https://flashticket.sondimid.cloud/api/v1/payments/vnpay/return
   VNPAY_IPN_URL: https://flashticket.sondimid.cloud/api/v1/payments/vnpay/ipn
   VNPAY_APP_RETURN_URL: https://flashticket.sondimid.cloud/payment-result
