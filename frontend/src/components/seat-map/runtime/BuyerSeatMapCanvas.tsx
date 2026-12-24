@@ -101,6 +101,10 @@ function getSeatPosition(seat: PublicSeat) {
   };
 }
 
+function isSeatGroupNode(node: any) {
+  return node?.name?.() === "seat-node" && Boolean(node?.id?.());
+}
+
 function normalizeSeatStatus(status?: string) {
   if (status === "HELD") return "RESERVED";
   if (status === "PURCHASED") return "SOLD";
@@ -419,7 +423,7 @@ export default function BuyerSeatMapCanvas({
   const handleSeatPointerActivate = useCallback(
     (event: any) => {
       const seatNode = event.target?.findAncestor?.(
-        (node: any) => node?.name?.() === "seat-node",
+        isSeatGroupNode,
         true,
       );
       const seatId = seatNode?.id?.();
@@ -436,7 +440,7 @@ export default function BuyerSeatMapCanvas({
     const container = event.target?.getStage?.()?.container?.();
     if (!container) return;
     const seatNode = event.target?.findAncestor?.(
-      (node: any) => node?.name?.() === "seat-node",
+        isSeatGroupNode,
       true,
     );
     if (seatNode) {
