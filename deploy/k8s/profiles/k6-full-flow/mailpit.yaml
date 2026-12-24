@@ -57,3 +57,4 @@ spec:
     - name: http
       port: 8025
       targetPort: http
+

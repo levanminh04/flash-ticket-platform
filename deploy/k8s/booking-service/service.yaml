@@ -14,3 +14,4 @@ spec:
   - name: http
     port: 8082
     targetPort: http
+

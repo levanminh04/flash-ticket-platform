@@ -11,7 +11,7 @@ data:
   EUREKA_SERVER_URL: http://discovery-server:8761/eureka/
   KEYCLOAK_ISSUER_URI: https://auth.flashticket.sondimid.cloud/realms/flash-ticket
   ASSISTANT_SERVICE_PORT: '8089'
-  REDIS_HOST: 10.90.1.13
+  REDIS_HOST: 10.110.1.100
   REDIS_PORT: '6379'
   ASSISTANT_REDIS_KEY_PREFIX: 'flash-ticket:assistant:k8s:v1'
   ASSISTANT_EVENT_BASE_URL: http://event-service:8086
@@ -24,3 +24,4 @@ data:
     "management":{"endpoint":{"health":{"group":{"liveness":{"include":["livenessState"]},"readiness":{"include":["readinessState"]}}}}},
     "eureka":{"instance":{"prefer-ip-address":true,"ip-address":"${POD_IP}","instance-id":"${spring.application.name}:${POD_UID}","non-secure-port":"${server.port}"},
     "client":{"initial-instance-info-replication-interval-seconds":5}}}
+

@@ -109,3 +109,4 @@ spec:
                 curl -fsS --max-time 4 --retry 3 --retry-delay 1 --retry-max-time 15 --retry-all-errors -X PUT "${EUREKA_SERVER_URL%/}/apps/ASSISTANT-SERVICE/assistant-service:${POD_UID}/status?value=OUT_OF_SERVICE" >/dev/null || result=$?
                 sleep 75
                 exit "$result"
+
