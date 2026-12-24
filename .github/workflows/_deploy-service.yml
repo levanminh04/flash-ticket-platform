@@ -389,7 +389,7 @@ jobs:
           if [[ -f $work/secret.yaml ]]; then
             kubectl apply -f "$work/secret.yaml" > /dev/null 2> "$work/secret.error" || fail SECRET_APPLY_FAILED
             if [[ $service == user-service ]]; then
-              kubectl -n "$namespace" patch secret user-service-redis --type=merge -p '{"stringData":{"SPRING_DATA_REDIS_HOST":"10.110.1.13"}}' > /dev/null 2> "$work/secret.error" || fail REDIS_SECRET_PATCH_FAILED
+              kubectl -n "$namespace" patch secret user-service-redis --type=merge -p '{"stringData":{"SPRING_DATA_REDIS_HOST":"10.110.1.100"}}' > /dev/null 2> "$work/secret.error" || fail REDIS_SECRET_PATCH_FAILED
             fi
             if [[ -f $work/qr.yaml ]]; then
               kubectl apply -f "$work/qr.yaml" > /dev/null 2> "$work/secret.error" || fail QR_SECRET_APPLY_FAILED

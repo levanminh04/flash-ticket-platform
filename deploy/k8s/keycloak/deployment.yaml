@@ -19,31 +19,6 @@ spec:
         app.kubernetes.io/part-of: flash-ticket
     spec:
       automountServiceAccountToken: false
-      affinity:
-        nodeAffinity:
-          requiredDuringSchedulingIgnoredDuringExecution:
-            nodeSelectorTerms:
-            - matchExpressions:
-              - key: flash-ticket/role
-                operator: In
-                values:
-                - application
-            - matchExpressions:
-              - key: flash-ticket.io/datastore-slot
-                operator: In
-                values:
-                - ft176
-                - ft197
-                - ft205
-                - ft254
-          preferredDuringSchedulingIgnoredDuringExecution:
-          - weight: 100
-            preference:
-              matchExpressions:
-              - key: flash-ticket/role
-                operator: In
-                values:
-                - application
       tolerations:
       - key: flash-ticket.io/dedicated
         operator: Equal
@@ -62,7 +37,7 @@ spec:
             value: 10.110.1.100
           # Driver chỉ chọn host đang cho phép ghi, kể cả sau khi secondary được promote.
           - name: KC_DB_URL
-            value: jdbc:postgresql://172.31.47.115:5432,172.31.43.13:5432/keycloak_db?targetServerType=primary&connectTimeout=3&hostRecheckSeconds=5&sslmode=require
+            value: jdbc:postgresql://10.110.1.252:5432,10.110.1.252:5432/keycloak_db?targetServerType=primary&connectTimeout=3&hostRecheckSeconds=5&sslmode=require
           - name: KC_CACHE
             value: local
           - name: KC_DB_POOL_INITIAL_SIZE
@@ -112,3 +87,4 @@ spec:
                 path: login/resources/img/flash-ticket-mark.svg
               - key: brand-favicon
                 path: login/resources/img/favicon.ico
+

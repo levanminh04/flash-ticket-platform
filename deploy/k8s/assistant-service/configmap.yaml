@@ -24,3 +24,4 @@ data:
     "management":{"endpoint":{"health":{"group":{"liveness":{"include":["livenessState"]},"readiness":{"include":["readinessState"]}}}}},
     "eureka":{"instance":{"prefer-ip-address":true,"ip-address":"${POD_IP}","instance-id":"${spring.application.name}:${POD_UID}","non-secure-port":"${server.port}"},
     "client":{"initial-instance-info-replication-interval-seconds":5}}}
+

@@ -13,19 +13,16 @@ data:
   TICKET_OUTBOX_IDLE_BACKOFF_MAX: 'PT1S'
   TICKET_OUTBOX_ERROR_COOLDOWN: 'PT1S'
   TICKET_DELIVERY_MOCK_BATCH_SIZE: '100'
-  # Khi tắt mock qua CD, đồng thời trả delivery poll-delay về 1s.
-  TICKET_DELIVERY_POLL_DELAY: '20ms'
-  TICKET_DELIVERY_IDLE_BACKOFF_MAX: 'PT1S'
-  TICKET_DELIVERY_ERROR_COOLDOWN: 'PT1S'
-  # Load đồ án: giữ job notification, bỏ render/SMTP và ghi NOT_SENT/MOCK_DELIVERY.
-  TICKET_DELIVERY_MOCK_ENABLED: 'true'
+  TICKET_DELIVERY_POLL_DELAY: 1s
+  TICKET_DELIVERY_IDLE_BACKOFF_MAX: PT1S
+  TICKET_DELIVERY_ERROR_COOLDOWN: PT1S
+  TICKET_DELIVERY_MOCK_ENABLED: 'false'
   TICKET_ISSUANCE_CONCURRENCY: '4'
   TICKET_OUTBOX_BATCH_SIZE: '32'
   TICKET_OUTBOX_WAVE_SIZE: '32'
-  TICKET_OUTBOX_POLL_DELAY: '20ms'
+  TICKET_OUTBOX_POLL_DELAY: 100ms
   TICKET_WORKER_BATCH_SIZE: '20'
-  # Quét bù hủy vé; tránh mỗi pod quét toàn kho mỗi giây khi test tải.
-  TICKET_WORKER_POLL_DELAY: '30s'
+  TICKET_WORKER_POLL_DELAY: 30s
   PG_WRITE_POOL_SIZE: '9'
   PG_READ_POOL_SIZE: '2'
   SERVER_ADDRESS: 0.0.0.0
@@ -35,7 +32,7 @@ data:
   TICKET_SERVICE_PORT: '8084'
   REDIS_HOST: 10.110.1.100
   REDIS_PORT: '6379'
-  TICKET_BUYER_TICKETS_CACHE_TTL: PT10S
+  TICKET_BUYER_TICKETS_CACHE_TTL: PT0S
   TICKET_BUYER_TICKETS_CACHE_KEY_PREFIX: 'flash-ticket:prod:ticket:buyer-tickets:v1:'
   RABBITMQ_HOST: 10.110.1.100
   RABBITMQ_PORT: '5672'
@@ -56,6 +53,7 @@ data:
   MAIL_SMTP_STARTTLS_ENABLE: 'true'
   MAIL_SMTP_STARTTLS_REQUIRED: 'true'
   SPRING_APPLICATION_JSON: '{"server":{"shutdown":"graceful"},"spring":{"lifecycle":{"timeout-per-shutdown-phase":"30s"},"cloud":{"loadbalancer":{"retry":{"enabled":false},"cache":{"enabled":false}}}},"management":{"endpoint":{"health":{"probes":{"enabled":true},"group":{"liveness":{"include":["livenessState"]},"readiness":{"include":["readinessState","db"]}}}},"health":{"mail":{"enabled":false}}},"eureka":{"instance":{"prefer-ip-address":true,"ip-address":"${POD_IP}","instance-id":"${spring.application.name}:${POD_UID}","non-secure-port":"${server.port}"},"client":{"service-url":{"defaultZone":"http://discovery-server:8761/eureka/"},"registry-fetch-interval-seconds":5,"initial-instance-info-replication-interval-seconds":5}}}'
+  TICKET_OUTBOX_MAX_WAVES: '4'
+  TICKET_OUTBOX_DRAIN_BUDGET: PT0.2S
+  JAVA_TOOL_OPTIONS: -Xmx320m
 
-  TICKET_OUTBOX_MAX_WAVES: '1'
-  TICKET_OUTBOX_DRAIN_BUDGET: 'PT0.1S'

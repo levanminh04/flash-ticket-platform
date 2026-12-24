@@ -10,9 +10,7 @@ spec:
   strategy:
     type: RollingUpdate
     rollingUpdate:
-      # Với 2..100 replica: thay tối đa N-1 pod, giữ ít nhất một pod available.
-      # Không tạo surge: hạ pod cũ trước để giải phóng CPU/RAM cho phiên bản mới.
-      maxUnavailable: "99%"
+      maxUnavailable: 99%
       maxSurge: 0
   selector:
     matchLabels:
@@ -22,23 +20,6 @@ spec:
       labels: *id001
     spec:
       automountServiceAccountToken: false
-      affinity:
-        nodeAffinity:
-          requiredDuringSchedulingIgnoredDuringExecution:
-            nodeSelectorTerms:
-            - matchExpressions:
-              - key: flash-ticket/role
-                operator: In
-                values:
-                - application
-            - matchExpressions:
-              - key: flash-ticket.io/datastore-slot
-                operator: In
-                values:
-                - ft176
-                - ft197
-                - ft205
-                - ft254
       tolerations:
       - key: flash-ticket.io/dedicated
         operator: Equal
@@ -77,7 +58,7 @@ spec:
             cpu: 100m
             memory: 384Mi
           limits:
-            memory: 768Mi
+            memory: 640Mi
         env:
         - name: POD_IP
           valueFrom:
@@ -92,6 +73,11 @@ spec:
             configMapKeyRef:
               name: user-service-config
               key: SPRING_APPLICATION_JSON
+        - name: JAVA_TOOL_OPTIONS
+          valueFrom:
+            configMapKeyRef:
+              name: user-service-config
+              key: JAVA_TOOL_OPTIONS
         envFrom:
         - secretRef:
             name: user-service-secret
@@ -102,9 +88,14 @@ spec:
             command:
             - sh
             - -ec
-            - |
-              curl -fsS --max-time 2 http://127.0.0.1:8085/actuator/health/readiness >/dev/null
-              curl -fsS --max-time 2 -H "Accept: application/json" "${EUREKA_SERVER_URL%/}/apps/USER-SERVICE/user-service:${POD_UID}" | jq -e --arg id "user-service:${POD_UID}" --arg ip "$POD_IP" ' .instance | .status == "UP" and .instanceId == $id and .ipAddr == $ip ' >/dev/null
+            - 'curl -fsS --max-time 2 http://127.0.0.1:8085/actuator/health/readiness
+              >/dev/null
+
+              curl -fsS --max-time 2 -H "Accept: application/json" "${EUREKA_SERVER_URL%/}/apps/USER-SERVICE/user-service:${POD_UID}"
+              | jq -e --arg id "user-service:${POD_UID}" --arg ip "$POD_IP" '' .instance
+              | .status == "UP" and .instanceId == $id and .ipAddr == $ip '' >/dev/null
+
+              '
           periodSeconds: 5
           timeoutSeconds: 5
           failureThreshold: 36
@@ -128,10 +119,18 @@ spec:
               command:
               - sh
               - -ec
-              - |
-                # Đưa instance ra khỏi registry, chờ client bỏ địa chỉ rồi mới shutdown.
+              - '# Đưa instance ra khỏi registry, chờ client bỏ địa chỉ rồi mới shutdown.
+
                 result=0
-                curl -fsS --max-time 4 --retry 3 --retry-delay 1 --retry-all-errors -X PUT "${EUREKA_SERVER_URL%/}/apps/USER-SERVICE/user-service:${POD_UID}/status?value=OUT_OF_SERVICE" >/dev/null || result=$?
+
+                curl -fsS --max-time 4 --retry 3 --retry-delay 1 --retry-all-errors
+                -X PUT "${EUREKA_SERVER_URL%/}/apps/USER-SERVICE/user-service:${POD_UID}/status?value=OUT_OF_SERVICE"
+                >/dev/null || result=$?
+
                 sleep 75
+
                 exit "$result"
+
+                '
   minReadySeconds: 75
+

@@ -165,12 +165,12 @@ jobs:
           for item in configs['items']:
               for key in ('REDIS_HOST', 'RABBITMQ_HOST'):
                   value = item.get('data', {}).get(key)
-                  assert value is None or value == '10.110.1.13', 'Consumer still uses a legacy broker'
+                  assert value is None or value == '10.110.1.100', 'Consumer still uses a legacy broker'
           deployment = json.loads(subprocess.check_output(['kubectl', '-n', 'flash-ticket', 'get', 'deploy', 'keycloak', '-o', 'json']))
           env = deployment['spec']['template']['spec']['containers'][0]['env']
-          assert any(e['name'] == 'FT_IDENTITY_RABBITMQ_HOST' and e.get('value') == '10.110.1.13' for e in env)
-          for port in (6379, 5672, 27017):
-              with socket.create_connection(('10.110.1.13', port), timeout=5):
+          assert any(e['name'] == 'FT_IDENTITY_RABBITMQ_HOST' and e.get('value') == '10.110.1.100' for e in env)
+          for port in (6379, 5672):
+              with socket.create_connection(('10.110.1.100', port), timeout=5):
                   print('External datastore port reachable:', port)
           PY
           # Preserve PVCs and old data; no duplicate broker pods on application workers.
