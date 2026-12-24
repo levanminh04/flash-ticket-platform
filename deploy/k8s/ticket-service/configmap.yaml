@@ -7,7 +7,6 @@ metadata:
     app.kubernetes.io/name: ticket-service
     app.kubernetes.io/part-of: flash-ticket
 data:
-  JAVA_TOOL_OPTIONS: '-Xmx320m'
   TICKET_CACHE_INVALIDATION_IDLE_BACKOFF_MAX: 'PT1S'
   TICKET_CACHE_INVALIDATION_ERROR_COOLDOWN: 'PT1S'
   TICKET_OUTBOX_IDLE_BACKOFF_MAX: 'PT1S'
