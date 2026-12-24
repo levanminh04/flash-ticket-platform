@@ -392,7 +392,7 @@ jobs:
           done
           # Older live ticket deployments used an HTTP startup probe; remove it before applying the exec probe.
           if [[ $service == ticket-service ]]; then
-            kubectl -n "$namespace" patch deployment ticket-service --type=json -p=''[{"op":"remove","path":"/spec/template/spec/containers/0/startupProbe/httpGet"}]'' >/dev/null 2>&1 || true
+            kubectl -n "$namespace" patch deployment ticket-service --type=json -p='[{"op":"remove","path":"/spec/template/spec/containers/0/startupProbe/httpGet"}]' >/dev/null 2>&1 || true
           fi
           kubectl apply -f "$work/workload.yaml"
           # HPA owns scaling; an inactive workload must first reach its declared minimum.
