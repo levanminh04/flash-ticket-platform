@@ -234,8 +234,12 @@ jobs:
                     set_endpoint PG_RO_HOST 10.110.1.12
                     ;;
                   ticket-service)
-                    set_endpoint PG_RW_HOST 172.31.32.23
-                    set_endpoint PG_RO_HOST 10.110.1.12
+                    # Ticket PostgreSQL is exposed through the in-cluster
+                    # endpoint on the maintenance PostgreSQL host. Use two
+                    # distinct DNS names because the deploy contract requires
+                    # separate writer and reader endpoints.
+                    set_endpoint PG_RW_HOST ticket-db.flash-ticket.svc.cluster.local
+                    set_endpoint PG_RO_HOST ticket-db
                     ;;
                   event-service)
                     # The event database now runs behind the in-cluster event-db
