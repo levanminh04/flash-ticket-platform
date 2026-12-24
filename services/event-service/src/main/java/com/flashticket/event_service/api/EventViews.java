@@ -260,3 +260,4 @@ public final class EventViews {
         Long.toString(event.configVersion()));
   }
 }
+// public ticket contract includes inventory mode
