@@ -43,12 +43,12 @@ interface SelectedSeat {
   seatLabel: string;
 }
 
-function getInventoryMode(ticketType: TicketType): TicketInventoryMode {
+function getInventoryMode(ticketType: TicketType, hasSeat = false): TicketInventoryMode {
   if (ticketType.inventoryMode === "ASSIGNED_SEAT" || ticketType.inventoryMode === "QUANTITY") {
     return ticketType.inventoryMode;
   }
 
-  return ticketType.seatSelectionEnabled ? "ASSIGNED_SEAT" : "QUANTITY";
+  return ticketType.seatSelectionEnabled || hasSeat ? "ASSIGNED_SEAT" : "QUANTITY";
 }
 
 function getTicketTypeSectorId(ticketType: TicketType) {
@@ -305,7 +305,7 @@ export default function SelectTicketPage() {
   const quantityTicketTypes = useMemo(
     () =>
       ticketTypes
-        .filter((ticketType) => ticketType.isVisible !== false && getInventoryMode(ticketType) === "QUANTITY")
+        .filter((ticketType) => ticketType.isVisible !== false && getInventoryMode(ticketType, (seatMap?.sectors ?? []).some(s => (s.seatsData ?? []).some(seat => getSeatTicketTypeId(s, seat) === ticketType.id))) === "QUANTITY")
         .sort((a, b) => a.displayOrder - b.displayOrder),
     [ticketTypes],
   );
@@ -313,7 +313,7 @@ export default function SelectTicketPage() {
   const assignedSeatTicketTypes = useMemo(
     () =>
       ticketTypes
-        .filter((ticketType) => ticketType.isVisible !== false && getInventoryMode(ticketType) === "ASSIGNED_SEAT")
+        .filter((ticketType) => ticketType.isVisible !== false && getInventoryMode(ticketType, (seatMap?.sectors ?? []).some(s => (s.seatsData ?? []).some(seat => getSeatTicketTypeId(s, seat) === ticketType.id))) === "ASSIGNED_SEAT")
         .sort((a, b) => a.displayOrder - b.displayOrder),
     [ticketTypes],
   );
@@ -501,7 +501,7 @@ export default function SelectTicketPage() {
         return;
       }
 
-      if (getInventoryMode(ticketType) !== "ASSIGNED_SEAT") {
+      if (getInventoryMode(ticketType, (sector.seatsData ?? []).some(candidate => getSeatTicketTypeId(sector, candidate) === ticketType.id)) !== "ASSIGNED_SEAT") {
         return;
       }
 
