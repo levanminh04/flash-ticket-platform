@@ -102,6 +102,7 @@ class PaymentDataSourceConfigTests {
       assertThat(write.getSchema()).isEqualTo("payment_schema");
       assertThat(read.getSchema()).isEqualTo("payment_schema");
       assertThat(write.getConnectionInitSql()).isEqualTo("SET ROLE payment_owner");
+      assertThat(read.getConnectionInitSql()).isEqualTo("SET ROLE payment_owner");
       assertThat(read.isReadOnly()).isTrue();
       assertThat(write.getDataSourceProperties())
           .containsEntry("sslmode", "require")
