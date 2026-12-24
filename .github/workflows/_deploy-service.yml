@@ -227,19 +227,19 @@ jobs:
                 case "$SERVICE" in
                   booking-service)
                     set_endpoint PG_RW_HOST 10.90.1.222
-                    set_endpoint PG_RO_HOST 172.31.43.13
+                    set_endpoint PG_RO_HOST 10.110.1.12
                     ;;
                   payment-service)
                     set_endpoint PG_RW_HOST 10.90.1.125
-                    set_endpoint PG_RO_HOST 172.31.43.13
+                    set_endpoint PG_RO_HOST 10.110.1.12
                     ;;
                   ticket-service)
                     set_endpoint PG_RW_HOST 172.31.32.23
-                    set_endpoint PG_RO_HOST 172.31.43.13
+                    set_endpoint PG_RO_HOST 10.110.1.12
                     ;;
                   event-service)
-                    set_endpoint PG_RW_HOST 172.31.47.115
-                    set_endpoint PG_RO_HOST 172.31.43.13
+                    set_endpoint PG_RW_HOST 10.110.1.11
+                    set_endpoint PG_RO_HOST 10.110.1.12
                     ;;
                 esac
                 if [[ $SERVICE == event-service ]]; then set_endpoint EVENT_REDIS_HOST 10.90.1.13; fi
