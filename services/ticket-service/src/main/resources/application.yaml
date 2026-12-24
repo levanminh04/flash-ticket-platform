@@ -7,7 +7,7 @@ server:
 app:
   db:
     write:
-      jdbc-url: jdbc:postgresql://${PG_RW_HOST}:5432,${PG_RO_HOST}:5432/${PG_DB}
+      jdbc-url: jdbc:postgresql://${PG_RW_HOST}:${PG_RW_PORT},${PG_RO_HOST}:${PG_RO_PORT}/${PG_DB}
       username: ${PG_USER}
       password: ${PG_PASSWORD}
       maximum-pool-size: ${PG_WRITE_POOL_SIZE:8}
@@ -23,7 +23,7 @@ app:
         connectTimeout: 3
         hostRecheckSeconds: 5
     read:
-      jdbc-url: jdbc:postgresql://${PG_RO_HOST}:5432,${PG_RW_HOST}:5432/${PG_DB}
+      jdbc-url: jdbc:postgresql://${PG_RO_HOST}:${PG_RO_PORT},${PG_RW_HOST}:${PG_RW_PORT}/${PG_DB}
       username: ${PG_USER}
       password: ${PG_PASSWORD}
       maximum-pool-size: ${PG_READ_POOL_SIZE:2}
