@@ -111,7 +111,9 @@ public final class EventViews {
       String currency,
       UUID sectorId,
       String configuredQuantity,
-      String colorCode) {}
+      String colorCode,
+      String inventoryMode,
+      boolean seatSelectionEnabled) {}
 
   @com.fasterxml.jackson.annotation.JsonInclude(
       com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
@@ -179,7 +181,9 @@ public final class EventViews {
         "VND",
         value.sectorId(),
         value.configuredQuantity() == null ? null : Long.toString(value.configuredQuantity()),
-        value.colorCode());
+        value.colorCode(),
+        value.configuredQuantity() == null ? "ASSIGNED_SEAT" : "QUANTITY",
+        value.configuredQuantity() == null);
   }
 
   public static Owner owner(EventData event) {
