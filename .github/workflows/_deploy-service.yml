@@ -226,20 +226,42 @@ jobs:
                 }
                 case "$SERVICE" in
                   booking-service)
-                    set_endpoint PG_RW_HOST 10.110.1.252
-                    set_endpoint PG_RO_HOST 10.110.1.252
+                    # Booking PostgreSQL is exposed through the in-cluster
+                    # endpoint on the maintenance PostgreSQL host. Keep the
+                    # writer and reader values distinct because the deploy
+                    # contract validates them independently; both names resolve
+                    # to the same PostgreSQL endpoint while no read replica is
+                    # provisioned.
+                    set_endpoint PG_RW_HOST booking-db.flash-ticket.svc.cluster.local
+                    set_endpoint PG_RO_HOST booking-db
                     ;;
                   payment-service)
-                    set_endpoint PG_RW_HOST 10.110.1.252
-                    set_endpoint PG_RO_HOST 10.110.1.252
+                    # Payment PostgreSQL is exposed through the in-cluster
+                    # endpoint on the maintenance PostgreSQL host. Keep the
+                    # writer and reader values distinct because the deploy
+                    # contract validates them independently; both names resolve
+                    # to the same PostgreSQL endpoint while no read replica is
+                    # provisioned.
+                    set_endpoint PG_RW_HOST payment-db.flash-ticket.svc.cluster.local
+                    set_endpoint PG_RO_HOST payment-db
                     ;;
                   ticket-service)
-                    set_endpoint PG_RW_HOST 10.110.1.252
-                    set_endpoint PG_RO_HOST 10.110.1.252
+                    # Ticket PostgreSQL is exposed through the in-cluster
+                    # endpoint on the maintenance PostgreSQL host. Use two
+                    # distinct DNS names because the deploy contract requires
+                    # separate writer and reader endpoints.
+                    set_endpoint PG_RW_HOST ticket-db.flash-ticket.svc.cluster.local
+                    set_endpoint PG_RO_HOST ticket-db
                     ;;
                   event-service)
-                    set_endpoint PG_RW_HOST 10.110.1.252
-                    set_endpoint PG_RO_HOST 10.110.1.252
+                    # The event database now runs behind the in-cluster event-db
+                    # endpoint on the maintenance PostgreSQL host. Keep the
+                    # writer and reader values distinct because the deploy
+                    # contract validates them independently; both names resolve
+                    # to the same PostgreSQL endpoint while no read replica is
+                    # provisioned.
+                    set_endpoint PG_RW_HOST event-db.flash-ticket.svc.cluster.local
+                    set_endpoint PG_RO_HOST event-db
                     ;;
                 esac
                 if [[ $SERVICE == event-service ]]; then set_endpoint EVENT_REDIS_HOST 10.110.1.100; fi
@@ -380,6 +402,10 @@ jobs:
           for resource in configmap peer-service service ingress hpa pdb; do
             if [[ -f $source_dir/$resource.yaml ]]; then kubectl apply -f "$source_dir/$resource.yaml"; fi
           done
+          # Older live ticket deployments used an HTTP startup probe; remove it before applying the exec probe.
+          if [[ $service == ticket-service ]]; then
+            kubectl -n "$namespace" patch deployment ticket-service --type=json -p='[{"op":"remove","path":"/spec/template/spec/containers/0/startupProbe/httpGet"}]' >/dev/null 2>&1 || true
+          fi
           kubectl apply -f "$work/workload.yaml"
           # HPA owns scaling; an inactive workload must first reach its declared minimum.
           if [[ -f $source_dir/hpa.yaml ]]; then

@@ -9,6 +9,7 @@ import com.flashticket.ticket_service.contract.TicketContracts;
 import com.flashticket.ticket_service.contract.TicketContracts.*;
 import com.flashticket.ticket_service.messaging.TicketBusinessListeners;
 import com.flashticket.ticket_service.messaging.TicketRawMessageConverter;
+import com.flashticket.ticket_service.web.TicketProblem;
 import com.rabbitmq.client.Channel;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -120,6 +121,21 @@ class TicketListenerTests {
     verify(tickets).access(any());
     verify(channel).basicNack(17L, false, true);
     verifyNoMoreInteractions(tickets, channel);
+  }
+
+  @Test
+  void ticketProblemIsDeferredOnceThenRejectedWithoutRequeue() throws IOException {
+    doThrow(new TicketProblem(503, "ACCESS_CONFIGURATION_PENDING")).when(tickets).issue(any());
+    var envelope = envelope(TicketContracts.ISSUE, ORDER, issue());
+    listener.issue(message(envelope), channel);
+    verify(channel).basicNack(17L, false, true);
+    verify(channel, never()).basicAck(anyLong(), anyBoolean());
+
+    reset(channel);
+    listener.issue(message(envelope, true), channel);
+    verify(channel).basicReject(17L, false);
+    verify(channel, never()).basicNack(anyLong(), anyBoolean(), anyBoolean());
+    verify(channel, never()).basicAck(anyLong(), anyBoolean());
   }
 
   @Test
@@ -269,13 +285,18 @@ class TicketListenerTests {
   }
 
   private Message message(Object envelope) {
-    return message(json.writeValueAsBytes(envelope));
+    return message(json.writeValueAsBytes(envelope), false);
   }
 
-  private Message message(byte[] bytes) {
+  private Message message(Object envelope, boolean redelivered) {
+    return message(json.writeValueAsBytes(envelope), redelivered);
+  }
+
+  private Message message(byte[] bytes, boolean redelivered) {
     var properties = new MessageProperties();
     properties.setDeliveryTag(17L);
     properties.setContentType(MessageProperties.CONTENT_TYPE_JSON);
+    properties.setRedelivered(redelivered);
     return new Message(bytes, properties);
   }
 

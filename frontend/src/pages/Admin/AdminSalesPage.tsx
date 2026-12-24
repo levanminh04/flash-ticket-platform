@@ -203,6 +203,7 @@ export function AdminSalesPage() {
     queryKey: ["admin-sales-summary", activeRange.from, activeRange.to],
     enabled: canQuery,
     queryFn: ({ signal }) => adminSalesService.getSalesSummary(activeRange, signal),
+    staleTime: 2 * 60 * 1000,
   });
 
   const chartQuery = useQuery({
@@ -210,22 +211,34 @@ export function AdminSalesPage() {
     enabled: canQuery,
     queryFn: ({ signal }) =>
       adminSalesService.getSalesChart({ ...activeRange, groupBy }, signal),
+    staleTime: 2 * 60 * 1000,
   });
 
   const topEventsQuery = useQuery({
-    queryKey: ["admin-sales-top-events", activeRange.from, activeRange.to],
+    // Share the first table request. Both panels use the same ranking/order, so
+    // fetching a second page with size=4 doubled the heaviest aggregate query.
+    queryKey: [
+      "admin-sales-events-table",
+      activeRange.from,
+      activeRange.to,
+      0,
+      TABLE_PAGE_SIZE,
+      "soldRevenue",
+      "DESC",
+    ],
     enabled: canQuery,
     queryFn: ({ signal }) =>
       adminSalesService.getEventSalesStatistics(
         {
           ...activeRange,
           page: 0,
-          size: 4,
+          size: TABLE_PAGE_SIZE,
           sortBy: "soldRevenue",
           direction: "DESC",
         },
         signal,
       ),
+    staleTime: 2 * 60 * 1000,
   });
 
   const tableQuery = useQuery({
@@ -250,6 +263,7 @@ export function AdminSalesPage() {
         },
         signal,
       ),
+    staleTime: 2 * 60 * 1000,
   });
 
   const stateCounts = useMemo(() => {
@@ -270,7 +284,7 @@ export function AdminSalesPage() {
 
   const topEvents = useMemo(
     () =>
-      (topEventsQuery.data?.items ?? []).filter(
+      (topEventsQuery.data?.items ?? []).slice(0, 4).filter(
         (evt) =>
           evt.soldTicketCount > 0 || evt.soldOrderCount > 0 || Number(evt.soldRevenue) > 0,
       ),
