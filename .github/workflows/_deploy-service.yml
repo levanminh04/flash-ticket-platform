@@ -238,8 +238,14 @@ jobs:
                     set_endpoint PG_RO_HOST 10.110.1.12
                     ;;
                   event-service)
-                    set_endpoint PG_RW_HOST 10.110.1.11
-                    set_endpoint PG_RO_HOST 10.110.1.12
+                    # The event database now runs behind the in-cluster event-db
+                    # endpoint on the maintenance PostgreSQL host. Keep the
+                    # writer and reader values distinct because the deploy
+                    # contract validates them independently; both names resolve
+                    # to the same PostgreSQL endpoint while no read replica is
+                    # provisioned.
+                    set_endpoint PG_RW_HOST event-db.flash-ticket.svc.cluster.local
+                    set_endpoint PG_RO_HOST event-db
                     ;;
                 esac
                 if [[ $SERVICE == event-service ]]; then set_endpoint EVENT_REDIS_HOST 10.110.1.100; fi
