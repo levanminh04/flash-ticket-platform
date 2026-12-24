@@ -390,7 +390,7 @@ jobs:
           for resource in configmap peer-service service ingress hpa pdb; do
             if [[ -f $source_dir/$resource.yaml ]]; then kubectl apply -f "$source_dir/$resource.yaml"; fi
           done
-          kubectl apply -f "$work/workload.yaml"
+          # Older live ticket deployments used an HTTP startup probe; remove it before applying the exec probe.\n          if [[ $service == ticket-service ]]; then\n            kubectl -n "$namespace" patch deployment ticket-service --type=json -p='[{"op":"remove","path":"/spec/template/spec/containers/0/startupProbe/httpGet"}]' >/dev/null 2>&1 || true\n          fi\n          kubectl apply -f "$work/workload.yaml"
           # HPA owns scaling; an inactive workload must first reach its declared minimum.
           if [[ -f $source_dir/hpa.yaml ]]; then
             replicas=$(kubectl -n "$namespace" get "$kind" "$service" -o jsonpath='{.spec.replicas}')
