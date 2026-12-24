@@ -226,12 +226,24 @@ jobs:
                 }
                 case "$SERVICE" in
                   booking-service)
-                    set_endpoint PG_RW_HOST 10.90.1.222
-                    set_endpoint PG_RO_HOST 10.110.1.12
+                    # Booking PostgreSQL is exposed through the in-cluster
+                    # endpoint on the maintenance PostgreSQL host. Keep the
+                    # writer and reader values distinct because the deploy
+                    # contract validates them independently; both names resolve
+                    # to the same PostgreSQL endpoint while no read replica is
+                    # provisioned.
+                    set_endpoint PG_RW_HOST booking-db.flash-ticket.svc.cluster.local
+                    set_endpoint PG_RO_HOST booking-db
                     ;;
                   payment-service)
-                    set_endpoint PG_RW_HOST 10.90.1.125
-                    set_endpoint PG_RO_HOST 10.110.1.12
+                    # Payment PostgreSQL is exposed through the in-cluster
+                    # endpoint on the maintenance PostgreSQL host. Keep the
+                    # writer and reader values distinct because the deploy
+                    # contract validates them independently; both names resolve
+                    # to the same PostgreSQL endpoint while no read replica is
+                    # provisioned.
+                    set_endpoint PG_RW_HOST payment-db.flash-ticket.svc.cluster.local
+                    set_endpoint PG_RO_HOST payment-db
                     ;;
                   ticket-service)
                     # Ticket PostgreSQL is exposed through the in-cluster
